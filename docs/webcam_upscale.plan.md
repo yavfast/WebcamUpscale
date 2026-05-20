@@ -1,0 +1,458 @@
+# Implementation Plan: Webcam Image Upscale  {#PL_WUS}
+
+> **Code:** PL_WUS
+> **Status:** in-progress
+> **Created:** 2026-05-20
+> **Updated:** 2026-05-20 (v1.1 — includes DeBlur & FFT restoration phases)
+>
+> **Concept:** [C_WUS](./webcam_upscale.concept.md)
+> **Specification:** [SP_WUS](./webcam_upscale.sp.md)
+> **Depends on plans:** none
+> **Used by plans:** —
+>
+> Імплементація модульного піпелайну підвищення роздільної здатності зображень
+> з веб-камер. Python API-сервер + веб-інтерфейс у браузері.
+
+## Goal
+
+Робочий прототип, що дозволяє через браузер обрати джерело відео, налаштувати
+параметри піпелайну (накопичення, деблюр, FFT, SR-метод), запустити обробку,
+побачити результат з метриками якості та порівняти різні режими.
+
+## Technology Decisions
+
+| Decision | Choice | Rationale |
+|----------|--------|-----------|
+| Language | Python 3.11+ | Стандарт для CV/ML, багатий екосистем бібліотек |
+| Web framework | FastAPI + Uvicorn | Async, автоматична OpenAPI документація, WebSocket support |
+| Image processing | OpenCV (cv2) + NumPy | De-facto стандарт для CV, GPU-прискорення через CUDA |
+| FFT | NumPy FFT (`numpy.fft`) + SciPy (`scipy.fft`, `scipy.signal`) | Зрілі, оптимізовані реалізації |
+| Deconvolution | SciPy (`scipy.signal.wiener`), scikit-image (`skimage.restoration`) | Richardson-Lucy, Wiener — готові реалізації |
+| Neural SR | Real-ESRGAN (PyTorch) | Найпопулярніший pretrained SR; підтримка x2, x4 |
+| Neural SR alt | SwinIR, HAT (PyTorch) | Вищі метрики якості; потребують більше VRAM |
+| Neural DeBlur | NAFNet, Restormer (PyTorch) | State-of-the-art pretrained deblur моделі |
+| Metrics | skimage.metrics (PSNR, SSIM), lpips (PyTorch), pyiqa (BRISQUE, NIQE) | Стандартні реалізації метрик |
+| Dependency management | pyproject.toml + pip | Стандартний Python packaging |
+| Frontend | Vanilla HTML + CSS + JS | Мінімальні залежності для дослідницького прототипу |
+| Frontend interactivity | Fetch API + SSE (Server-Sent Events) | Прогрес обробки в реальному часі без складності WebSocket |
+| Image transfer | Base64 inline або статичні файли через /static | Простота; для великих зображень — файли |
+| Configuration | JSON файли + API endpoint | Зручно для збереження/завантаження конфігурацій |
+
+## Project Structure
+
+```
+WebcamUpscale/
+├── pyproject.toml
+├── README.md
+├── docs/                          # Concept, spec, plan
+├── src/
+│   └── webcam_upscale/
+│       ├── __init__.py
+│       ├── models.py              # Data structures (dataclasses/Pydantic)
+│       ├── capture.py             # Frame source: camera, file, directory
+│       ├── motion.py              # Motion detection
+│       ├── accumulation.py        # Temporal accumulation strategies
+│       ├── restoration.py         # DeBlur + FFT enhancement
+│       ├── upscale.py             # Spatial upscaling (bicubic + neural)
+│       ├── metrics.py             # Quality evaluation
+│       ├── pipeline.py            # Pipeline orchestration + comparison
+│       ├── api.py                 # FastAPI application
+│       └── config.py              # Configuration management
+├── static/
+│   ├── index.html                 # Main page
+│   ├── style.css                  # Styles
+│   └── app.js                     # Frontend logic
+├── models/                        # Downloaded pretrained weights (gitignored)
+├── output/                        # Pipeline results (gitignored)
+└── tests/
+    ├── __init__.py
+    ├── test_motion.py
+    ├── test_accumulation.py
+    ├── test_restoration.py
+    ├── test_upscale.py
+    ├── test_metrics.py
+    └── test_pipeline.py
+```
+
+## Progress
+
+- [ ] Phase 1 — Project scaffolding & data models
+- [ ] Phase 2 — Frame capture & motion detection
+- [ ] Phase 3 — Temporal accumulation
+- [ ] Phase 4 — Image restoration (DeBlur + FFT)
+- [ ] Phase 5 — Spatial upscaling
+- [ ] Phase 6 — Quality metrics
+- [ ] Phase 7 — Pipeline orchestration & comparison
+- [ ] Phase 8 — API server
+- [ ] Phase 9 — Web frontend
+- [backlog] Phase 10 — GPU optimization & model management
+- [backlog] Phase 11 — Batch processing & export
+
+## Phases
+
+### Phase 1 — Project scaffolding & data models (`src/webcam_upscale/models.py`) [TODO]
+
+**Depends on:** none
+**Implements:** [SP_WUS_01](./webcam_upscale.sp.md#SP_WUS_01) (all data structures)
+
+What to create:
+| Entity | Module | Purpose |
+|--------|--------|---------|
+| pyproject.toml | root | Dependencies, project metadata |
+| Frame | models.py | [SP_WUS_01_01] Базова структура кадру |
+| FrameBuffer | models.py | [SP_WUS_01_02] Буфер з FIFO |
+| MotionResult | models.py | [SP_WUS_01_03] Результат детекції руху |
+| AccumulationConfig/Result | models.py | [SP_WUS_01_04, 01_05] Конфіг та результат накопичення |
+| UpscaleConfig/Result | models.py | [SP_WUS_01_06, 01_07] Конфіг та результат SR |
+| RestorationConfig/Result | models.py | [SP_WUS_01_08, 01_11] Конфіг та результат DeBlur/FFT |
+| FocusMeasure, PSFEstimate | models.py | [SP_WUS_01_09, 01_10] FFT-аналіз |
+| QualityMetrics | models.py | [SP_WUS_01_12] Метрики якості |
+| PipelineMode, PipelineConfig | models.py | [SP_WUS_01_13, 01_14] Режими та конфігурація |
+| FrameSourceConfig | models.py | [SP_WUS_01_15] Конфіг джерела |
+| ComparisonReport/Entry | models.py | [SP_WUS_01_16, 01_17] Звіт порівняння |
+| config.py | config.py | Завантаження/збереження JSON конфігурацій |
+
+Notes:
+- Використати Pydantic v2 для моделей (валідація, серіалізація в JSON для API)
+- Enums через `enum.Enum`
+- ndarray поля: тип-хінт `numpy.ndarray`, серіалізація — окремо (не в JSON)
+- FrameBuffer: реалізувати FIFO логіку як метод `add_frame()`
+- Всі invariants зі spec кодифікувати як Pydantic validators
+
+### Phase 2 — Frame capture & motion detection (`capture.py`, `motion.py`) [TODO]
+
+**Depends on:** Phase 1
+**Implements:** [SP_WUS_02_01](./webcam_upscale.sp.md#SP_WUS_02_01) CaptureFrames, [SP_WUS_02_02](./webcam_upscale.sp.md#SP_WUS_02_02) DetectMotion
+
+What to implement:
+| Contract | Module | Key dependencies |
+|----------|--------|-----------------|
+| CaptureFrames | capture.py | cv2.VideoCapture (camera, file), glob (directory) |
+| DetectMotion | motion.py | cv2, skimage.metrics.structural_similarity |
+
+Pseudocode sketch:
+
+    # capture.py
+    def capture_frames(config: FrameSourceConfig) -> list[Frame]:
+        if config.type == CAMERA:
+            cap = cv2.VideoCapture(config.camera_index)
+        elif config.type == FILE:
+            cap = cv2.VideoCapture(config.file_path)
+        elif config.type == DIRECTORY:
+            # glob images, return sorted list
+        ...
+
+    # motion.py
+    def detect_motion(a: Frame, b: Frame, threshold: float, method: str) -> MotionResult:
+        if method == MAE:
+            score = np.mean(np.abs(a_float - b_float))
+            is_static = score < threshold
+        elif method == SSIM:
+            score = ssim(a_float, b_float, channel_axis=-1)
+            is_static = score > threshold
+        ...
+
+Notes:
+- Camera capture: cv2.VideoCapture з fps_limit через time.sleep
+- File capture: cv2.VideoCapture для відео, cv2.imread для окремих зображень
+- Directory: sorted glob по *.png, *.jpg, *.bmp
+- Конвертація BGR → RGB при захопленні (OpenCV за замовчуванням BGR)
+
+### Phase 3 — Temporal accumulation (`accumulation.py`) [TODO]
+
+**Depends on:** Phase 1
+**Implements:** [SP_WUS_02_03](./webcam_upscale.sp.md#SP_WUS_02_03) AccumulateFrames
+
+What to implement:
+| Strategy | Approach | Key function |
+|----------|----------|-------------|
+| MEAN | `np.mean(stack, axis=0)` | Pixel-wise average |
+| MEDIAN | `np.median(stack, axis=0)` | Pixel-wise median |
+| WEIGHTED | Noise estimation → weighted mean | MAD/STD noise, `np.average(stack, weights=w, axis=0)` |
+| SUBPIXEL | Phase correlation → HR grid fusion | `cv2.phaseCorrelate`, custom grid placement |
+
+Pseudocode sketch:
+
+    def accumulate_frames(frames: list[Frame], config: AccumulationConfig) -> AccumulationResult:
+        stack = np.stack([to_float32(f.pixels) for f in frames])
+
+        if config.strategy == MEAN:
+            result = np.mean(stack, axis=0)
+        elif config.strategy == MEDIAN:
+            result = np.median(stack, axis=0)
+        elif config.strategy == WEIGHTED:
+            weights = [1.0 / max(estimate_noise(f), eps) for f in stack]
+            result = np.average(stack, axis=0, weights=weights)
+        elif config.strategy == SUBPIXEL:
+            offsets = [cv2.phaseCorrelate(ref_gray, to_gray(f)) for f in stack]
+            result = fuse_on_hr_grid(stack, offsets)
+        ...
+
+Notes:
+- SUBPIXEL: `cv2.phaseCorrelate` повертає (dx, dy) з субпіксельною точністю
+- Noise estimation (MAD): `median(|x - median(x)|) / 0.6745` — robust estimator
+- HR grid fusion: розміщення пікселів на сітці 2× або 4× з інтерполяцією пропусків
+
+### Phase 4 — Image restoration (`restoration.py`) [TODO]
+
+**Depends on:** Phase 1
+**Implements:** [SP_WUS_02_04](./webcam_upscale.sp.md#SP_WUS_02_04) MeasureFocus, [SP_WUS_02_05](./webcam_upscale.sp.md#SP_WUS_02_05) EstimatePSF, [SP_WUS_02_06](./webcam_upscale.sp.md#SP_WUS_02_06) RestoreImage
+
+What to implement:
+| Function | Approach | Key dependency |
+|----------|----------|---------------|
+| measure_focus | FFT spectrum energy ratio | numpy.fft |
+| estimate_psf | Gaussian/Disk kernel or FFT spectral analysis | numpy, scipy |
+| restore_image | Orchestrates deblur + FFT enhance | All below |
+| _wiener_deblur | Frequency-domain Wiener filter | numpy.fft, scipy.signal |
+| _richardson_lucy | Iterative RL deconvolution | skimage.restoration.richardson_lucy |
+| _blind_deconvolution | Joint PSF+image estimation | skimage.restoration.unsupervised_wiener |
+| _neural_deblur | NAFNet / Restormer inference | PyTorch |
+| _high_boost | Spatial high-pass amplification | cv2.GaussianBlur |
+| _homomorphic_filter | Log → FFT → filter → IFFT → exp | numpy.fft |
+| _bandpass_filter | FFT → band mask → IFFT | numpy.fft |
+
+Pseudocode sketch:
+
+    def measure_focus(image: np.ndarray, threshold: float = 0.3) -> FocusMeasure:
+        gray = to_gray(image)
+        spectrum = np.fft.fft2(gray)
+        magnitude = np.abs(np.fft.fftshift(spectrum))
+        # Energy ratio: high freq / total
+        ...
+
+    def estimate_psf(image, method, kernel_size, sigma, radius) -> PSFEstimate:
+        if method == GAUSSIAN:
+            kernel = cv2.getGaussianKernel(kernel_size, sigma)
+            kernel = kernel @ kernel.T
+        elif method == DISK:
+            kernel = disk_kernel(kernel_size, radius)
+        elif method == FFT_AUTO:
+            # Analyze spectral falloff to identify blur type
+            ...
+
+    def restore_image(image, config, psf) -> RestorationResult:
+        focus_before = measure_focus(image)
+        result = image.copy()
+
+        # Step 1: DeBlur
+        if config.deblur_method == WIENER:
+            result = wiener_deblur(result, psf.kernel, config.wiener_snr)
+        elif config.deblur_method == RICHARDSON_LUCY:
+            result = richardson_lucy(result, psf.kernel, config.rl_iterations)
+        ...
+
+        # Step 2: FFT enhancement
+        if config.fft_enhance == HIGH_BOOST:
+            result = high_boost(result, config.high_boost_factor)
+        ...
+
+        focus_after = measure_focus(result)
+        ...
+
+Notes:
+- Wiener filter: реалізація через numpy.fft — `H_conj / (|H|^2 + 1/SNR)`
+- Richardson-Lucy: використати `skimage.restoration.richardson_lucy` (готова реалізація)
+- Blind deconvolution: `skimage.restoration.unsupervised_wiener`
+- Neural deblur (NAFNet/Restormer): завантаження pretrained weights, PyTorch inference
+- Homomorphic filter: log → FFT → Butterworth-like filter → IFFT → exp
+- Всі результати clip до [0.0, 1.0]
+
+### Phase 5 — Spatial upscaling (`upscale.py`) [TODO]
+
+**Depends on:** Phase 1
+**Implements:** [SP_WUS_02_07](./webcam_upscale.sp.md#SP_WUS_02_07) UpscaleImage
+
+What to implement:
+| Method | Approach | Key dependency |
+|--------|----------|---------------|
+| BICUBIC | `cv2.resize(INTER_CUBIC)` | OpenCV |
+| REAL_ESRGAN | RealESRGAN pretrained model inference | basicsr, realesrgan (PyTorch) |
+| SWINIR | SwinIR pretrained model inference | PyTorch |
+| HAT | HAT pretrained model inference | PyTorch |
+| MFSR | Handled in accumulation (subpixel fusion) | — |
+
+Pseudocode sketch:
+
+    def upscale_image(image: np.ndarray, config: UpscaleConfig) -> UpscaleResult:
+        if config.method == BICUBIC:
+            h, w = image.shape[:2]
+            result = cv2.resize(image, (w * config.scale_factor, h * config.scale_factor),
+                                interpolation=cv2.INTER_CUBIC)
+        elif config.method == REAL_ESRGAN:
+            model = load_realesrgan(config.model_path, config.device)
+            result = model.enhance(image)
+        ...
+
+Notes:
+- Real-ESRGAN: використати пакет `realesrgan` або `basicsr` для завантаження та inference
+- SwinIR/HAT: завантажити pretrained weights, реалізувати inference wrapper
+- Model caching: завантажувати модель один раз, кешувати в пам'яті
+- Device handling: автодетект GPU, fallback на CPU
+- Для скачування моделей: скрипт `download_models.py` або lazy download при першому використанні
+
+### Phase 6 — Quality metrics (`metrics.py`) [TODO]
+
+**Depends on:** Phase 1
+**Implements:** [SP_WUS_02_08](./webcam_upscale.sp.md#SP_WUS_02_08) EvaluateQuality
+
+What to implement:
+| Metric | Source | Type |
+|--------|--------|------|
+| PSNR | `skimage.metrics.peak_signal_noise_ratio` | Reference-based |
+| SSIM | `skimage.metrics.structural_similarity` | Reference-based |
+| LPIPS | `lpips` package (PyTorch) | Reference-based, perceptual |
+| BRISQUE | `pyiqa` package | No-reference |
+| NIQE | `pyiqa` package | No-reference |
+
+Pseudocode sketch:
+
+    def evaluate_quality(image: np.ndarray, reference: np.ndarray | None) -> QualityMetrics:
+        metrics = QualityMetrics()
+        if reference is not None:
+            metrics.psnr = peak_signal_noise_ratio(reference, image)
+            metrics.ssim = structural_similarity(reference, image, channel_axis=-1)
+            metrics.lpips = compute_lpips(reference, image)
+        metrics.brisque = compute_brisque(image)
+        metrics.niqe = compute_niqe(image)
+        return metrics
+
+Notes:
+- LPIPS потребує PyTorch — завантажити модель (alex або vgg) один раз
+- pyiqa: єдиний пакет для BRISQUE та NIQE
+- Для no-reference метрик ground truth не потрібен — завжди обчислюються
+
+### Phase 7 — Pipeline orchestration & comparison (`pipeline.py`) [TODO]
+
+**Depends on:** Phases 2, 3, 4, 5, 6
+**Implements:** [SP_WUS_02_09](./webcam_upscale.sp.md#SP_WUS_02_09) RunPipeline, [SP_WUS_02_10](./webcam_upscale.sp.md#SP_WUS_02_10) CompareModes
+
+What to implement:
+| Function | Purpose |
+|----------|---------|
+| run_pipeline(config) | Повний ланцюг: capture → detect → accumulate → restore → upscale → evaluate |
+| compare_modes(modes, output_dir) | Запуск кількох режимів, збір метрик, визначення best mode |
+| _filter_static_frames() | Фільтрація кадрів через motion detection |
+| _save_comparison_report() | Збереження звіту як JSON + зображень |
+
+Notes:
+- RunPipeline: 6-крокова оркестрація згідно spec pseudocode
+- CompareModes: try/except для кожного mode — failed modes записуються, не зупиняють порівняння
+- Збереження проміжних зображень (accumulated, restored, upscaled) для візуалізації у фронтенді
+- Progress callback для SSE: передача статусу кожного етапу на фронтенд
+
+### Phase 8 — API server (`api.py`) [TODO]
+
+**Depends on:** Phase 7
+**Implements:** API для фронтенду (не має прямого SP_WUS reference — це інфраструктура)
+
+FastAPI endpoints:
+
+| Method | Path | Purpose |
+|--------|------|---------|
+| GET | `/` | Serve index.html |
+| GET | `/api/sources` | Список доступних камер та файлів |
+| POST | `/api/capture` | Захоплення кадрів з джерела |
+| POST | `/api/pipeline/run` | Запуск одного режиму піпелайну |
+| POST | `/api/pipeline/compare` | Запуск порівняння режимів |
+| GET | `/api/pipeline/status` | SSE: прогрес поточного запуску |
+| GET | `/api/results/{run_id}` | Отримання результатів (метрики + шляхи до зображень) |
+| GET | `/api/results/{run_id}/image/{stage}` | Отримання зображення конкретного етапу |
+| GET | `/api/models` | Список доступних SR/DeBlur моделей |
+| GET | `/static/{path}` | Статичні файли фронтенду |
+
+Pseudocode sketch:
+
+    app = FastAPI(title="WebcamUpscale")
+    app.mount("/static", StaticFiles(directory="static"))
+
+    @app.post("/api/pipeline/run")
+    async def run_pipeline_endpoint(config: PipelineConfig):
+        run_id = generate_id()
+        # Run in background task
+        background_tasks.add_task(execute_pipeline, run_id, config)
+        return {"run_id": run_id, "status": "started"}
+
+    @app.get("/api/pipeline/status")
+    async def pipeline_status(run_id: str):
+        # Server-Sent Events stream
+        async def event_generator():
+            while not is_complete(run_id):
+                yield f"data: {get_progress(run_id)}\n\n"
+                await asyncio.sleep(0.5)
+            yield f"data: {get_final_result(run_id)}\n\n"
+        return StreamingResponse(event_generator(), media_type="text/event-stream")
+
+Notes:
+- Background tasks: asyncio + thread pool для CPU-bound image processing
+- Run tracking: in-memory dict {run_id: status/progress/result}
+- Image serving: збереження в output/{run_id}/ та serving через API endpoint
+- CORS: дозволити localhost для розробки
+- Pydantic моделі вже є — FastAPI автоматично генерує OpenAPI schema
+
+### Phase 9 — Web frontend (`static/`) [TODO]
+
+**Depends on:** Phase 8
+**Implements:** UI для всіх контрактів піпелайну
+
+What to create:
+| File | Purpose |
+|------|---------|
+| index.html | Основна сторінка: layout, секції |
+| style.css | Стилі: grid layout, image comparison, controls |
+| app.js | Логіка: API calls, SSE, image display, controls |
+
+UI sections:
+
+```
+┌─────────────────────────────────────────────────────┐
+│  Source Config  │  Pipeline Config  │  Run Controls  │
+├─────────────────┼───────────────────┼────────────────┤
+│ ○ Camera [0]    │ Mode: [dropdown]  │ [▶ Run]        │
+│ ○ File [browse] │ Frames: [16]      │ [Compare All]  │
+│ ○ Directory     │ Threshold: [0.02] │ Progress: ███░ │
+│                 │ DeBlur: [dropdown]│                │
+│                 │ FFT: [dropdown]   │                │
+│                 │ SR: [dropdown]    │                │
+│                 │ Scale: [2x][4x]  │                │
+├─────────────────┴───────────────────┴────────────────┤
+│            Image Display / Comparison                 │
+│  ┌────────┐ ┌────────┐ ┌────────┐ ┌────────┐        │
+│  │Original│ │Accum'd │ │Restored│ │Upscaled│        │
+│  │ frame  │ │ frame  │ │ frame  │ │ (HR)   │        │
+│  └────────┘ └────────┘ └────────┘ └────────┘        │
+├──────────────────────────────────────────────────────┤
+│  Metrics Table                                        │
+│  Mode      │ PSNR  │ SSIM  │ LPIPS │ BRISQUE │ Time │
+│  Baseline  │ 24.1  │ 0.72  │ 0.35  │ 42.1    │ 0.1s │
+│  Hybrid    │ 28.3  │ 0.86  │ 0.18  │ 31.2    │ 2.4s │
+│  Full Rest │ 29.1  │ 0.89  │ 0.15  │ 28.7    │ 3.1s │
+└──────────────────────────────────────────────────────┘
+```
+
+Notes:
+- Vanilla JS з Fetch API для API calls
+- SSE (EventSource) для прогресу обробки
+- CSS Grid для responsive layout
+- Image comparison: side-by-side + slider для overlay порівняння
+- Зображення завантажуються як blob URLs через `/api/results/{id}/image/{stage}`
+- Dropdown для pipeline mode автоматично показує/ховає відповідні налаштування
+- Таблиця метрик з підсвіткою найкращого значення
+
+## Backlog
+
+Items deferred from the current implementation cycle:
+- **GPU optimization:** CUDA stream management, batch inference, memory pooling
+- **Model management UI:** Скачування, вибір, видалення pretrained weights через UI
+- **Batch processing:** Обробка серії зображень/відео з збереженням звітів
+- **Export:** PDF/HTML звіт з порівняльними результатами
+- **Video output:** Збереження результату як відео (для презентацій)
+- **Real-time preview:** Continuous capture + live upscale display
+- **Custom PSF calibration UI:** Інтерактивне визначення PSF через тестовий паттерн
+- **Docker packaging:** Containerization для відтворюваного розгортання
+
+## Changelog
+
+| Date | Change |
+|------|--------|
+| 2026-05-20 | Initial version — 9 phases, Python + FastAPI + vanilla JS frontend |
