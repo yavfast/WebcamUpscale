@@ -3,6 +3,7 @@ from __future__ import annotations
 import asyncio
 import collections
 import json
+import logging
 import re
 import threading
 import time
@@ -18,7 +19,7 @@ from fastapi.responses import FileResponse, JSONResponse, StreamingResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field
 
-from .capture import capture_frames
+from .capture import capture_frames, configure_camera, query_camera_capabilities
 from .config import save_json
 from .exceptions import WebcamUpscaleError
 from .models import FrameSourceConfig, PipelineConfig, PipelineMode, PrimaryMetric, SHADER_UPSCALE_METHODS, ShaderRuntimeType, UpscaleMethod
@@ -26,8 +27,24 @@ from .pipeline import compare_modes, run_pipeline
 from .shader_runtime import describe_shader_backend, list_external_shader_runtimes
 from .utils import describe_source, ensure_dir, json_default, redact_stream_url, save_image
 
+_logger = logging.getLogger(__name__)
 _SAFE_PATH_SEGMENT = re.compile(r"^[a-zA-Z0-9_-]+$")
 _MAX_RUNS = 200
+_MAX_LOG_ENTRIES = 500
+
+
+class _RingLogHandler(logging.Handler):
+    def __init__(self, maxlen: int = _MAX_LOG_ENTRIES) -> None:
+        super().__init__()
+        self.records: collections.deque[dict[str, Any]] = collections.deque(maxlen=maxlen)
+
+    def emit(self, record: logging.LogRecord) -> None:
+        self.records.append({
+            "ts": record.created,
+            "level": record.levelname,
+            "logger": record.name,
+            "message": self.format(record),
+        })
 
 
 def _validate_path_segment(value: str, label: str) -> None:
@@ -48,6 +65,11 @@ class RunRecord:
 class CompareRequest(BaseModel):
     modes: list[PipelineConfig] = Field(min_length=2)
     primary_metric: PrimaryMetric = PrimaryMetric.PSNR
+
+
+class CameraConfigureRequest(BaseModel):
+    camera_index: int = 0
+    settings: dict[str, int] = Field(default_factory=dict)
 
 
 def _project_root_from_api() -> Path:
@@ -135,6 +157,17 @@ def create_app(project_root: Path | None = None, output_root: Path | None = None
     output_root = ensure_dir(output_root or project_root / "output")
     models_root = ensure_dir(project_root / "models")
 
+    log_handler = _RingLogHandler()
+    log_handler.setFormatter(logging.Formatter("%(asctime)s [%(levelname)s] %(name)s: %(message)s"))
+    root_logger = logging.getLogger("webcam_upscale")
+    root_logger.setLevel(logging.DEBUG)
+    root_logger.addHandler(log_handler)
+    if not root_logger.handlers or not any(isinstance(h, logging.StreamHandler) for h in root_logger.handlers):
+        console = logging.StreamHandler()
+        console.setFormatter(logging.Formatter("%(asctime)s [%(levelname)s] %(name)s: %(message)s"))
+        console.setLevel(logging.INFO)
+        root_logger.addHandler(console)
+
     app = FastAPI(title="WebcamUpscale")
     app.add_middleware(
         CORSMiddleware,
@@ -157,10 +190,12 @@ def create_app(project_root: Path | None = None, output_root: Path | None = None
 
     @app.exception_handler(WebcamUpscaleError)
     async def handle_pipeline_error(_: Any, exc: WebcamUpscaleError) -> JSONResponse:
+        _logger.warning("Pipeline error [%s]: %s", exc.code, exc)
         return JSONResponse(status_code=400, content=exc.to_dict())
 
     @app.exception_handler(Exception)
     async def handle_generic_error(_: Any, exc: Exception) -> JSONResponse:
+        _logger.exception("Unhandled error: %s", exc)
         return JSONResponse(status_code=500, content={"code": "INTERNAL_ERROR", "message": "Internal server error", "details": {}})
 
     @app.get("/")
@@ -195,6 +230,68 @@ def create_app(project_root: Path | None = None, output_root: Path | None = None
             ],
         }
 
+    _camera_lock = threading.Lock()
+
+    @app.get("/api/camera/frame")
+    async def camera_frame(camera_index: int = 0) -> StreamingResponse:
+        import io
+        loop = asyncio.get_running_loop()
+
+        def _grab() -> bytes:
+            with _camera_lock:
+                cap = cv2.VideoCapture(camera_index)
+                if not cap.isOpened():
+                    raise WebcamUpscaleError("CAMERA_NOT_FOUND", f"Camera {camera_index} not found")
+                ok, frame = cap.read()
+                cap.release()
+            if not ok or frame is None:
+                raise WebcamUpscaleError("CAPTURE_FAILED", "Failed to read frame")
+            _, buf = cv2.imencode(".jpg", frame, [cv2.IMWRITE_JPEG_QUALITY, 80])
+            return buf.tobytes()
+
+        data = await loop.run_in_executor(None, _grab)
+        return StreamingResponse(io.BytesIO(data), media_type="image/jpeg")
+
+    @app.get("/api/camera/capabilities")
+    async def camera_capabilities(camera_index: int = 0) -> dict[str, Any]:
+        loop = asyncio.get_running_loop()
+
+        def _query() -> dict[str, Any]:
+            with _camera_lock:
+                caps = query_camera_capabilities(camera_index)
+            return {
+                "camera_index": caps.camera_index,
+                "camera_name": caps.camera_name,
+                "resolutions": caps.supported_resolutions,
+                "controls": [c.model_dump(mode="json") for c in caps.controls],
+            }
+
+        return await loop.run_in_executor(None, _query)
+
+    @app.post("/api/camera/configure")
+    async def camera_configure(request: CameraConfigureRequest) -> dict[str, Any]:
+        from .models import CameraConfig
+        loop = asyncio.get_running_loop()
+        s = request.settings
+        config = CameraConfig(
+            enabled=True,
+            sharpness=s.get("sharpness"),
+            contrast=s.get("contrast"),
+            brightness=s.get("brightness"),
+            gain=s.get("gain"),
+            saturation=s.get("saturation"),
+            gamma=s.get("gamma"),
+            backlight_compensation=s.get("backlight_compensation"),
+        )
+
+        def _apply() -> tuple:
+            with _camera_lock:
+                return configure_camera(request.camera_index, config)
+
+        applied, skipped, clamped = await loop.run_in_executor(None, _apply)
+        _logger.info("Camera %d configured: applied=%s skipped=%s clamped=%s", request.camera_index, applied, skipped, clamped)
+        return {"applied": applied, "skipped": skipped, "clamped": clamped}
+
     @app.post("/api/capture")
     async def capture_endpoint(config: FrameSourceConfig) -> dict[str, Any]:
         frames = capture_frames(config)
@@ -221,13 +318,17 @@ def create_app(project_root: Path | None = None, output_root: Path | None = None
         record = app.state.runs[run_id]
         record.status = "running"
         record.output_dir = str(ensure_dir(output_root / run_id))
+        _logger.info("Pipeline %s started: mode=%s source=%s", run_id, config.mode.value, describe_source(config.source))
 
         def callback(event: dict[str, Any]) -> None:
             source = event.get("source")
             if isinstance(source, str):
                 event = dict(event)
                 event["source"] = redact_stream_url(source)
-            _append_event(record, event.get("stage", "UPDATE"), event.get("message", ""), **{k: v for k, v in event.items() if k not in {"stage", "message"}})
+            stage = event.get("stage", "UPDATE")
+            message = event.get("message", "")
+            _logger.debug("Pipeline %s [%s] %s", run_id, stage, message)
+            _append_event(record, stage, message, **{k: v for k, v in event.items() if k not in {"stage", "message"}})
 
         try:
             result = run_pipeline(config, output_dir=record.output_dir, progress_callback=callback)
@@ -235,20 +336,26 @@ def create_app(project_root: Path | None = None, output_root: Path | None = None
             save_json(Path(record.output_dir) / "api_result.json", payload)
             record.result = payload
             record.status = "completed"
+            _logger.info("Pipeline %s completed: mode=%s", run_id, config.mode.value)
             _append_event(record, "COMPLETED", "Pipeline run completed", result=payload)
         except Exception as exc:  # noqa: BLE001
             error = exc.to_dict() if isinstance(exc, WebcamUpscaleError) else {"code": "INTERNAL_ERROR", "message": str(exc), "details": {}}
             record.error = error
             record.status = "failed"
+            _logger.error("Pipeline %s failed: %s — %s", run_id, error["code"], error["message"], exc_info=not isinstance(exc, WebcamUpscaleError))
             _append_event(record, "FAILED", error["message"], error=error)
 
     def _execute_compare(run_id: str, request: CompareRequest) -> None:
         record = app.state.runs[run_id]
         record.status = "running"
         record.output_dir = str(ensure_dir(output_root / run_id))
+        _logger.info("Compare %s started: %d modes, metric=%s", run_id, len(request.modes), request.primary_metric.value)
 
         def callback(event: dict[str, Any]) -> None:
-            _append_event(record, event.get("stage", "UPDATE"), event.get("message", ""), **{k: v for k, v in event.items() if k not in {"stage", "message"}})
+            stage = event.get("stage", "UPDATE")
+            message = event.get("message", "")
+            _logger.debug("Compare %s [%s] %s", run_id, stage, message)
+            _append_event(record, stage, message, **{k: v for k, v in event.items() if k not in {"stage", "message"}})
 
         try:
             report = compare_modes(request.modes, record.output_dir, request.primary_metric, progress_callback=callback)
@@ -256,11 +363,13 @@ def create_app(project_root: Path | None = None, output_root: Path | None = None
             save_json(Path(record.output_dir) / "api_compare_result.json", payload)
             record.result = payload
             record.status = "completed"
+            _logger.info("Compare %s completed: best=%s", run_id, report.best_mode.value)
             _append_event(record, "COMPLETED", "Comparison run completed", result=payload)
         except Exception as exc:  # noqa: BLE001
             error = exc.to_dict() if isinstance(exc, WebcamUpscaleError) else {"code": "INTERNAL_ERROR", "message": str(exc), "details": {}}
             record.error = error
             record.status = "failed"
+            _logger.error("Compare %s failed: %s — %s", run_id, error["code"], error["message"], exc_info=not isinstance(exc, WebcamUpscaleError))
             _append_event(record, "FAILED", error["message"], error=error)
 
     @app.post("/api/pipeline/run")
@@ -332,6 +441,12 @@ def create_app(project_root: Path | None = None, output_root: Path | None = None
         if not path.exists():
             raise HTTPException(status_code=404, detail=f"Comparison image not found for mode: {mode}")
         return FileResponse(path)
+
+    @app.get("/api/logs")
+    async def get_logs(limit: int = 100, level: str = "DEBUG") -> dict[str, Any]:
+        min_level = getattr(logging, level.upper(), logging.DEBUG)
+        entries = [e for e in log_handler.records if logging.getLevelName(e["level"]) >= min_level]
+        return {"entries": list(entries)[-limit:], "total": len(entries)}
 
     return app
 

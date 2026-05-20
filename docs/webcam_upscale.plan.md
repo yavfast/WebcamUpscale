@@ -3,7 +3,7 @@
 > **Code:** PL_WUS
 > **Status:** completed
 > **Created:** 2026-05-20
-> **Updated:** 2026-05-20 (v1.8 — optional external OpenGL GLSL runtime prototyped and smoke-tested)
+> **Updated:** 2026-05-20 (v1.10 — luma-chroma separation, compact UI, camera API, security fixes)
 >
 > **Concept:** [C_WUS](./webcam_upscale.concept.md)
 > **Specification:** [SP_WUS](./webcam_upscale.sp.md)
@@ -374,7 +374,11 @@ FastAPI endpoints:
 | GET | `/api/pipeline/status` | SSE: прогрес поточного запуску |
 | GET | `/api/results/{run_id}` | Отримання результатів (метрики + шляхи до зображень) |
 | GET | `/api/results/{run_id}/image/{stage}` | Отримання зображення конкретного етапу |
-| GET | `/api/models` | Список доступних SR/DeBlur моделей |
+| GET | `/api/models` | Список доступних SR/DeBlur моделей, shader runtimes, backends |
+| GET | `/api/camera/frame` | JPEG кадр з камери для live preview |
+| GET | `/api/camera/capabilities` | Список параметрів камери з діапазонами (min/max/step/current) |
+| POST | `/api/camera/configure` | Застосування налаштувань камери (brightness, contrast, etc.) |
+| GET | `/api/logs` | Діагностичні логи (in-memory ring buffer, фільтр за рівнем) |
 | GET | `/static/{path}` | Статичні файли фронтенду |
 
 Pseudocode sketch:
@@ -506,3 +510,4 @@ Items deferred from the current implementation cycle:
 | 2026-05-20 | v1.7 — Implemented Phase 12: shader-compatible methods/modes wired through models, pipeline, API, and frontend; focused tests passed; FidelityFX-SDK adoption analysis saved in `reports/fidelityfx_sdk_adoption.md` |
 | 2026-05-20 | v1.8 — Added optional external `OPENGL_GLSL` runtime selection with `moderngl` + `glcontext`, wired runtime choice into API/UI/config, and recorded a successful EGL smoke-test in `reports/external_shader_runtime_smoke.md` |
 | 2026-05-20 | v1.9 — Upgraded `OPENGL_GLSL` to a multi-pass pipeline, added `VULKAN_WGPU` runtime selection via `wgpu`, and exposed both runtimes through API/UI capability metadata |
+| 2026-05-20 | v1.10 — Security hardening (path traversal, XSS, unbounded state, async SSE), luma-chroma separation for restoration and shader upscalers, compact two-column UI with live camera preview, dynamic camera settings sliders, mode-aware parameter filtering, localStorage persistence, diagnostic logging API, Wiener FFT padding fix |

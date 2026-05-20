@@ -3,7 +3,7 @@
 > **Code:** SP_WUS
 > **Status:** draft
 > **Created:** 2026-05-20
-> **Updated:** 2026-05-20 (v1.9 — multi-pass OpenGL GLSL + Vulkan/wgpu shader runtimes)
+> **Updated:** 2026-05-20 (v1.10 — luma-chroma separation, relaxed restoration mode constraints, camera API)
 >
 > **Concept:** [C_WUS](./webcam_upscale.concept.md)
 > **Depends on specs:** none
@@ -868,9 +868,17 @@ Processing logic (pseudocode):
     FUNCTION RestoreImage(image, config, psf):
         start_time = NOW()
         focus_before = MeasureFocus(image)
-        result = COPY(image)
 
-        // Етап 1: DeBlur (якщо задано)
+        // Luma-chroma separation: обробка лише Y каналу для уникнення хроматичних артефактів
+        IF image.channels == 3:
+            ycrcb = RGB_TO_YCrCb(image)
+            result = ycrcb[Y_CHANNEL]    // лише яскравість
+            chroma = ycrcb[Cr, Cb]       // зберігаємо незмінними
+        ELSE:
+            result = COPY(image)
+            chroma = NULL
+
+        // Етап 1: DeBlur (якщо задано) — працює лише на luma
         IF config.deblur_method != NONE:
             IF config.deblur_method == WIENER:
                 IF psf IS NULL: RAISE PSF_REQUIRED
@@ -920,6 +928,11 @@ Processing logic (pseudocode):
                 result = IFFT_2D(enhanced_spectrum)
 
         result = CLIP(result, 0.0, 1.0)
+
+        // Merge luma back with original chroma
+        IF chroma IS NOT NULL:
+            result = YCrCb_TO_RGB(MERGE(result, chroma))
+
         focus_after = MeasureFocus(result)
         elapsed = NOW() - start_time
 
@@ -1398,3 +1411,4 @@ State diagram:
 | 2026-05-20 | v1.7 — Added shader-compatible spatial support: FSR_COMPAT, FSRCNNX_COMPAT, VSR_COMPAT methods; SHADER_ONLY and TEMPORAL_SHADER pipeline modes; explicit mode-to-shader invariants and verification scenarios |
 | 2026-05-20 | v1.8 — Added `shader_runtime` / `allow_shader_fallback` to shader-compatible upscale config and documented optional external `OPENGL_GLSL` runtime selection with explicit availability/error semantics |
 | 2026-05-20 | v1.9 — Extended shader runtime selection with `VULKAN_WGPU`, documented `AUTO` precedence (`OPENGL_GLSL` → `VULKAN_WGPU` → `COMPAT`), and specified the multi-pass external shader execution paths |
+| 2026-05-20 | v1.10 — Luma-chroma separation in RestoreImage: deblur and FFT enhancement operate on Y channel only (YCrCb), chroma preserved intact. Relaxed neural-only constraint for restoration modes (DEBLUR/FFT/FULL_RESTORE now accept any upscale method). Added camera capabilities/configure API endpoints, live preview frame endpoint, diagnostic logging |

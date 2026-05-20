@@ -172,9 +172,6 @@ NEURAL_PIPELINE_MODES = frozenset(
         PipelineMode.NEURAL_ONLY,
         PipelineMode.HYBRID,
         PipelineMode.MFSR_NEURAL,
-        PipelineMode.DEBLUR_UPSCALE,
-        PipelineMode.FFT_UPSCALE,
-        PipelineMode.FULL_RESTORE,
     }
 )
 

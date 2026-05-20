@@ -96,8 +96,11 @@ def estimate_psf(
 def _pad_kernel(kernel: np.ndarray, shape: tuple[int, int]) -> np.ndarray:
     padded = np.zeros(shape, dtype=np.float32)
     kh, kw = kernel.shape
+    cy, cx = kh // 2, kw // 2
     padded[:kh, :kw] = kernel
-    return np.fft.ifftshift(padded)
+    padded = np.roll(padded, -cy, axis=0)
+    padded = np.roll(padded, -cx, axis=1)
+    return padded
 
 
 def _wiener_deblur(image: np.ndarray, kernel: np.ndarray, snr_db: float) -> np.ndarray:
@@ -137,15 +140,24 @@ def _richardson_lucy(image: np.ndarray, kernel: np.ndarray, iterations: int) -> 
     return estimate
 
 
+def _safe_blur(image: np.ndarray, sigma: float) -> np.ndarray:
+    blurred = cv2.GaussianBlur(to_float32(image), (0, 0), sigma)
+    if blurred.ndim == 2 and image.ndim == 3:
+        blurred = blurred[..., np.newaxis]
+    return blurred
+
+
 def _compat_neural_deblur(image: np.ndarray, method: DeblurMethod) -> np.ndarray:
     sharpen = 1.35 if method == DeblurMethod.NAFNET else 1.5
-    blurred = cv2.GaussianBlur(to_float32(image), (0, 0), 1.1)
-    return clip_image(image + sharpen * (image - blurred))
+    array = to_float32(image)
+    blurred = _safe_blur(array, 1.1)
+    return clip_image(array + sharpen * (array - blurred))
 
 
 def _high_boost(image: np.ndarray, factor: float) -> np.ndarray:
-    blurred = cv2.GaussianBlur(to_float32(image), (0, 0), 1.0)
-    return clip_image(image + factor * (image - blurred))
+    array = to_float32(image)
+    blurred = _safe_blur(array, 1.0)
+    return clip_image(array + factor * (array - blurred))
 
 
 def _homomorphic_filter(image: np.ndarray, gamma_l: float, gamma_h: float) -> np.ndarray:
@@ -185,6 +197,41 @@ def _bandpass_filter(image: np.ndarray, low_cutoff: float, high_cutoff: float) -
     return clip_image(output)
 
 
+def _ensure_3d(image: np.ndarray) -> np.ndarray:
+    if image.ndim == 2:
+        return image[..., np.newaxis]
+    return image
+
+
+def _apply_deblur(luma: np.ndarray, config: RestorationConfig, psf_estimate: PSFEstimate | None) -> tuple[np.ndarray, PSFEstimate | None]:
+    work = _ensure_3d(luma)
+    if config.deblur_method == DeblurMethod.WIENER:
+        if psf_estimate is None:
+            raise WebcamUpscaleError("PSF_REQUIRED", "Wiener deblur requires PSF")
+        return _ensure_3d(_wiener_deblur(work, psf_estimate.kernel, config.wiener_snr)), psf_estimate
+    if config.deblur_method == DeblurMethod.RICHARDSON_LUCY:
+        if psf_estimate is None:
+            raise WebcamUpscaleError("PSF_REQUIRED", "Richardson-Lucy deblur requires PSF")
+        return _ensure_3d(_richardson_lucy(work, psf_estimate.kernel, config.rl_iterations)), psf_estimate
+    if config.deblur_method == DeblurMethod.BLIND:
+        psf_estimate = estimate_psf(work, PSFEstimationMethod.FFT_AUTO, config.psf_kernel_size)
+        return _ensure_3d(_wiener_deblur(work, psf_estimate.kernel, config.wiener_snr)), psf_estimate
+    if not config.deblur_model_path:
+        raise WebcamUpscaleError("DEBLUR_MODEL_NOT_FOUND", "Neural deblur model path is required")
+    return _ensure_3d(_compat_neural_deblur(work, config.deblur_method)), psf_estimate
+
+
+def _apply_fft(luma: np.ndarray, config: RestorationConfig) -> np.ndarray:
+    work = _ensure_3d(luma)
+    if config.fft_enhance == FFTEnhanceMethod.HIGH_BOOST:
+        return _ensure_3d(_high_boost(work, config.high_boost_factor))
+    if config.fft_enhance == FFTEnhanceMethod.HOMOMORPHIC:
+        return _ensure_3d(_homomorphic_filter(work, config.homomorphic_gamma_l, config.homomorphic_gamma_h))
+    if config.fft_enhance == FFTEnhanceMethod.BANDPASS:
+        return _ensure_3d(_bandpass_filter(work, config.bandpass_low_cutoff, config.bandpass_high_cutoff))
+    return _ensure_3d(work)
+
+
 def restore_image(
     image: np.ndarray,
     config: RestorationConfig,
@@ -196,32 +243,33 @@ def restore_image(
     start = time.perf_counter()
     array = to_float32(image)
     focus_before = measure_focus(array)
-    result = array.copy()
     psf_estimate = psf
+    is_color = array.shape[2] == 3
+
+    if is_color:
+        ycrcb = cv2.cvtColor(array, cv2.COLOR_RGB2YCrCb)
+        luma = ycrcb[..., 0:1]
+        chroma = ycrcb[..., 1:]
+    else:
+        luma = array
+        chroma = None
 
     if config.deblur_method != DeblurMethod.NONE:
-        if config.deblur_method == DeblurMethod.WIENER:
-            if psf_estimate is None:
-                raise WebcamUpscaleError("PSF_REQUIRED", "Wiener deblur requires PSF")
-            result = _wiener_deblur(result, psf_estimate.kernel, config.wiener_snr)
-        elif config.deblur_method == DeblurMethod.RICHARDSON_LUCY:
-            if psf_estimate is None:
-                raise WebcamUpscaleError("PSF_REQUIRED", "Richardson-Lucy deblur requires PSF")
-            result = _richardson_lucy(result, psf_estimate.kernel, config.rl_iterations)
-        elif config.deblur_method == DeblurMethod.BLIND:
-            psf_estimate = estimate_psf(result, PSFEstimationMethod.FFT_AUTO, config.psf_kernel_size)
-            result = _wiener_deblur(result, psf_estimate.kernel, config.wiener_snr)
-        else:
-            if not config.deblur_model_path:
-                raise WebcamUpscaleError("DEBLUR_MODEL_NOT_FOUND", "Neural deblur model path is required")
-            result = _compat_neural_deblur(result, config.deblur_method)
+        luma, psf_estimate = _apply_deblur(luma, config, psf_estimate)
 
-    if config.fft_enhance == FFTEnhanceMethod.HIGH_BOOST:
-        result = _high_boost(result, config.high_boost_factor)
-    elif config.fft_enhance == FFTEnhanceMethod.HOMOMORPHIC:
-        result = _homomorphic_filter(result, config.homomorphic_gamma_l, config.homomorphic_gamma_h)
-    elif config.fft_enhance == FFTEnhanceMethod.BANDPASS:
-        result = _bandpass_filter(result, config.bandpass_low_cutoff, config.bandpass_high_cutoff)
+    if config.fft_enhance != FFTEnhanceMethod.NONE:
+        luma = _apply_fft(luma, config)
+
+    if is_color and chroma is not None:
+        luma_2d = clip_image(luma)
+        if luma_2d.ndim == 3:
+            luma_2d = luma_2d[..., 0]
+        result = cv2.cvtColor(
+            np.dstack([luma_2d, chroma]).astype(np.float32),
+            cv2.COLOR_YCrCb2RGB,
+        )
+    else:
+        result = luma
 
     focus_after = measure_focus(result)
     if focus_after.score < focus_before.score:

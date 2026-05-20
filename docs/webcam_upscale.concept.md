@@ -3,7 +3,7 @@
 > **Code:** C_WUS
 > **Status:** draft
 > **Created:** 2026-05-20
-> **Updated:** 2026-05-20 (v1.6 — specialized shader upscale path and VSR-class backend framing)
+> **Updated:** 2026-05-20 (v1.7 — luma-chroma separation for restoration and shader upscalers)
 > **Author:** Claude (concept phase)
 > **Owner:** yavfast
 > **Complexity:** high
@@ -276,6 +276,14 @@ Point Spread Function (PSF) оптичної системи.
 зі зменшеним шумом, бо деконволюція посилює високочастотні компоненти
 (включаючи шум).
 
+**Luma-Chroma Separation (v1.7):** Деконволюція та FFT-обробка виконуються
+виключно на каналі яскравості (Y) в просторі YCrCb. Хроматичні канали (Cr, Cb)
+залишаються незмінними та об'єднуються з відновленим Y назад у RGB. Це усуває
+хроматичні артефакти (кольоровий fringing), які виникають при поканальній RGB
+деконволюції через різний характер blur у кожному каналі. Аналогічний підхід
+застосовується для shader-compatible upscalers (FSR_COMPAT, FSRCNNX_COMPAT,
+VSR_COMPAT) — detail boost виконується лише по luma каналу.
+
 **3.1.4. Відновлення зображення — FFT-обробка (Frequency Domain)**
 
 Аналіз у частотній області дає інструменти, які доповнюють просторові методи:
@@ -403,3 +411,4 @@ Shader-based path є допоміжним, а не альтернативою mo
 | 2026-05-20 | v1.4 — Frame Source: added IP camera support (RTSP/HTTP streams) alongside local camera |
 | 2026-05-20 | v1.5 — Clarified IP camera operational model: stream credentials stay runtime-only, Configure contract now explicitly covers manual browser/API entry of IP camera URL, timeout, and fps limit |
 | 2026-05-20 | v1.6 — Added specialized shader upscaling track: FSR-class and FSRCNNX-class shaders as optional spatial backends, RTX VSR-class systems as optional vendor-specific benchmark path, and explicit exclusion of game-style temporal upscalers from the webcam concept |
+| 2026-05-20 | v1.7 — Luma-chroma separation: restoration (DeBlur, FFT) and shader-compat upscalers (FSR/FSRCNNX/VSR) now operate on Y channel only, preserving chroma intact to eliminate chromatic artifacts |

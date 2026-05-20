@@ -811,34 +811,34 @@ def _detail_boost(image: np.ndarray, amount: float, sigma: float = 0.85) -> np.n
     return clip_image(array + amount * detail * _edge_weight(array))
 
 
-def _fsr_compat_upscale(image: np.ndarray, config: UpscaleConfig) -> np.ndarray:
-    prefiltered = _optional_denoise(image, config.shader_denoise, sigma_color=0.07)
-    upscaled = _resize(prefiltered, config.scale_factor)
-    return _detail_boost(upscaled, _resolve_sharpness(config), sigma=0.8)
-
-
-def _fsrcnnx_compat_upscale(image: np.ndarray, config: UpscaleConfig) -> np.ndarray:
-    prefiltered = _optional_denoise(image, config.shader_denoise, sigma_color=0.05)
-    array = to_float32(prefiltered)
-    amount = _resolve_sharpness(config)
-
+def _luma_upscale(image: np.ndarray, scale_factor: int, detail_amount: float, detail_sigma: float) -> np.ndarray:
+    array = to_float32(image)
     if array.shape[2] == 1:
-        return _detail_boost(_resize(array, config.scale_factor), amount, sigma=0.7)
+        return _detail_boost(_resize(array, scale_factor), detail_amount, sigma=detail_sigma)
 
     ycrcb = cv2.cvtColor(array, cv2.COLOR_RGB2YCrCb)
     y_channel, cr_channel, cb_channel = cv2.split(ycrcb)
 
-    upscaled_luma = _resize(y_channel[..., np.newaxis], config.scale_factor)[..., 0]
-    upscaled_luma = _detail_boost(upscaled_luma[..., np.newaxis], amount, sigma=0.7)[..., 0]
+    upscaled_luma = _resize(y_channel[..., np.newaxis], scale_factor)[..., 0]
+    upscaled_luma = _detail_boost(upscaled_luma[..., np.newaxis], detail_amount, sigma=detail_sigma)[..., 0]
 
-    upscaled_cr = _resize(cr_channel[..., np.newaxis], config.scale_factor)[..., 0]
-    upscaled_cb = _resize(cb_channel[..., np.newaxis], config.scale_factor)[..., 0]
+    upscaled_cr = _resize(cr_channel[..., np.newaxis], scale_factor)[..., 0]
+    upscaled_cb = _resize(cb_channel[..., np.newaxis], scale_factor)[..., 0]
 
     merged = np.stack([upscaled_luma, upscaled_cr, upscaled_cb], axis=-1).astype(np.float32)
     return clip_image(cv2.cvtColor(merged, cv2.COLOR_YCrCb2RGB))
 
 
+def _fsr_compat_upscale(image: np.ndarray, config: UpscaleConfig) -> np.ndarray:
+    prefiltered = _optional_denoise(image, config.shader_denoise, sigma_color=0.07)
+    return _luma_upscale(prefiltered, config.scale_factor, _resolve_sharpness(config), 0.8)
+
+
+def _fsrcnnx_compat_upscale(image: np.ndarray, config: UpscaleConfig) -> np.ndarray:
+    prefiltered = _optional_denoise(image, config.shader_denoise, sigma_color=0.05)
+    return _luma_upscale(prefiltered, config.scale_factor, _resolve_sharpness(config), 0.7)
+
+
 def _vsr_compat_upscale(image: np.ndarray, config: UpscaleConfig) -> np.ndarray:
     prefiltered = _optional_denoise(image, config.shader_denoise, sigma_color=0.09)
-    base = _fsrcnnx_compat_upscale(prefiltered, config)
-    return _detail_boost(base, _resolve_sharpness(config) * 0.55, sigma=1.1)
+    return _luma_upscale(prefiltered, config.scale_factor, _resolve_sharpness(config), 1.1)

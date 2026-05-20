@@ -7,241 +7,124 @@
   <link rel="stylesheet" href="/static/style.css" />
 </head>
 <body>
-  <div class="backdrop"></div>
-  <main class="page-shell">
-    <header class="hero">
-      <div>
-        <p class="eyebrow">Static Scene Super-Resolution Lab</p>
-        <h1>WebcamUpscale</h1>
-        <p class="lede">Прототип для локальних камер, IP-камер, відеофайлів і директорій кадрів з motion-aware accumulation, restoration та порівнянням режимів.</p>
-      </div>
-      <div class="hero-card" id="statusCard">
-        <span class="status-label">Статус</span>
-        <strong id="statusText">Готово до запуску</strong>
-        <span id="statusDetail">Очікується вибір джерела та конфігурації.</span>
-      </div>
-    </header>
+  <header class="toolbar">
+    <strong class="app-title">WebcamUpscale</strong>
+    <button id="runButton" type="button">Run Pipeline</button>
+    <button class="secondary" id="compareButton" type="button">Compare Modes</button>
+    <button class="secondary" id="testSourceButton" type="button">Test Source</button>
+    <div class="toolbar-status">
+      <span id="statusText">Loading...</span>
+      <span class="muted" id="statusDetail"></span>
+    </div>
+    <div class="progress-bar"><span id="progressFill"></span></div>
+  </header>
 
-    <section class="control-grid">
-      <article class="panel source-panel">
-        <h2>Джерело</h2>
-        <label>
-          <span>Тип джерела</span>
+  <main class="workspace">
+    <aside class="left-col">
+      <section class="panel">
+        <h3>Live Preview</h3>
+        <img id="livePreview" alt="Camera preview" />
+        <div class="preview-controls">
+          <label class="inline">
+            <input id="liveEnabled" type="checkbox" checked />
+            <span>Auto (1s)</span>
+          </label>
+          <button class="secondary small" id="refreshPreviewBtn" type="button">Refresh</button>
+        </div>
+      </section>
+
+      <details class="panel" open>
+        <summary><h3>Source</h3></summary>
+        <label><span>Type</span>
           <select id="sourceType">
-            <option value="CAMERA">Local Camera</option>
+            <option value="CAMERA">Camera</option>
             <option value="IP_CAMERA">IP Camera</option>
             <option value="FILE">File</option>
             <option value="DIRECTORY">Directory</option>
           </select>
         </label>
+        <label class="source-field" data-source="CAMERA"><span>Camera</span><select id="cameraIndex"></select></label>
+        <label class="source-field" data-source="IP_CAMERA"><span>URL</span><input id="streamUrl" type="text" placeholder="rtsp://user:pass@host/stream" /></label>
+        <label class="source-field" data-source="FILE"><span>File</span><select id="filePath"></select></label>
+        <label class="source-field" data-source="DIRECTORY"><span>Dir</span><select id="directoryPath"></select></label>
+        <div class="row3">
+          <label><span>Frames</span><input id="maxFrames" type="number" min="1" max="1000" value="8" /></label>
+          <label><span>FPS</span><input id="fpsLimit" type="number" min="0" step="0.1" placeholder="auto" /></label>
+          <label><span>Timeout</span><input id="timeoutSec" type="number" min="1" step="0.5" value="10" /></label>
+        </div>
+      </details>
 
-        <label class="source-field" data-source="CAMERA">
-          <span>Камера</span>
-          <select id="cameraIndex"></select>
-        </label>
+      <details class="panel" id="cameraSettingsPanel">
+        <summary><h3>Camera Settings</h3></summary>
+        <div id="cameraControls"><span class="muted">Select a camera to load controls</span></div>
+        <button class="secondary small" id="resetCameraBtn" type="button">Reset to Defaults</button>
+      </details>
 
-        <label class="source-field" data-source="IP_CAMERA">
-          <span>RTSP / HTTP URL</span>
-          <input id="streamUrl" type="text" placeholder="rtsp://user:pass@host/stream" />
-        </label>
-
-        <label class="source-field" data-source="FILE">
-          <span>Файл</span>
-          <select id="filePath"></select>
-        </label>
-
-        <label class="source-field" data-source="DIRECTORY">
-          <span>Директорія</span>
-          <select id="directoryPath"></select>
-        </label>
-
-        <div class="source-inline">
-          <label>
-            <span>Frames</span>
-            <input id="maxFrames" type="number" min="1" max="1000" value="8" />
+      <details class="panel" open>
+        <summary><h3>Pipeline</h3></summary>
+        <label><span>Mode</span><select id="mode"></select></label>
+        <div class="row2">
+          <label><span>Scale</span>
+            <select id="scaleFactor"><option value="2">2x</option><option value="4" selected>4x</option></select>
           </label>
-          <label>
-            <span>FPS Limit</span>
-            <input id="fpsLimit" type="number" min="0" step="0.1" placeholder="auto" />
+          <label><span>Upscale</span><select id="upscaleMethod"></select></label>
+        </div>
+        <label><span>Shader Runtime</span><select id="shaderRuntime"></select></label>
+        <label class="inline"><input id="allowShaderFallback" type="checkbox" checked /><span>Allow Shader Fallback</span></label>
+        <div class="row2">
+          <label><span>Motion</span><select id="motionMethod"><option value="MAE">MAE</option><option value="SSIM">SSIM</option></select></label>
+          <label><span>Threshold</span><input id="motionThreshold" type="number" step="0.01" value="0.02" /></label>
+        </div>
+        <div class="row2">
+          <label><span>Static px</span><input id="staticPixelThreshold" type="number" step="0.01" value="0.05" /></label>
+          <label><span>Overlap</span><input id="minOverlapRatio" type="number" min="0.1" max="1" step="0.05" value="0.5" /></label>
+        </div>
+        <div class="row2">
+          <label><span>Accumulation</span>
+            <select id="accumulationStrategy"><option>MEAN</option><option>MEDIAN</option><option>WEIGHTED</option><option>SUBPIXEL</option></select>
           </label>
-          <label>
-            <span>Timeout</span>
-            <input id="timeoutSec" type="number" min="1" step="0.5" value="10" />
+          <label><span>Noise Est.</span>
+            <select id="noiseEstimation"><option>NONE</option><option>MAD</option><option>STD</option></select>
           </label>
         </div>
-
-        <button class="secondary" id="testSourceButton" type="button">Test Source</button>
-      </article>
-
-      <article class="panel config-panel">
-        <h2>Pipeline</h2>
-        <div class="config-grid">
-          <label>
-            <span>Mode</span>
-            <select id="mode">
-              <option value="BASELINE">BASELINE</option>
-              <option value="SHADER_ONLY">SHADER_ONLY</option>
-              <option value="TEMPORAL_ONLY">TEMPORAL_ONLY</option>
-              <option value="TEMPORAL_SHADER">TEMPORAL_SHADER</option>
-              <option value="NEURAL_ONLY">NEURAL_ONLY</option>
-              <option value="HYBRID">HYBRID</option>
-              <option value="MFSR">MFSR</option>
-              <option value="MFSR_NEURAL">MFSR_NEURAL</option>
-              <option value="DEBLUR_UPSCALE">DEBLUR_UPSCALE</option>
-              <option value="FFT_UPSCALE">FFT_UPSCALE</option>
-              <option value="FULL_RESTORE">FULL_RESTORE</option>
-            </select>
-          </label>
-          <label>
-            <span>Motion Method</span>
-            <select id="motionMethod">
-              <option value="MAE">MAE</option>
-              <option value="SSIM">SSIM</option>
-            </select>
-          </label>
-          <label>
-            <span>Motion Threshold</span>
-            <input id="motionThreshold" type="number" step="0.01" value="0.02" />
-          </label>
-          <label>
-            <span>Static Pixel Threshold</span>
-            <input id="staticPixelThreshold" type="number" step="0.01" value="0.05" />
-          </label>
-          <label>
-            <span>Min Overlap Ratio</span>
-            <input id="minOverlapRatio" type="number" min="0.1" max="1" step="0.05" value="0.5" />
-          </label>
-          <label>
-            <span>Accumulation Strategy</span>
-            <select id="accumulationStrategy">
-              <option value="MEAN">MEAN</option>
-              <option value="MEDIAN">MEDIAN</option>
-              <option value="WEIGHTED">WEIGHTED</option>
-              <option value="SUBPIXEL">SUBPIXEL</option>
-            </select>
-          </label>
-          <label>
-            <span>Noise Estimation</span>
-            <select id="noiseEstimation">
-              <option value="NONE">NONE</option>
-              <option value="MAD">MAD</option>
-              <option value="STD">STD</option>
-            </select>
-          </label>
-          <label>
-            <span>Scale</span>
-            <select id="scaleFactor">
-              <option value="2">2x</option>
-              <option value="4" selected>4x</option>
-            </select>
-          </label>
-          <label>
-            <span>Upscale Method</span>
-            <select id="upscaleMethod">
-              <option value="BICUBIC">BICUBIC</option>
-              <option value="REAL_ESRGAN">REAL_ESRGAN</option>
-              <option value="SWINIR">SWINIR</option>
-              <option value="HAT">HAT</option>
-              <option value="MFSR">MFSR</option>
-              <option value="FSR_COMPAT">FSR_COMPAT</option>
-              <option value="FSRCNNX_COMPAT">FSRCNNX_COMPAT</option>
-              <option value="VSR_COMPAT">VSR_COMPAT</option>
-            </select>
-          </label>
-          <label>
-            <span>Shader Runtime</span>
-            <select id="shaderRuntime">
-              <option value="AUTO">AUTO</option>
-              <option value="COMPAT">COMPAT</option>
-              <option value="OPENGL_GLSL">OPENGL_GLSL</option>
-              <option value="VULKAN_WGPU">VULKAN_WGPU</option>
-            </select>
-          </label>
-          <label>
-            <span>Allow Shader Fallback</span>
-            <input id="allowShaderFallback" type="checkbox" checked />
-          </label>
-          <label>
-            <span>Upscale Model</span>
-            <select id="upscaleModelPath"></select>
-          </label>
-          <label>
-            <span>DeBlur Method</span>
-            <select id="deblurMethod">
-              <option value="NONE">NONE</option>
-              <option value="WIENER">WIENER</option>
-              <option value="RICHARDSON_LUCY">RICHARDSON_LUCY</option>
-              <option value="BLIND">BLIND</option>
-              <option value="NAFNET">NAFNET</option>
-              <option value="RESTORMER">RESTORMER</option>
-            </select>
-          </label>
-          <label>
-            <span>FFT Enhance</span>
-            <select id="fftEnhance">
-              <option value="NONE">NONE</option>
-              <option value="HIGH_BOOST">HIGH_BOOST</option>
-              <option value="HOMOMORPHIC">HOMOMORPHIC</option>
-              <option value="BANDPASS">BANDPASS</option>
-            </select>
-          </label>
-          <label>
-            <span>DeBlur Model</span>
-            <select id="deblurModelPath"></select>
-          </label>
+        <label><span>DeBlur</span>
+          <select id="deblurMethod"><option>NONE</option><option>WIENER</option><option>RICHARDSON_LUCY</option><option>BLIND</option><option>NAFNET</option><option>RESTORMER</option></select>
+        </label>
+        <label><span>FFT</span>
+          <select id="fftEnhance"><option>NONE</option><option>HIGH_BOOST</option><option>HOMOMORPHIC</option><option>BANDPASS</option></select>
+        </label>
+        <div class="row2">
+          <label><span>Upscale Model</span><select id="upscaleModelPath"></select></label>
+          <label><span>DeBlur Model</span><select id="deblurModelPath"></select></label>
         </div>
-      </article>
+      </details>
+    </aside>
 
-      <article class="panel run-panel">
-        <h2>Run</h2>
-        <div class="actions">
-          <button id="runButton" type="button">Run Pipeline</button>
-          <button class="secondary" id="compareButton" type="button">Compare Available Modes</button>
+    <section class="right-col">
+      <div class="panel results-panel">
+        <h3>Results <span class="muted" id="resultSummary"></span></h3>
+        <div class="stage-grid">
+          <figure><img id="imageOriginal" alt="Original" /><figcaption>Original</figcaption></figure>
+          <figure><img id="imageAccumulated" alt="Accumulated" /><figcaption>Accumulated</figcaption></figure>
+          <figure><img id="imageRestored" alt="Restored" /><figcaption>Restored</figcaption></figure>
+          <figure><img id="imageUpscaled" alt="Upscaled" /><figcaption>Upscaled</figcaption></figure>
         </div>
-        <div class="progress-block">
-          <div class="progress-bar"><span id="progressFill"></span></div>
-          <pre id="eventLog"></pre>
-        </div>
-      </article>
-    </section>
-
-    <section class="panel result-panel">
-      <div class="result-header">
-        <h2>Stage Images</h2>
-        <p id="resultSummary">Ще немає виконаних запусків.</p>
       </div>
-      <div class="image-grid">
-        <figure>
-          <img id="imageOriginal" alt="Original frame" />
-          <figcaption>Original</figcaption>
-        </figure>
-        <figure>
-          <img id="imageAccumulated" alt="Accumulated frame" />
-          <figcaption>Accumulated</figcaption>
-        </figure>
-        <figure>
-          <img id="imageRestored" alt="Restored frame" />
-          <figcaption>Restored</figcaption>
-        </figure>
-        <figure>
-          <img id="imageUpscaled" alt="Upscaled frame" />
-          <figcaption>Upscaled</figcaption>
-        </figure>
-      </div>
-    </section>
 
-    <section class="panel metrics-panel">
-      <h2>Metrics</h2>
-      <table>
-        <thead>
-          <tr>
-            <th>Metric</th>
-            <th>Value</th>
-          </tr>
-        </thead>
-        <tbody id="metricsBody"></tbody>
-      </table>
+      <div class="panel">
+        <h3>Metrics</h3>
+        <table>
+          <thead><tr><th>Metric</th><th>Value</th></tr></thead>
+          <tbody id="metricsBody"></tbody>
+        </table>
+      </div>
+
       <div id="compareResults" class="compare-results"></div>
+
+      <details class="panel">
+        <summary><h3>Event Log</h3></summary>
+        <pre id="eventLog"></pre>
+      </details>
     </section>
   </main>
   <script type="module" src="/static/app.js"></script>
