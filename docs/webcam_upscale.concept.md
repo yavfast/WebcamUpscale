@@ -3,7 +3,7 @@
 > **Code:** C_WUS
 > **Status:** draft
 > **Created:** 2026-05-20
-> **Updated:** 2026-05-20 (v1.5 — IP camera operational constraints and entry flow)
+> **Updated:** 2026-05-20 (v1.6 — specialized shader upscale path and VSR-class backend framing)
 > **Author:** Claude (concept phase)
 > **Owner:** yavfast
 > **Complexity:** high
@@ -50,18 +50,22 @@
 | Вхід — реальний потік з камери | Робота з синтетичними даними лише для калібровки, основна оцінка — на реальному вході |
 | IP-камера — runtime-джерело | RTSP/HTTP URL може містити credentials, тому вони мають залишатися лише в runtime-конфігурації та не потрапляти у звіти, статус-події чи збережені конфіги без явної дії користувача |
 | Дослідницький, не продакшн контекст | Пріоритет — якість результату та розуміння trade-offs, не latency чи throughput |
+| Shader backends are optional | FSR/FSRCNNX/VSR-class paths залежать від GPU, renderer та driver capabilities, тому portable fallback залишається обов'язковим |
+| Third-party shaders stay external | Проєкт адаптує й порівнює shader backends, але не робить сторонній shader code обов'язковою частиною core algorithm |
 | Модульність піпелайну | Кожен етап обробки — незалежний, замінний блок для порівняння альтернатив |
 | Кількісна оцінка якості | Кожен підхід оцінюється метриками (PSNR, SSIM, LPIPS), а не лише візуально |
 
 **Scope — що це IS:**
 - Дослідження методів підвищення роздільної здатності в умовах статичної сцени
 - Побудова модульного прототипу для порівняння підходів
+- Порівняння portable shader upscalers та vendor-specific video enhancement backends як допоміжних spatial paths
 - Кількісна та візуальна оцінка результатів
 
 **Scope — що це IS NOT:**
 - Не система реального часу для продакшн-використання
 - Не обробка відео з рухомими об'єктами (motion estimation/compensation)
 - Не тренування нових нейромережевих моделей (використовуємо pretrained)
+- Не жорстка залежність від vendor-exclusive video enhancement stack або пропрієтарного shader runtime
 
 **Rollback strategy:** дослідницький проєкт без зовнішніх залежностей —
 будь-який етап можна відкинути без наслідків для інших систем.
@@ -105,7 +109,8 @@
 | **Motion Analyzer** | Аналізує рух між кадрами. У режимі strict — бінарна класифікація static/dynamic. У режимі adaptive — при виявленні глобального зсуву оцінює вектор зміщення та виділяє спільний регіон (overlap ROI) для накопичення; при локальному русі — будує маску статичних пікселів |
 | **Temporal Accumulator** | Накопичує інформацію з N кадрів статичної сцени. Може реалізовувати різні стратегії: усереднення, медіану, зважене усереднення, субпіксельну реєстрацію |
 | **Image Restorer** | Відновлення різкості та підвищення контрасту зображення перед апскейлом. Включає DeBlur (деконволюція — Wiener, Richardson-Lucy, blind, neural) та FFT-обробку (аналіз спектру, фільтрація частот, PSF estimation) |
-| **Spatial Upscaler** | Підвищує роздільну здатність одного зображення. Реалізує конкретний метод SR: інтерполяцію, класичний MFSR, або нейромережу |
+| **Spatial Upscaler** | Підвищує роздільну здатність одного зображення. Реалізує конкретний метод SR: інтерполяцію, класичний MFSR, нейромережу або спеціалізований shader backend |
+| **Shader Runtime Adapter** | Виконує спеціалізовані GPU shader chains (FSR-class, FSRCNNX-class, Anime4K-like або vendor VSR analogs), керує compatibility backend'у, scale limits, luma/chroma path та fallback'ами |
 | **Quality Evaluator** | Обчислює метрики якості, зберігає результати для порівняння |
 | **Pipeline** | Оркестрація: пов'язує етапи в ланцюг, керує конфігурацією |
 
@@ -156,8 +161,10 @@ Camera ──[frame]──▶ Motion Analyzer
 | Mode | Temporal | Restoration | Spatial | Description |
 |------|----------|-------------|---------|-------------|
 | **Baseline** | skip (1 кадр) | skip | Bicubic | Контрольний рівень |
+| **Shader-only** | skip (1 кадр) | skip | Shader SR | Однокадровий GPU shader baseline (FSR/FSRCNNX/Anime4K-like) |
 | **Temporal-only** | N кадрів → accumulation | skip | Bicubic | Виграш від часового накопичення |
 | **Neural-only** | skip (1 кадр) | skip | Neural SR | Можливості нейромережі на сирому вході |
+| **Temporal+Shader** | N кадрів → accumulation | skip | Shader SR | Накопичення + portable shader upscaling |
 | **Hybrid** | N кадрів → accumulation | skip | Neural SR | Накопичення + нейромережний апскейл |
 | **MFSR** | N кадрів → subpixel + fusion | skip | — | Класичний мультифреймовий SR |
 | **MFSR+Neural** | N кадрів → subpixel | skip | Neural SR | Реєстрація + нейромережа |
@@ -296,10 +303,33 @@ Point Spread Function (PSF) оптичної системи.
 
 Методи для порівняння:
 - **Bicubic interpolation** — baseline, без навчання
+- **FSR-class shader** — швидкий single-frame edge-adaptive upscaler з вбудованим sharpening. Корисний як дешевий GPU baseline або post-accumulation enhancer, але не додає нової часової інформації
+- **FSRCNNX / Anime4K-like shader** — важчі single-frame shader pipelines з вищою суб'єктивною якістю, часто орієнтовані на luma plane та фіксований scale factor
 - **Real-ESRGAN** — нейромережа, тренована на реальних деградаціях (шум, стиснення, blur)
 - **SwinIR / HAT** — transformer-based SR моделі з високою якістю
 - **Multi-frame SR (MFSR)** — класичний підхід: shift-and-add або iterative
   back-projection на основі субпіксельних зміщень
+
+Shader-based path є допоміжним, а не альтернативою motion-aware temporal частині.
+Він може працювати:
+- як single-frame baseline на одному вибраному кадрі
+- як fast post-processing поверх accumulated/restored LR зображення
+- як optional vendor-specific benchmark path (RTX Video Super Resolution-class)
+
+Практичне трактування:
+- **FSR.glsl-подібні шейдери** належать до просторового класу. Вони можуть
+  замінити bicubic у single-frame або post-accumulation режимі, але не
+  замінюють Motion Analyzer / Temporal Accumulator.
+- **FSRCNNX-подібні шейдери** розглядаються як shader-embedded neural upscale:
+  якісніші за FSR-class, але жорсткіше прив'язані до render backend, scale band
+  і порядку проходів.
+- **RTX VSR аналоги** моделюються як opaque optional backend того самого
+  Spatial Upscaler stage. Вони корисні для benchmark comparison на підтримуваних
+  GPU, але не входять до обов'язкових інваріантів core pipeline.
+- **FSR2/FSR3/DLSS-class temporal game upscalers** не вважаються plain-shader
+  рішенням для webcam streams, бо покладаються на motion vectors / depth buffers,
+  яких камера не надає. Часовий виграш у цьому проєкті має походити з власної
+  multi-frame registration, а не з зовнішнього game-style temporal upscaler.
 
 **3.1.6. Метрики якості**
 
@@ -329,6 +359,10 @@ Point Spread Function (PSF) оптичної системи.
 | Невірна оцінка PSF | Wiener/RL з неправильною PSF створює артефакти (ringing). Blind deconvolution або neural deblur як fallback |
 | Зображення вже в фокусі (немає blur) | FFT focus measure показує високу різкість → DeBlur пропускається (no-op). Уникаємо over-sharpening |
 | Сильне стиснення деградує частотний спектр | FFT-аналіз бачить артефакти стиснення як фальшиві високочастотні компоненти. Потребує попередньої фільтрації або обережного порогу |
+| GPU shader backend unavailable або несумісний з renderer | Pipeline повертається до bicubic або model-based upscaler; shader mode не блокує виконання |
+| Shader має вбудований sharpen після DeBlur/FFT | Застосовується lower-sharpness profile або вимикається додатковий sharpen, щоб уникнути halos та over-sharpening |
+| Shader обмежений x2/luma-only path | Пайплайн використовує shader тільки в підтримуваному scale band, а chroma / решту масштабу делегує стандартному scaler |
+| Vendor VSR backend відсутній поза підтримуваним GPU/driver stack | Розглядається як optional benchmark path; відсутність підтримки не змінює core pipeline |
 
 ## 4. Integration Points  {#C_WUS_04}
 
@@ -338,6 +372,9 @@ Point Spread Function (PSF) оптичної системи.
 - Бібліотека комп'ютерного зору для захоплення кадрів та базових операцій
 - V4L2 API (Linux) для низькорівневого налаштування параметрів камери
 - Pretrained SR моделі (Real-ESRGAN, SwinIR, HAT — публічно доступні weights)
+- GPU shader execution backend для offscreen-проходів (OpenGL, Vulkan, libplacebo/mpv-style shader pipeline або еквівалент)
+- Optional vendor video enhancement backend для RTX Video Super Resolution-class експериментів
+- Third-party shader assets, що постачаються окремо відповідно до власних ліцензій
 - Pretrained DeBlur моделі (NAFNet, Restormer — публічно доступні weights)
 - FFT-бібліотека для частотного аналізу та фільтрації
 - Бібліотека для обчислення метрик якості (PSNR, SSIM, LPIPS)
@@ -351,9 +388,9 @@ Point Spread Function (PSF) оптичної системи.
 | Contract | Description |
 |----------|-------------|
 | **Capture → Accumulate → Restore → Upscale** | Основний піпелайн: від захоплення кадрів через відновлення до HR результату |
-| **Compare modes** | Запуск усіх режимів піпелайну на одному наборі кадрів з порівнянням метрик |
+| **Compare modes** | Запуск усіх режимів піпелайну, включно з classical, neural та shader-based spatial backends, на одному наборі кадрів з порівнянням метрик |
 | **Evaluate** | Обчислення метрик якості для довільного зображення або пари (output, reference) |
-| **Configure** | Налаштування параметрів кожного етапу й джерела: локальна камера, IP-камера, файл або директорія; для IP-камери окремо задаються URL потоку, timeout та fps-limit |
+| **Configure** | Налаштування параметрів кожного етапу й джерела: локальна камера, IP-камера, файл або директорія; для IP-камери окремо задаються URL потоку, timeout та fps-limit; для shader backend'ів окремо задаються тип backend'у, профіль sharpen/fallback і допустимий scale band |
 
 ## Changelog
 
@@ -365,3 +402,4 @@ Point Spread Function (PSF) оптичної системи.
 | 2026-05-20 | v1.3 — Motion Detector → Motion Analyzer: tri-state classification (STATIC/SHIFTED/LOCAL_MOTION). SHIFTED: displacement estimation + overlap ROI extraction. LOCAL_MOTION: static pixel mask. Updated data flow diagram and edge cases |
 | 2026-05-20 | v1.4 — Frame Source: added IP camera support (RTSP/HTTP streams) alongside local camera |
 | 2026-05-20 | v1.5 — Clarified IP camera operational model: stream credentials stay runtime-only, Configure contract now explicitly covers manual browser/API entry of IP camera URL, timeout, and fps limit |
+| 2026-05-20 | v1.6 — Added specialized shader upscaling track: FSR-class and FSRCNNX-class shaders as optional spatial backends, RTX VSR-class systems as optional vendor-specific benchmark path, and explicit exclusion of game-style temporal upscalers from the webcam concept |

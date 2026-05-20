@@ -9,8 +9,9 @@ This directory holds **per-task context files**.
 
 ## Active Tasks
 
-- [task_C_WUS](task_C_WUS.md) — `claude-session` — `fix` — Webcam Upscale static-scene SR research
+(none)
 
 ## Recently Completed
 
-(none yet)
+- [task_20260520_1652_shader-path](task_20260520_1652_shader-path.md) — `claude-session` — `concept` — Shader-based SR concept extension for C_WUS
+- [task_C_WUS](task_C_WUS.md) — `claude-session` — `propagate` — Webcam Upscale static-scene SR research

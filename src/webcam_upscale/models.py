@@ -1,0 +1,660 @@
+from __future__ import annotations
+
+from enum import Enum
+from pathlib import Path
+from typing import Any
+
+import numpy as np
+from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
+
+from .utils import redact_stream_url
+
+
+class ModelBase(BaseModel):
+    model_config = ConfigDict(arbitrary_types_allowed=True, validate_assignment=True)
+
+
+class FrameSourceType(str, Enum):
+    CAMERA = "CAMERA"
+    IP_CAMERA = "IP_CAMERA"
+    FILE = "FILE"
+    DIRECTORY = "DIRECTORY"
+
+
+class MotionMethod(str, Enum):
+    MAE = "MAE"
+    SSIM = "SSIM"
+
+
+class MotionClass(str, Enum):
+    STATIC = "STATIC"
+    SHIFTED = "SHIFTED"
+    LOCAL_MOTION = "LOCAL_MOTION"
+
+
+class AccumulationStrategy(str, Enum):
+    MEAN = "MEAN"
+    MEDIAN = "MEDIAN"
+    WEIGHTED = "WEIGHTED"
+    SUBPIXEL = "SUBPIXEL"
+
+
+class NoiseEstimation(str, Enum):
+    MAD = "MAD"
+    STD = "STD"
+    NONE = "NONE"
+
+
+class UpscaleMethod(str, Enum):
+    BICUBIC = "BICUBIC"
+    REAL_ESRGAN = "REAL_ESRGAN"
+    SWINIR = "SWINIR"
+    HAT = "HAT"
+    MFSR = "MFSR"
+
+
+class DeviceType(str, Enum):
+    CPU = "CPU"
+    GPU = "GPU"
+
+
+class DeblurMethod(str, Enum):
+    NONE = "NONE"
+    WIENER = "WIENER"
+    RICHARDSON_LUCY = "RICHARDSON_LUCY"
+    BLIND = "BLIND"
+    NAFNET = "NAFNET"
+    RESTORMER = "RESTORMER"
+
+
+class FFTEnhanceMethod(str, Enum):
+    NONE = "NONE"
+    HIGH_BOOST = "HIGH_BOOST"
+    HOMOMORPHIC = "HOMOMORPHIC"
+    BANDPASS = "BANDPASS"
+
+
+class PSFEstimationMethod(str, Enum):
+    NONE = "NONE"
+    FFT_AUTO = "FFT_AUTO"
+    GAUSSIAN = "GAUSSIAN"
+    DISK = "DISK"
+    BLIND = "BLIND"
+
+
+class BlurType(str, Enum):
+    GAUSSIAN = "GAUSSIAN"
+    DISK = "DISK"
+    MOTION = "MOTION"
+    UNKNOWN = "UNKNOWN"
+
+
+class PipelineMode(str, Enum):
+    BASELINE = "BASELINE"
+    TEMPORAL_ONLY = "TEMPORAL_ONLY"
+    NEURAL_ONLY = "NEURAL_ONLY"
+    HYBRID = "HYBRID"
+    MFSR = "MFSR"
+    MFSR_NEURAL = "MFSR_NEURAL"
+    DEBLUR_UPSCALE = "DEBLUR_UPSCALE"
+    FFT_UPSCALE = "FFT_UPSCALE"
+    FULL_RESTORE = "FULL_RESTORE"
+
+
+class PrimaryMetric(str, Enum):
+    PSNR = "PSNR"
+    SSIM = "SSIM"
+    LPIPS = "LPIPS"
+    BRISQUE = "BRISQUE"
+    NIQE = "NIQE"
+
+
+class PowerLineFrequency(str, Enum):
+    DISABLED = "DISABLED"
+    HZ_50 = "50HZ"
+    HZ_60 = "60HZ"
+
+
+class Frame(ModelBase):
+    pixels: np.ndarray
+    width: int
+    height: int
+    channels: int
+    timestamp: float
+    source_id: str
+
+    @field_validator("pixels", mode="before")
+    @classmethod
+    def validate_pixels(cls, value: Any) -> np.ndarray:
+        array = np.asarray(value)
+        if array.ndim not in (2, 3):
+            raise ValueError("pixels must be 2D or 3D")
+        if array.ndim == 2:
+            array = array[..., np.newaxis]
+        if array.shape[2] not in (1, 3):
+            raise ValueError("channels must be 1 or 3")
+        if array.dtype not in (np.uint8, np.float32):
+            if np.issubdtype(array.dtype, np.floating):
+                array = array.astype(np.float32)
+            else:
+                raise ValueError("pixels dtype must be uint8 or float32")
+        return array
+
+    @model_validator(mode="after")
+    def validate_frame(self) -> "Frame":
+        if self.width <= 0 or self.height <= 0:
+            raise ValueError("width and height must be positive")
+        if self.channels not in (1, 3):
+            raise ValueError("channels must be 1 or 3")
+        if self.timestamp < 0:
+            raise ValueError("timestamp must be >= 0")
+        if not self.source_id:
+            raise ValueError("source_id must be non-empty")
+        if self.pixels.shape != (self.height, self.width, self.channels):
+            raise ValueError("pixels shape must match height/width/channels")
+        return self
+
+    @classmethod
+    def from_array(cls, pixels: np.ndarray, timestamp: float, source_id: str) -> "Frame":
+        array = np.asarray(pixels)
+        if array.ndim == 2:
+            array = array[..., np.newaxis]
+        return cls(
+            pixels=array,
+            width=array.shape[1],
+            height=array.shape[0],
+            channels=array.shape[2],
+            timestamp=timestamp,
+            source_id=source_id,
+        )
+
+
+class FrameBuffer(ModelBase):
+    frames: list[Frame] = Field(default_factory=list)
+    max_size: int = 30
+    reference_frame: Frame | None = None
+
+    @model_validator(mode="after")
+    def validate_buffer(self) -> "FrameBuffer":
+        if not 1 <= self.max_size <= 1000:
+            raise ValueError("max_size must be between 1 and 1000")
+        if self.frames:
+            width = self.frames[0].width
+            height = self.frames[0].height
+            channels = self.frames[0].channels
+            for frame in self.frames:
+                if (frame.width, frame.height, frame.channels) != (width, height, channels):
+                    raise ValueError("all frames in buffer must have equal dimensions")
+        if self.reference_frame and self.frames:
+            first = self.frames[0]
+            if (
+                self.reference_frame.width,
+                self.reference_frame.height,
+                self.reference_frame.channels,
+            ) != (first.width, first.height, first.channels):
+                raise ValueError("reference_frame must match buffered frame dimensions")
+        if len(self.frames) > self.max_size:
+            self.frames = self.frames[-self.max_size :]
+        return self
+
+    def add_frame(self, frame: Frame) -> None:
+        if self.frames:
+            first = self.frames[0]
+            if (frame.width, frame.height, frame.channels) != (first.width, first.height, first.channels):
+                raise ValueError("frame dimensions must match buffer dimensions")
+        self.frames.append(frame)
+        if len(self.frames) > self.max_size:
+            self.frames.pop(0)
+
+
+class MotionResult(ModelBase):
+    motion_class: MotionClass
+    score: float
+    threshold: float
+    method: MotionMethod
+    displacement: tuple[float, float] | None = None
+    overlap_roi: tuple[int, int, int, int] | None = None
+    overlap_ratio: float | None = None
+    static_mask: np.ndarray | None = None
+    static_ratio: float | None = None
+
+    @field_validator("static_mask", mode="before")
+    @classmethod
+    def validate_static_mask(cls, value: Any) -> np.ndarray | None:
+        if value is None:
+            return None
+        array = np.asarray(value, dtype=bool)
+        if array.ndim != 2:
+            raise ValueError("static_mask must be 2D")
+        return array
+
+    @model_validator(mode="after")
+    def validate_motion_result(self) -> "MotionResult":
+        if self.score < 0 or self.threshold <= 0:
+            raise ValueError("score must be >= 0 and threshold > 0")
+        if self.motion_class == MotionClass.STATIC:
+            if any(
+                value is not None
+                for value in (self.displacement, self.overlap_roi, self.overlap_ratio, self.static_mask, self.static_ratio)
+            ):
+                raise ValueError("STATIC motion must not contain shift or mask data")
+        if self.motion_class == MotionClass.SHIFTED:
+            if self.displacement is None or self.overlap_roi is None or self.overlap_ratio is None:
+                raise ValueError("SHIFTED motion requires displacement and overlap")
+            if self.static_mask is not None or self.static_ratio is not None:
+                raise ValueError("SHIFTED motion cannot contain static mask")
+        if self.motion_class == MotionClass.LOCAL_MOTION:
+            if self.static_mask is None or self.static_ratio is None:
+                raise ValueError("LOCAL_MOTION requires static mask and ratio")
+            if self.displacement is not None or self.overlap_roi is not None or self.overlap_ratio is not None:
+                raise ValueError("LOCAL_MOTION cannot contain shift data")
+        return self
+
+
+class AccumulationConfig(ModelBase):
+    strategy: AccumulationStrategy = AccumulationStrategy.MEAN
+    frame_count: int = 16
+    noise_estimation: NoiseEstimation = NoiseEstimation.NONE
+
+    @model_validator(mode="after")
+    def validate_accumulation(self) -> "AccumulationConfig":
+        if not 2 <= self.frame_count <= 1000:
+            raise ValueError("frame_count must be between 2 and 1000")
+        if self.strategy == AccumulationStrategy.WEIGHTED and self.noise_estimation == NoiseEstimation.NONE:
+            raise ValueError("WEIGHTED accumulation requires noise_estimation")
+        return self
+
+
+class AccumulationResult(ModelBase):
+    image: np.ndarray
+    frame_count: int
+    strategy: AccumulationStrategy
+    offsets: list[tuple[float, float]] | None = None
+
+    @field_validator("image", mode="before")
+    @classmethod
+    def validate_accumulated_image(cls, value: Any) -> np.ndarray:
+        array = np.asarray(value)
+        if not np.issubdtype(array.dtype, np.floating):
+            array = array.astype(np.float32)
+        return np.clip(array.astype(np.float32), 0.0, 1.0)
+
+    @model_validator(mode="after")
+    def validate_accumulation_result(self) -> "AccumulationResult":
+        if self.frame_count < 1:
+            raise ValueError("frame_count must be >= 1")
+        if self.strategy == AccumulationStrategy.SUBPIXEL and not self.offsets:
+            raise ValueError("SUBPIXEL accumulation requires offsets")
+        if self.strategy != AccumulationStrategy.SUBPIXEL and self.offsets is not None:
+            raise ValueError("offsets are only valid for SUBPIXEL accumulation")
+        return self
+
+
+class UpscaleConfig(ModelBase):
+    method: UpscaleMethod = UpscaleMethod.BICUBIC
+    scale_factor: int = 4
+    model_path: str | None = None
+    device: DeviceType = DeviceType.CPU
+
+    @model_validator(mode="after")
+    def validate_upscale_config(self) -> "UpscaleConfig":
+        if self.scale_factor not in (2, 4):
+            raise ValueError("scale_factor must be 2 or 4")
+        if self.method in {UpscaleMethod.REAL_ESRGAN, UpscaleMethod.SWINIR, UpscaleMethod.HAT}:
+            if not self.model_path:
+                raise ValueError("model_path is required for neural upscale methods")
+            if not Path(self.model_path).exists():
+                raise ValueError("model_path must exist for neural upscale methods")
+        return self
+
+
+class UpscaleResult(ModelBase):
+    image: np.ndarray
+    scale_factor: int
+    method: UpscaleMethod
+    processing_time_sec: float
+
+    @field_validator("image", mode="before")
+    @classmethod
+    def validate_upscaled_image(cls, value: Any) -> np.ndarray:
+        return np.clip(np.asarray(value).astype(np.float32), 0.0, 1.0)
+
+    @model_validator(mode="after")
+    def validate_upscale_result(self) -> "UpscaleResult":
+        if self.scale_factor not in (2, 4):
+            raise ValueError("scale_factor must be 2 or 4")
+        if self.processing_time_sec < 0:
+            raise ValueError("processing_time_sec must be >= 0")
+        return self
+
+
+class RestorationConfig(ModelBase):
+    enabled: bool = False
+    deblur_method: DeblurMethod = DeblurMethod.NONE
+    fft_enhance: FFTEnhanceMethod = FFTEnhanceMethod.NONE
+    psf_estimation: PSFEstimationMethod = PSFEstimationMethod.NONE
+    psf_kernel_size: int = 15
+    psf_sigma: float = 2.0
+    psf_radius: float = 5.0
+    wiener_snr: float = 30.0
+    rl_iterations: int = 30
+    deblur_model_path: str | None = None
+    high_boost_factor: float = 1.5
+    homomorphic_gamma_l: float = 0.5
+    homomorphic_gamma_h: float = 2.0
+    bandpass_low_cutoff: float = 0.05
+    bandpass_high_cutoff: float = 0.8
+    device: DeviceType = DeviceType.CPU
+
+    @model_validator(mode="after")
+    def validate_restoration_config(self) -> "RestorationConfig":
+        if self.psf_kernel_size < 3 or self.psf_kernel_size > 51 or self.psf_kernel_size % 2 == 0:
+            raise ValueError("psf_kernel_size must be an odd integer between 3 and 51")
+        if self.psf_sigma <= 0 or self.psf_radius <= 0:
+            raise ValueError("psf_sigma and psf_radius must be > 0")
+        if self.wiener_snr <= 0 or not 1 <= self.rl_iterations <= 500:
+            raise ValueError("invalid Wiener SNR or Richardson-Lucy iterations")
+        if self.high_boost_factor <= 1.0:
+            raise ValueError("high_boost_factor must be > 1.0")
+        if not 0.0 < self.bandpass_low_cutoff < self.bandpass_high_cutoff < 1.0:
+            raise ValueError("bandpass cutoffs must satisfy 0 < low < high < 1")
+        if not 0.0 < self.homomorphic_gamma_l < self.homomorphic_gamma_h:
+            raise ValueError("homomorphic gamma values must satisfy 0 < gamma_l < gamma_h")
+        if self.deblur_method in {DeblurMethod.WIENER, DeblurMethod.RICHARDSON_LUCY} and self.psf_estimation == PSFEstimationMethod.NONE:
+            raise ValueError("PSF estimation must be configured for Wiener and Richardson-Lucy")
+        if self.deblur_method in {DeblurMethod.NAFNET, DeblurMethod.RESTORMER}:
+            if not self.deblur_model_path:
+                raise ValueError("deblur_model_path is required for neural deblur methods")
+            if not Path(self.deblur_model_path).exists():
+                raise ValueError("deblur_model_path must exist for neural deblur methods")
+        return self
+
+
+class FocusMeasure(ModelBase):
+    score: float
+    high_freq_energy: float
+    total_energy: float
+    is_in_focus: bool
+
+    @model_validator(mode="after")
+    def validate_focus_measure(self) -> "FocusMeasure":
+        if self.total_energy <= 0:
+            raise ValueError("total_energy must be > 0")
+        if self.high_freq_energy < 0 or self.high_freq_energy > self.total_energy:
+            raise ValueError("high_freq_energy must be within [0, total_energy]")
+        if not 0.0 <= self.score <= 1.0:
+            raise ValueError("score must be in [0, 1]")
+        return self
+
+
+class PSFEstimate(ModelBase):
+    kernel: np.ndarray
+    kernel_size: int
+    estimation_method: PSFEstimationMethod
+    blur_type: BlurType = BlurType.UNKNOWN
+    estimated_radius: float | None = None
+
+    @field_validator("kernel", mode="before")
+    @classmethod
+    def validate_kernel(cls, value: Any) -> np.ndarray:
+        kernel = np.asarray(value, dtype=np.float32)
+        return kernel
+
+    @model_validator(mode="after")
+    def validate_psf(self) -> "PSFEstimate":
+        if self.kernel_size < 3 or self.kernel_size % 2 == 0:
+            raise ValueError("kernel_size must be odd and >= 3")
+        if self.kernel.shape != (self.kernel_size, self.kernel_size):
+            raise ValueError("kernel shape must match kernel_size")
+        total = float(self.kernel.sum())
+        if not np.isfinite(total) or total <= 0:
+            raise ValueError("kernel must have positive finite sum")
+        normalized = (self.kernel / total).astype(np.float32)
+        if np.any(normalized < 0):
+            raise ValueError("kernel values must be non-negative")
+        object.__setattr__(self, "kernel", normalized)
+        return self
+
+
+class RestorationResult(ModelBase):
+    image: np.ndarray
+    deblur_method: DeblurMethod
+    fft_method: FFTEnhanceMethod
+    psf_estimate: PSFEstimate | None = None
+    focus_before: FocusMeasure
+    focus_after: FocusMeasure
+    processing_time_sec: float
+
+    @field_validator("image", mode="before")
+    @classmethod
+    def validate_restored_image(cls, value: Any) -> np.ndarray:
+        return np.clip(np.asarray(value).astype(np.float32), 0.0, 1.0)
+
+    @model_validator(mode="after")
+    def validate_restoration_result(self) -> "RestorationResult":
+        if self.processing_time_sec < 0:
+            raise ValueError("processing_time_sec must be >= 0")
+        return self
+
+
+class QualityMetrics(ModelBase):
+    psnr: float | None = None
+    ssim: float | None = None
+    lpips: float | None = None
+    brisque: float | None = None
+    niqe: float | None = None
+
+    @model_validator(mode="after")
+    def validate_quality_metrics(self) -> "QualityMetrics":
+        if all(value is None for value in (self.psnr, self.ssim, self.lpips, self.brisque, self.niqe)):
+            raise ValueError("at least one metric must be provided")
+        return self
+
+
+class FrameSourceConfig(ModelBase):
+    type: FrameSourceType
+    camera_index: int = 0
+    stream_url: str | None = None
+    file_path: str | None = None
+    directory_path: str | None = None
+    max_frames: int = 100
+    fps_limit: float | None = None
+    connection_timeout_sec: float = 10.0
+
+    @model_validator(mode="after")
+    def validate_source(self) -> "FrameSourceConfig":
+        if not 1 <= self.max_frames <= 10000:
+            raise ValueError("max_frames must be between 1 and 10000")
+        if self.fps_limit is not None and self.fps_limit <= 0:
+            raise ValueError("fps_limit must be > 0")
+        if self.connection_timeout_sec <= 0:
+            raise ValueError("connection_timeout_sec must be > 0")
+        if self.type == FrameSourceType.CAMERA and self.camera_index < 0:
+            raise ValueError("camera_index must be >= 0")
+        if self.type == FrameSourceType.IP_CAMERA:
+            if not self.stream_url:
+                raise ValueError("stream_url is required for IP_CAMERA")
+            if not self.stream_url.startswith(("rtsp://", "http://", "https://")):
+                raise ValueError("stream_url must start with rtsp:// or http://")
+        if self.type == FrameSourceType.FILE:
+            if not self.file_path:
+                raise ValueError("file_path is required for FILE")
+            if not Path(self.file_path).exists():
+                raise ValueError("file_path must exist")
+        if self.type == FrameSourceType.DIRECTORY:
+            if not self.directory_path:
+                raise ValueError("directory_path is required for DIRECTORY")
+            if not Path(self.directory_path).is_dir():
+                raise ValueError("directory_path must exist and be a directory")
+        return self
+
+    def redacted_stream_url(self) -> str | None:
+        return redact_stream_url(self.stream_url)
+
+
+class CameraConfig(ModelBase):
+    enabled: bool = True
+    sharpness: int | None = 1
+    contrast: int | None = None
+    brightness: int | None = None
+    gain: int | None = 0
+    saturation: int | None = None
+    gamma: int | None = None
+    resolution_width: int | None = None
+    resolution_height: int | None = None
+    backlight_compensation: int | None = None
+    power_line_frequency: PowerLineFrequency | None = None
+
+    @model_validator(mode="after")
+    def validate_camera_config(self) -> "CameraConfig":
+        if self.resolution_width is not None and self.resolution_width <= 0:
+            raise ValueError("resolution_width must be > 0")
+        if self.resolution_height is not None and self.resolution_height <= 0:
+            raise ValueError("resolution_height must be > 0")
+        return self
+
+
+class CameraControlInfo(ModelBase):
+    name: str
+    min_value: int
+    max_value: int
+    step: int = 1
+    default_value: int
+    current_value: int
+
+    @model_validator(mode="after")
+    def validate_control(self) -> "CameraControlInfo":
+        if not self.name:
+            raise ValueError("name must be non-empty")
+        if self.max_value < self.min_value:
+            raise ValueError("max_value must be >= min_value")
+        if self.step <= 0:
+            raise ValueError("step must be > 0")
+        if not self.min_value <= self.default_value <= self.max_value:
+            raise ValueError("default_value must be within range")
+        if not self.min_value <= self.current_value <= self.max_value:
+            raise ValueError("current_value must be within range")
+        return self
+
+
+class CameraCapabilities(ModelBase):
+    camera_index: int
+    camera_name: str
+    supported_resolutions: list[tuple[int, int]]
+    controls: list[CameraControlInfo]
+
+    @model_validator(mode="after")
+    def validate_capabilities(self) -> "CameraCapabilities":
+        if self.camera_index < 0:
+            raise ValueError("camera_index must be >= 0")
+        if not self.camera_name:
+            raise ValueError("camera_name must be non-empty")
+        if not self.supported_resolutions:
+            raise ValueError("supported_resolutions must be non-empty")
+        return self
+
+
+class ComparisonEntry(ModelBase):
+    mode: PipelineMode
+    metrics: QualityMetrics
+    processing_time_sec: float
+    output_image_path: str
+
+    @model_validator(mode="after")
+    def validate_comparison_entry(self) -> "ComparisonEntry":
+        if self.processing_time_sec < 0:
+            raise ValueError("processing_time_sec must be >= 0")
+        if not self.output_image_path:
+            raise ValueError("output_image_path must be non-empty")
+        return self
+
+
+class ComparisonReport(ModelBase):
+    entries: list[ComparisonEntry]
+    input_description: str
+    primary_metric: PrimaryMetric = PrimaryMetric.PSNR
+    best_mode: PipelineMode
+
+    @model_validator(mode="after")
+    def validate_comparison_report(self) -> "ComparisonReport":
+        if len(self.entries) < 2:
+            raise ValueError("comparison report requires at least two entries")
+        if not self.input_description:
+            raise ValueError("input_description must be non-empty")
+        modes = [entry.mode for entry in self.entries]
+        if len(set(modes)) != len(modes):
+            raise ValueError("comparison report modes must be unique")
+        if self.best_mode not in modes:
+            raise ValueError("best_mode must be present in report entries")
+        return self
+
+
+class PipelineConfig(ModelBase):
+    mode: PipelineMode
+    source: FrameSourceConfig
+    camera: CameraConfig | None = None
+    motion_threshold: float | None = None
+    motion_method: MotionMethod = MotionMethod.MAE
+    min_overlap_ratio: float = 0.5
+    static_pixel_threshold: float = 0.05
+    accumulation: AccumulationConfig | None = None
+    restoration: RestorationConfig | None = None
+    upscale: UpscaleConfig
+    reference_image_path: str | None = None
+
+    @model_validator(mode="after")
+    def validate_pipeline_config(self) -> "PipelineConfig":
+        if self.motion_threshold is None:
+            self.motion_threshold = 0.95 if self.motion_method == MotionMethod.SSIM else 0.02
+        if self.motion_threshold <= 0:
+            raise ValueError("motion_threshold must be > 0")
+        if not 0.0 < self.min_overlap_ratio <= 1.0:
+            raise ValueError("min_overlap_ratio must be in (0, 1]")
+        if self.static_pixel_threshold <= 0:
+            raise ValueError("static_pixel_threshold must be > 0")
+        if self.reference_image_path is not None and not Path(self.reference_image_path).exists():
+            raise ValueError("reference_image_path must exist")
+
+        needs_accumulation = self.mode in {
+            PipelineMode.TEMPORAL_ONLY,
+            PipelineMode.HYBRID,
+            PipelineMode.MFSR,
+            PipelineMode.MFSR_NEURAL,
+            PipelineMode.DEBLUR_UPSCALE,
+            PipelineMode.FFT_UPSCALE,
+            PipelineMode.FULL_RESTORE,
+        }
+        needs_restoration = self.mode in {
+            PipelineMode.DEBLUR_UPSCALE,
+            PipelineMode.FFT_UPSCALE,
+            PipelineMode.FULL_RESTORE,
+        }
+
+        if needs_accumulation and self.accumulation is None:
+            raise ValueError("accumulation config is required for this mode")
+        if self.mode in {PipelineMode.BASELINE, PipelineMode.NEURAL_ONLY} and self.accumulation is not None:
+            pass
+        if self.mode in {PipelineMode.MFSR, PipelineMode.MFSR_NEURAL} and self.accumulation is not None:
+            if self.accumulation.strategy != AccumulationStrategy.SUBPIXEL:
+                raise ValueError("MFSR modes require SUBPIXEL accumulation")
+        if needs_restoration:
+            if self.restoration is None or not self.restoration.enabled:
+                raise ValueError("restoration config with enabled=true is required for this mode")
+        if self.mode == PipelineMode.DEBLUR_UPSCALE and self.restoration and self.restoration.deblur_method == DeblurMethod.NONE:
+            raise ValueError("DEBLUR_UPSCALE requires deblur_method")
+        if self.mode == PipelineMode.FFT_UPSCALE and self.restoration and self.restoration.fft_enhance == FFTEnhanceMethod.NONE:
+            raise ValueError("FFT_UPSCALE requires fft_enhance")
+        if self.mode == PipelineMode.FULL_RESTORE and self.restoration:
+            if self.restoration.deblur_method == DeblurMethod.NONE or self.restoration.fft_enhance == FFTEnhanceMethod.NONE:
+                raise ValueError("FULL_RESTORE requires both deblur and FFT enhancement")
+
+        if self.mode == PipelineMode.BASELINE and self.upscale.method != UpscaleMethod.BICUBIC:
+            raise ValueError("BASELINE requires BICUBIC upscale")
+        if self.mode == PipelineMode.TEMPORAL_ONLY and self.upscale.method != UpscaleMethod.BICUBIC:
+            raise ValueError("TEMPORAL_ONLY requires BICUBIC upscale")
+        if self.mode in {PipelineMode.NEURAL_ONLY, PipelineMode.HYBRID, PipelineMode.DEBLUR_UPSCALE, PipelineMode.FFT_UPSCALE, PipelineMode.FULL_RESTORE, PipelineMode.MFSR_NEURAL}:
+            if self.upscale.method not in {UpscaleMethod.REAL_ESRGAN, UpscaleMethod.SWINIR, UpscaleMethod.HAT}:
+                raise ValueError("selected mode requires a neural upscale method")
+        if self.mode == PipelineMode.MFSR and self.upscale.method != UpscaleMethod.MFSR:
+            raise ValueError("MFSR mode requires UpscaleMethod.MFSR")
+        return self

@@ -1,9 +1,9 @@
 # Implementation Plan: Webcam Image Upscale  {#PL_WUS}
 
 > **Code:** PL_WUS
-> **Status:** in-progress
+> **Status:** completed
 > **Created:** 2026-05-20
-> **Updated:** 2026-05-20 (v1.4 — IP camera API/UI flow and verification coverage)
+> **Updated:** 2026-05-20 (v1.5 — phases 1-9 implemented, tested, reviewed, verified)
 >
 > **Concept:** [C_WUS](./webcam_upscale.concept.md)
 > **Specification:** [SP_WUS](./webcam_upscale.sp.md)
@@ -77,15 +77,15 @@ WebcamUpscale/
 
 ## Progress
 
-- [ ] Phase 1 — Project scaffolding & data models
-- [ ] Phase 2 — Frame capture & motion detection
-- [ ] Phase 3 — Temporal accumulation
-- [ ] Phase 4 — Image restoration (DeBlur + FFT)
-- [ ] Phase 5 — Spatial upscaling
-- [ ] Phase 6 — Quality metrics
-- [ ] Phase 7 — Pipeline orchestration & comparison
-- [ ] Phase 8 — API server
-- [ ] Phase 9 — Web frontend
+- [x] Phase 1 — Project scaffolding & data models
+- [x] Phase 2 — Frame capture & motion detection
+- [x] Phase 3 — Temporal accumulation
+- [x] Phase 4 — Image restoration (DeBlur + FFT)
+- [x] Phase 5 — Spatial upscaling
+- [x] Phase 6 — Quality metrics
+- [x] Phase 7 — Pipeline orchestration & comparison
+- [x] Phase 8 — API server
+- [x] Phase 9 — Web frontend
 - [backlog] Phase 10 — GPU optimization & model management
 - [backlog] Phase 11 — Batch processing & export
 
@@ -472,3 +472,4 @@ Items deferred from the current implementation cycle:
 | 2026-05-20 | v1.2 — Added CameraConfig, CameraCapabilities, CameraControlInfo to Phase 1 models. Added QueryCameraCapabilities, ConfigureCamera contracts to Phase 2 |
 | 2026-05-20 | v1.3 — DetectMotion → AnalyzeMotion in Phase 2 (tri-state: STATIC/SHIFTED/LOCAL_MOTION). Phase 3 accumulation now ROI/mask-aware. Updated spec references |
 | 2026-05-20 | v1.4 — Clarified end-to-end IP camera support in the implementation plan: Goal and project structure updated, Phase 2 added redaction note, Phase 8 specifies manual IP camera entry and redacted API payloads, Phase 9 adds IP camera controls and source test flow |
+| 2026-05-20 | v1.5 — Implemented phases 1-9: Python package, FastAPI server, browser UI, functional tests, clean-context review fixups, and live verification. Execution artifacts saved in `reports/` |

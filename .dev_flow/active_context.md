@@ -8,13 +8,14 @@ only lists what is active and what has recently completed.
 
 | Task | Phase | Status | Contributors | Updated |
 |------|-------|--------|--------------|---------|
-| [task_C_WUS](tasks/task_C_WUS.md) — Webcam Upscale concept+spec+plan | fix | in-progress | claude-session | 2026-05-20 15:54 |
 
 ## Recently Completed
 
 | Task | Phase | Completed | Contributors | Result |
 |------|-------|-----------|--------------|--------|
+| [task_20260520_1652_shader-path](tasks/task_20260520_1652_shader-path.md) — Shader-based SR concept extension | concept | 2026-05-20 16:52 | claude-session | Concept updated: added optional FSR/FSRCNNX/VSR-style shader backend framing and constraints |
+| [task_C_WUS](tasks/task_C_WUS.md) — Webcam Upscale concept+spec+plan | propagate | 2026-05-20 16:34 | claude-session | Full prototype implemented; `pytest` passed; review and live verify reports saved in `reports/` |
 
 ## Notes
 
-Greenfield research project — no existing code or docs.
+Prototype implemented; no active tasks at the moment.

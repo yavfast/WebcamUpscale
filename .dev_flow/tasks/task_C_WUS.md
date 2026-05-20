@@ -2,16 +2,16 @@
 
 > **Task ID:** `task_C_WUS`
 > **Created:** 2026-05-20 13:50
-> **Last updated:** 2026-05-20 15:54
-> **Status:** `in-progress`
+> **Last updated:** 2026-05-20 16:34
+> **Status:** `done`
 > **Contributors:** `claude-session`
 
 ## Current Work Item
 
 | Field | Value |
 |-------|-------|
-| **Document** | concept/spec/plan — [docs/webcam_upscale.concept.md](../../docs/webcam_upscale.concept.md), [docs/webcam_upscale.sp.md](../../docs/webcam_upscale.sp.md), [docs/webcam_upscale.plan.md](../../docs/webcam_upscale.plan.md) |
-| **Pipeline phase** | fix |
+| **Document** | propagation — [docs/webcam_upscale.plan.md](../../docs/webcam_upscale.plan.md), [reports/implementation_report.md](../../reports/implementation_report.md), [reports/test_report.md](../../reports/test_report.md), [reports/review_report.md](../../reports/review_report.md), [reports/verify_report.md](../../reports/verify_report.md) |
+| **Pipeline phase** | propagate |
 | **Traceable ID** | C_WUS / SP_WUS / PL_WUS |
 
 ## Description
@@ -68,8 +68,32 @@ image quality beyond what single-frame methods can achieve. — claude-session
 **Activity:**
 - 15:54 — Updated concept/spec/plan for IP camera runtime constraints, API/UI flow, and verification scenarios
 
+### Subtask: Implement prototype from plan
+> Author: `claude-session` — Created: 16:02 — Last updated: 16:34 — Status: `done`
+
+**Goal:** Реалізувати phases 1-9 плану, виконати test/review/verify і зберегти звіти в `reports/`.
+
+**Progress:**
+- [x] Validate docs before implementation
+- [x] Create project scaffold and core modules
+- [x] Implement API and frontend
+- [x] Add functional tests and run them
+- [x] Run clean-context review and verification
+- [x] Save reports and sync docs/context
+
+**Activity:**
+- 16:34 — Finalized reports in `reports/`, updated plan status to completed, and closed the dev-flow task after propagate
+- 16:22 — Live verify passed: root, source discovery, preview endpoint, pipeline run, SSE status, and results endpoint checked against running uvicorn server
+- 16:20 — Clean-context review re-run passed with no blocking findings after follow-up fixes
+- 16:18 — Full test suite passed: `27 passed`
+- 16:15 — Fixed review findings: SHIFTED ROI alignment, MFSR_NEURAL sizing, baseline restoration gating, compare fallback metric, preview endpoint routing
+- 16:11 — Implemented package, API, frontend, and functional test suite
+- 16:02 — Started implementation phase from PL_WUS; reports will be stored under `reports/`
+
 ## Coordination Notes
 
+- 16:34 [claude-session] — Propagate complete: plan marked completed, task closed, reports persisted in `reports/`
+- 16:02 [claude-session] — Entered implement phase: building full prototype per PL_WUS, with execution artifacts and reports stored in `reports/`
 - 15:54 [claude-session] — Docs-only fix: clarified IP camera support in concept/spec/plan, including manual browser/API entry flow, redaction rule for credentialed URLs, and verification scenarios
 - 14:45 [claude-session] — Implementation plan PL_WUS created: 9 phases, Python + FastAPI + vanilla JS, full project structure
 - 14:30 [claude-session] — Updated concept & spec v1.1: added Image Restorer (DeBlur + FFT). +4 data structures, +3 contracts, 3 new pipeline modes
@@ -87,9 +111,15 @@ image quality beyond what single-frame methods can achieve. — claude-session
 | Concept | `docs/webcam_upscale.concept.md` | Main concept — static-scene SR research — `claude-session` |
 | Spec | `docs/webcam_upscale.sp.md` | Full specification — data structures, contracts, verification — `claude-session` |
 | Plan | `docs/webcam_upscale.plan.md` | Implementation plan — 9 phases, Python+FastAPI+JS — `claude-session` |
+| Report | `reports/implementation_report.md` | Delivery summary for phases 1-9 implementation — `claude-session` |
+| Report | `reports/test_report.md` | Functional test results (`27 passed`) — `claude-session` |
+| Report | `reports/review_report.md` | Clean-context review outcome and residual risks — `claude-session` |
+| Report | `reports/verify_report.md` | Live uvicorn smoke verification results — `claude-session` |
 
 ## Shared Activity Log
 
+- 16:34 [claude-session] — task completed: implementation, test, review, verify, propagate
+- 16:02 [claude-session] — phase boundary: fix → implement
 - 15:54 [claude-session] — docs-only fix: IP camera support clarified across concept/spec/plan
 - 14:45 [claude-session] — plan PL_WUS created: 9 phases
 - 14:30 [claude-session] — concept C_WUS v1.1 + spec SP_WUS v1.1: DeBlur & FFT restoration stage added
