@@ -15,6 +15,8 @@ const accumulationStrategy = document.getElementById('accumulationStrategy');
 const noiseEstimation = document.getElementById('noiseEstimation');
 const scaleFactor = document.getElementById('scaleFactor');
 const upscaleMethod = document.getElementById('upscaleMethod');
+const shaderRuntime = document.getElementById('shaderRuntime');
+const allowShaderFallback = document.getElementById('allowShaderFallback');
 const upscaleModelPath = document.getElementById('upscaleModelPath');
 const deblurMethod = document.getElementById('deblurMethod');
 const fftEnhance = document.getElementById('fftEnhance');
@@ -32,6 +34,28 @@ const imageRestored = document.getElementById('imageRestored');
 const imageUpscaled = document.getElementById('imageUpscaled');
 
 const stageOrder = ['CONFIGURING_CAMERA', 'CAPTURING', 'ANALYZING_MOTION', 'ACCUMULATING', 'RESTORING', 'UPSCALING', 'EVALUATING', 'COMPLETED'];
+const singleFrameModes = ['BASELINE', 'SHADER_ONLY', 'NEURAL_ONLY'];
+const restorationModes = ['DEBLUR_UPSCALE', 'FFT_UPSCALE', 'FULL_RESTORE'];
+const shaderMethods = ['FSR_COMPAT', 'FSRCNNX_COMPAT', 'VSR_COMPAT'];
+
+let _rawStreamUrl = '';
+
+function escapeHtml(text) {
+  const el = document.createElement('span');
+  el.textContent = String(text);
+  return el.innerHTML;
+}
+
+function setSelectOptions(select, values) {
+  const previous = select.value;
+  select.innerHTML = values.map((entry) => {
+    const safe = escapeHtml(entry);
+    return `<option value="${safe}">${safe}</option>`;
+  }).join('');
+  if (values.includes(previous)) {
+    select.value = previous;
+  }
+}
 
 function setStatus(title, detail) {
   statusText.textContent = title;
@@ -58,13 +82,13 @@ function updateSourceFields() {
 
 function maskStreamInput() {
   if (!streamUrl.value) return;
-  streamUrl.dataset.rawValue = streamUrl.dataset.rawValue || streamUrl.value;
+  if (!_rawStreamUrl) _rawStreamUrl = streamUrl.value;
   streamUrl.value = streamUrl.value.replace(/:(.*?)@/, ':***@');
 }
 
 function unmaskStreamInput() {
-  if (streamUrl.dataset.rawValue) {
-    streamUrl.value = streamUrl.dataset.rawValue;
+  if (_rawStreamUrl) {
+    streamUrl.value = _rawStreamUrl;
   }
 }
 
@@ -87,7 +111,7 @@ function buildSourceConfig() {
     base.camera_index = Number(cameraIndex.value || 0);
   }
   if (sourceType.value === 'IP_CAMERA') {
-    base.stream_url = streamUrl.dataset.rawValue || streamUrl.value;
+    base.stream_url = _rawStreamUrl || streamUrl.value;
   }
   if (sourceType.value === 'FILE') {
     base.file_path = selectedValue(filePath);
@@ -133,6 +157,10 @@ function buildUpscaleConfig(methodOverride = null) {
   if (['REAL_ESRGAN', 'SWINIR', 'HAT'].includes(method)) {
     config.model_path = selectedValue(upscaleModelPath);
   }
+  if (shaderMethods.includes(method)) {
+    config.shader_runtime = shaderRuntime.value;
+    config.allow_shader_fallback = allowShaderFallback.checked;
+  }
   return config;
 }
 
@@ -148,7 +176,7 @@ function buildPipelineConfig(modeOverride = null, upscaleMethodOverride = null) 
     upscale: buildUpscaleConfig(upscaleMethodOverride),
   };
 
-  if (!['BASELINE', 'NEURAL_ONLY'].includes(pipelineMode)) {
+  if (!singleFrameModes.includes(pipelineMode)) {
     config.accumulation = {
       strategy: accumulationStrategy.value,
       frame_count: Number(maxFrames.value || 8),
@@ -157,11 +185,15 @@ function buildPipelineConfig(modeOverride = null, upscaleMethodOverride = null) 
   }
 
   const restoration = buildRestorationConfig();
-  if (restoration && !['BASELINE', 'NEURAL_ONLY'].includes(pipelineMode)) {
+  if (restoration && restorationModes.includes(pipelineMode)) {
     config.restoration = restoration;
   }
 
   return config;
+}
+
+function selectedShaderMethod() {
+  return shaderMethods.includes(upscaleMethod.value) ? upscaleMethod.value : 'FSR_COMPAT';
 }
 
 async function fetchJson(url, options = {}) {
@@ -190,14 +222,22 @@ function renderStageImages(stageImages) {
 }
 
 function renderCompare(report) {
-  compareResults.innerHTML = report.entries.map((entry) => `
-    <article class="compare-card">
-      <strong>${entry.mode}</strong>
-      <p>Time: ${Number(entry.processing_time_sec).toFixed(2)}s</p>
-      <p>Primary metrics: PSNR ${entry.metrics.psnr ?? '—'}, SSIM ${entry.metrics.ssim ?? '—'}</p>
-      <img src="${entry.image_url}" alt="${entry.mode}" />
-    </article>
-  `).join('');
+  compareResults.innerHTML = '';
+  report.entries.forEach((entry) => {
+    const card = document.createElement('article');
+    card.className = 'compare-card';
+    const title = document.createElement('strong');
+    title.textContent = entry.mode;
+    const timePara = document.createElement('p');
+    timePara.textContent = `Time: ${Number(entry.processing_time_sec).toFixed(2)}s`;
+    const metricsPara = document.createElement('p');
+    metricsPara.textContent = `Primary metrics: PSNR ${entry.metrics.psnr ?? '—'}, SSIM ${entry.metrics.ssim ?? '—'}`;
+    const img = document.createElement('img');
+    img.src = entry.image_url;
+    img.alt = entry.mode;
+    card.append(title, timePara, metricsPara, img);
+    compareResults.appendChild(card);
+  });
 }
 
 function updateProgress(stage) {
@@ -223,6 +263,20 @@ async function loadSources() {
     .concat(models.models.map((entry) => `<option value="${entry}">${entry}</option>`));
   upscaleModelPath.innerHTML = modelOptions.join('');
   deblurModelPath.innerHTML = modelOptions.join('');
+
+  if (Array.isArray(models.upscale_methods)) {
+    setSelectOptions(upscaleMethod, models.upscale_methods);
+  }
+  if (Array.isArray(models.pipeline_modes)) {
+    setSelectOptions(mode, models.pipeline_modes);
+  }
+  if (Array.isArray(models.shader_runtimes)) {
+    setSelectOptions(shaderRuntime, models.shader_runtimes.map((entry) => entry.runtime));
+    const unavailableRuntimes = models.shader_runtimes
+      .filter((entry) => !entry.available)
+      .map((entry) => `${entry.runtime}: ${entry.reason || 'unavailable'}`);
+    shaderRuntime.title = unavailableRuntimes.join('\n');
+  }
 }
 
 async function testSource() {
@@ -276,7 +330,7 @@ async function runPipeline() {
 }
 
 function availableCompareModes() {
-  const modes = ['BASELINE', 'TEMPORAL_ONLY', 'MFSR'];
+  const modes = ['BASELINE', 'SHADER_ONLY', 'TEMPORAL_ONLY', 'TEMPORAL_SHADER', 'MFSR'];
   if (selectedValue(upscaleModelPath)) {
     modes.push('NEURAL_ONLY', 'HYBRID', 'MFSR_NEURAL', 'DEBLUR_UPSCALE', 'FFT_UPSCALE', 'FULL_RESTORE');
   }
@@ -290,14 +344,21 @@ function configForMode(modeName) {
   if (modeName === 'TEMPORAL_ONLY') {
     return buildPipelineConfig('TEMPORAL_ONLY', 'BICUBIC');
   }
+  if (modeName === 'SHADER_ONLY') {
+    return buildPipelineConfig('SHADER_ONLY', selectedShaderMethod());
+  }
+  if (modeName === 'TEMPORAL_SHADER') {
+    return buildPipelineConfig('TEMPORAL_SHADER', selectedShaderMethod());
+  }
   if (modeName === 'MFSR') {
     const config = buildPipelineConfig('MFSR', 'MFSR');
     config.accumulation.strategy = 'SUBPIXEL';
     return config;
   }
 
-  const config = buildPipelineConfig(modeName, upscaleMethod.value === 'BICUBIC' ? 'REAL_ESRGAN' : upscaleMethod.value);
-  if (!config.accumulation && !['BASELINE', 'NEURAL_ONLY'].includes(modeName)) {
+  const neuralFallback = shaderMethods.includes(upscaleMethod.value) || upscaleMethod.value === 'BICUBIC' ? 'REAL_ESRGAN' : upscaleMethod.value;
+  const config = buildPipelineConfig(modeName, neuralFallback);
+  if (!config.accumulation && !singleFrameModes.includes(modeName)) {
     config.accumulation = { strategy: accumulationStrategy.value, frame_count: Number(maxFrames.value || 8), noise_estimation: noiseEstimation.value };
   }
   if (['MFSR_NEURAL'].includes(modeName)) {

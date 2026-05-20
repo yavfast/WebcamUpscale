@@ -80,7 +80,9 @@
             <span>Mode</span>
             <select id="mode">
               <option value="BASELINE">BASELINE</option>
+              <option value="SHADER_ONLY">SHADER_ONLY</option>
               <option value="TEMPORAL_ONLY">TEMPORAL_ONLY</option>
+              <option value="TEMPORAL_SHADER">TEMPORAL_SHADER</option>
               <option value="NEURAL_ONLY">NEURAL_ONLY</option>
               <option value="HYBRID">HYBRID</option>
               <option value="MFSR">MFSR</option>
@@ -141,7 +143,23 @@
               <option value="SWINIR">SWINIR</option>
               <option value="HAT">HAT</option>
               <option value="MFSR">MFSR</option>
+              <option value="FSR_COMPAT">FSR_COMPAT</option>
+              <option value="FSRCNNX_COMPAT">FSRCNNX_COMPAT</option>
+              <option value="VSR_COMPAT">VSR_COMPAT</option>
             </select>
+          </label>
+          <label>
+            <span>Shader Runtime</span>
+            <select id="shaderRuntime">
+              <option value="AUTO">AUTO</option>
+              <option value="COMPAT">COMPAT</option>
+              <option value="OPENGL_GLSL">OPENGL_GLSL</option>
+              <option value="VULKAN_WGPU">VULKAN_WGPU</option>
+            </select>
+          </label>
+          <label>
+            <span>Allow Shader Fallback</span>
+            <input id="allowShaderFallback" type="checkbox" checked />
           </label>
           <label>
             <span>Upscale Model</span>

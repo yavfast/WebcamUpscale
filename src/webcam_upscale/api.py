@@ -1,6 +1,9 @@
 from __future__ import annotations
 
+import asyncio
+import collections
 import json
+import re
 import threading
 import time
 import uuid
@@ -18,9 +21,18 @@ from pydantic import BaseModel, Field
 from .capture import capture_frames
 from .config import save_json
 from .exceptions import WebcamUpscaleError
-from .models import FrameSourceConfig, PipelineConfig, PrimaryMetric
+from .models import FrameSourceConfig, PipelineConfig, PipelineMode, PrimaryMetric, SHADER_UPSCALE_METHODS, ShaderRuntimeType, UpscaleMethod
 from .pipeline import compare_modes, run_pipeline
+from .shader_runtime import describe_shader_backend, list_external_shader_runtimes
 from .utils import describe_source, ensure_dir, json_default, redact_stream_url, save_image
+
+_SAFE_PATH_SEGMENT = re.compile(r"^[a-zA-Z0-9_-]+$")
+_MAX_RUNS = 200
+
+
+def _validate_path_segment(value: str, label: str) -> None:
+    if not _SAFE_PATH_SEGMENT.match(value):
+        raise HTTPException(status_code=400, detail=f"Invalid {label}: {value!r}")
 
 
 @dataclass
@@ -132,14 +144,24 @@ def create_app(project_root: Path | None = None, output_root: Path | None = None
         allow_headers=["*"],
     )
     app.mount("/static", StaticFiles(directory=str(static_root)), name="static")
-    app.state.runs: dict[str, RunRecord] = {}
+    app.state.runs: collections.OrderedDict[str, RunRecord] = collections.OrderedDict()
     app.state.output_root = output_root
     app.state.project_root = project_root
     app.state.models_root = models_root
 
+    def _register_run(run_id: str, record: RunRecord) -> None:
+        runs = app.state.runs
+        runs[run_id] = record
+        while len(runs) > _MAX_RUNS:
+            runs.popitem(last=False)
+
     @app.exception_handler(WebcamUpscaleError)
     async def handle_pipeline_error(_: Any, exc: WebcamUpscaleError) -> JSONResponse:
         return JSONResponse(status_code=400, content=exc.to_dict())
+
+    @app.exception_handler(Exception)
+    async def handle_generic_error(_: Any, exc: Exception) -> JSONResponse:
+        return JSONResponse(status_code=500, content={"code": "INTERNAL_ERROR", "message": "Internal server error", "details": {}})
 
     @app.get("/")
     async def index() -> FileResponse:
@@ -147,11 +169,31 @@ def create_app(project_root: Path | None = None, output_root: Path | None = None
 
     @app.get("/api/sources")
     async def list_sources() -> dict[str, Any]:
-        return _discover_sources(project_root)
+        loop = asyncio.get_running_loop()
+        return await loop.run_in_executor(None, _discover_sources, project_root)
 
     @app.get("/api/models")
     async def list_models() -> dict[str, Any]:
-        return {"models": _model_files(models_root)}
+        return {
+            "models": _model_files(models_root),
+            "upscale_methods": [method.value for method in UpscaleMethod],
+            "pipeline_modes": [mode.value for mode in PipelineMode],
+            "shader_runtimes": [
+                {
+                    "runtime": ShaderRuntimeType.COMPAT.value,
+                    "available": True,
+                    "reason": None,
+                },
+                *list_external_shader_runtimes(),
+            ],
+            "shader_backends": [
+                {
+                    "method": method.value,
+                    **describe_shader_backend(method),
+                }
+                for method in sorted(SHADER_UPSCALE_METHODS, key=lambda item: item.value)
+            ],
+        }
 
     @app.post("/api/capture")
     async def capture_endpoint(config: FrameSourceConfig) -> dict[str, Any]:
@@ -169,6 +211,7 @@ def create_app(project_root: Path | None = None, output_root: Path | None = None
 
     @app.get("/api/previews/{preview_id}")
     async def get_preview(preview_id: str) -> FileResponse:
+        _validate_path_segment(preview_id, "preview_id")
         preview_path = output_root / "previews" / f"{preview_id}.png"
         if not preview_path.exists():
             raise HTTPException(status_code=404, detail=f"Preview not found: {preview_id}")
@@ -223,7 +266,7 @@ def create_app(project_root: Path | None = None, output_root: Path | None = None
     @app.post("/api/pipeline/run")
     async def run_pipeline_endpoint(config: PipelineConfig) -> dict[str, Any]:
         run_id = uuid.uuid4().hex
-        app.state.runs[run_id] = RunRecord(kind="pipeline")
+        _register_run(run_id, RunRecord(kind="pipeline"))
         thread = threading.Thread(target=_execute_pipeline, args=(run_id, config), daemon=True)
         thread.start()
         return {"run_id": run_id, "status": "started"}
@@ -231,7 +274,7 @@ def create_app(project_root: Path | None = None, output_root: Path | None = None
     @app.post("/api/pipeline/compare")
     async def compare_endpoint(request: CompareRequest) -> dict[str, Any]:
         run_id = uuid.uuid4().hex
-        app.state.runs[run_id] = RunRecord(kind="compare")
+        _register_run(run_id, RunRecord(kind="compare"))
         thread = threading.Thread(target=_execute_compare, args=(run_id, request), daemon=True)
         thread.start()
         return {"run_id": run_id, "status": "started"}
@@ -241,7 +284,7 @@ def create_app(project_root: Path | None = None, output_root: Path | None = None
         if run_id not in app.state.runs:
             raise HTTPException(status_code=404, detail=f"Unknown run_id: {run_id}")
 
-        def event_stream() -> Any:
+        async def event_stream() -> Any:
             last_index = 0
             while True:
                 record = app.state.runs[run_id]
@@ -253,7 +296,7 @@ def create_app(project_root: Path | None = None, output_root: Path | None = None
                     final_payload = record.result or {"status": record.status, "error": record.error}
                     yield f"data: {json.dumps({'stage': 'FINAL', 'payload': final_payload}, default=json_default)}\n\n"
                     break
-                time.sleep(0.2)
+                await asyncio.sleep(0.2)
 
         return StreamingResponse(event_stream(), media_type="text/event-stream")
 
@@ -270,6 +313,7 @@ def create_app(project_root: Path | None = None, output_root: Path | None = None
 
     @app.get("/api/results/{run_id}/image/{stage}")
     async def get_stage_image(run_id: str, stage: str) -> FileResponse:
+        _validate_path_segment(stage, "stage")
         record = app.state.runs.get(run_id)
         if record is None or record.output_dir is None:
             raise HTTPException(status_code=404, detail=f"Unknown run_id: {run_id}")
@@ -280,6 +324,7 @@ def create_app(project_root: Path | None = None, output_root: Path | None = None
 
     @app.get("/api/results/{run_id}/compare/{mode}")
     async def get_compare_image(run_id: str, mode: str) -> FileResponse:
+        _validate_path_segment(mode, "mode")
         record = app.state.runs.get(run_id)
         if record is None or record.output_dir is None:
             raise HTTPException(status_code=404, detail=f"Unknown run_id: {run_id}")
@@ -291,4 +336,8 @@ def create_app(project_root: Path | None = None, output_root: Path | None = None
     return app
 
 
-app = create_app()
+def _create_default_app() -> FastAPI:
+    return create_app()
+
+
+app = _create_default_app()

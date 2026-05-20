@@ -6,7 +6,8 @@ import cv2
 import numpy as np
 
 from .exceptions import WebcamUpscaleError
-from .models import DeviceType, UpscaleConfig, UpscaleMethod, UpscaleResult
+from .models import DeviceType, UpscaleConfig, UpscaleMethod, UpscaleResult, is_shader_upscale_method
+from .shader_runtime import upscale_with_shader_backend
 from .utils import available_gpu, clip_image, to_float32
 
 
@@ -41,6 +42,8 @@ def upscale_image(image: np.ndarray, config: UpscaleConfig) -> UpscaleResult:
         if not config.model_path:
             raise WebcamUpscaleError("MODEL_NOT_FOUND", "model_path is required")
         result = _detail_preserving_upscale(array, config.scale_factor, 0.45)
+    elif is_shader_upscale_method(config.method):
+        result = upscale_with_shader_backend(array, config)
     else:
         raise WebcamUpscaleError("OFFSETS_REQUIRED", "MFSR must be handled inside the accumulation stage")
 

@@ -110,7 +110,7 @@
 | **Temporal Accumulator** | Накопичує інформацію з N кадрів статичної сцени. Може реалізовувати різні стратегії: усереднення, медіану, зважене усереднення, субпіксельну реєстрацію |
 | **Image Restorer** | Відновлення різкості та підвищення контрасту зображення перед апскейлом. Включає DeBlur (деконволюція — Wiener, Richardson-Lucy, blind, neural) та FFT-обробку (аналіз спектру, фільтрація частот, PSF estimation) |
 | **Spatial Upscaler** | Підвищує роздільну здатність одного зображення. Реалізує конкретний метод SR: інтерполяцію, класичний MFSR, нейромережу або спеціалізований shader backend |
-| **Shader Runtime Adapter** | Виконує спеціалізовані GPU shader chains (FSR-class, FSRCNNX-class, Anime4K-like або vendor VSR analogs), керує compatibility backend'у, scale limits, luma/chroma path та fallback'ами |
+| **Shader Runtime Adapter** | Виконує спеціалізовані GPU shader chains (FSR-class, FSRCNNX-class, Anime4K-like або vendor VSR analogs), керує multi-pass OpenGL GLSL та Vulkan/wgpu offscreen runtimes, compatibility backend'у, scale limits, luma/chroma path та fallback'ами |
 | **Quality Evaluator** | Обчислює метрики якості, зберігає результати для порівняння |
 | **Pipeline** | Оркестрація: пов'язує етапи в ланцюг, керує конфігурацією |
 

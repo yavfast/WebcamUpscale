@@ -1,6 +1,6 @@
 from __future__ import annotations
 
-import math
+import logging
 import time
 
 import cv2
@@ -10,6 +10,8 @@ from scipy.signal import fftconvolve
 from .exceptions import WebcamUpscaleError
 from .models import BlurType, DeblurMethod, FFTEnhanceMethod, FocusMeasure, PSFEstimate, PSFEstimationMethod, RestorationConfig, RestorationResult
 from .utils import available_gpu, clip_image, to_float32, to_gray
+
+_logger = logging.getLogger(__name__)
 
 
 def measure_focus(
@@ -223,6 +225,11 @@ def restore_image(
 
     focus_after = measure_focus(result)
     if focus_after.score < focus_before.score:
+        _logger.warning(
+            "Restoration degraded focus (%.4f -> %.4f), reverting to original",
+            focus_before.score,
+            focus_after.score,
+        )
         result = array
         focus_after = focus_before
 

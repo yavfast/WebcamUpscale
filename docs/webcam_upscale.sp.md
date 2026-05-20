@@ -3,7 +3,7 @@
 > **Code:** SP_WUS
 > **Status:** draft
 > **Created:** 2026-05-20
-> **Updated:** 2026-05-20 (v1.6 — IP camera verification and redaction rules)
+> **Updated:** 2026-05-20 (v1.9 — multi-pass OpenGL GLSL + Vulkan/wgpu shader runtimes)
 >
 > **Concept:** [C_WUS](./webcam_upscale.concept.md)
 > **Depends on specs:** none
@@ -120,15 +120,22 @@ Invariants:
 Fields:
 | Field | Type | Required | Default | Constraints | Description |
 |-------|------|----------|---------|-------------|-------------|
-| method | enum(BICUBIC, REAL_ESRGAN, SWINIR, HAT, MFSR) | yes | BICUBIC | — | Метод апскейлу |
+| method | enum(BICUBIC, REAL_ESRGAN, SWINIR, HAT, MFSR, FSR_COMPAT, FSRCNNX_COMPAT, VSR_COMPAT) | yes | BICUBIC | — | Метод апскейлу |
 | scale_factor | int | yes | 4 | 2 or 4 | Коефіцієнт збільшення |
 | model_path | string or null | no | null | Обов'язковий для REAL_ESRGAN, SWINIR, HAT | Шлях до файлу ваг моделі |
 | device | enum(CPU, GPU) | no | CPU | — | Пристрій для inference нейромережі |
+| shader_sharpness | float or null | no | null | ∈ [0.0, 2.0], якщо задано | Override для shader-compatible sharpening profile. `null` = backend default |
+| shader_denoise | bool | no | true | — | Чи застосовувати lightweight denoise перед shader-compatible upscale |
+| shader_runtime | enum(AUTO, COMPAT, OPENGL_GLSL, VULKAN_WGPU) | no | AUTO | — | Preferred runtime для shader-compatible methods |
+| allow_shader_fallback | bool | no | true | — | Дозволяє fallback на compatibility runtime при недоступності зовнішнього runtime |
 
 Invariants:
 - Якщо `method ∈ {REAL_ESRGAN, SWINIR, HAT}`, `model_path` обов'язковий і файл повинен існувати
 - Якщо `method == MFSR`, UpscaleImage не повинен викликатися безпосередньо — SR виконується в AccumulateFrames(strategy=SUBPIXEL). Pipeline маршрутизує MFSR mode в обхід UpscaleImage. MFSR залишений в enum для єдності типізації конфігурації
-- Якщо `method == BICUBIC`, `model_path` та `device` ігноруються
+- Якщо `method ∈ {FSR_COMPAT, FSRCNNX_COMPAT, VSR_COMPAT}`, `model_path` ігнорується; runtime обирається через `shader_runtime`: `AUTO` намагається використати `OPENGL_GLSL`, потім `VULKAN_WGPU`, і лише потім переходить на `COMPAT`
+- Якщо явно запитано `shader_runtime ∈ {OPENGL_GLSL, VULKAN_WGPU}` і runtime недоступний, UpscaleImage або переходить на `COMPAT` при `allow_shader_fallback == true`, або повертає `SHADER_RUNTIME_UNAVAILABLE`
+- Якщо `method ∉ {FSR_COMPAT, FSRCNNX_COMPAT, VSR_COMPAT}`, `shader_sharpness`, `shader_denoise`, `shader_runtime` та `allow_shader_fallback` ігноруються
+- Якщо `method == BICUBIC`, `model_path`, `shader_sharpness`, `shader_denoise`, `shader_runtime` та `allow_shader_fallback` ігноруються
 
 ### 01_07. UpscaleResult  {#SP_WUS_01_07}
 
@@ -139,7 +146,7 @@ Fields:
 |-------|------|----------|---------|-------------|-------------|
 | image | ndarray[H_out, W_out, C] | yes | — | float32; значення ∈ [0.0, 1.0] | HR зображення |
 | scale_factor | int | yes | — | 2 or 4 | Застосований коефіцієнт |
-| method | enum(BICUBIC, REAL_ESRGAN, SWINIR, HAT, MFSR) | yes | — | — | Використаний метод |
+| method | enum(BICUBIC, REAL_ESRGAN, SWINIR, HAT, MFSR, FSR_COMPAT, FSRCNNX_COMPAT, VSR_COMPAT) | yes | — | — | Використаний метод |
 | processing_time_sec | float | yes | — | ≥ 0.0 | Час обробки в секундах |
 
 Invariants:
@@ -261,7 +268,9 @@ Values:
 | Value | Temporal stage | Restoration stage | Spatial stage | Description |
 |-------|---------------|-------------------|---------------|-------------|
 | BASELINE | skip (1 кадр) | skip | BICUBIC | Контрольний рівень |
+| SHADER_ONLY | skip (1 кадр) | skip | Shader-compatible SR | Однокадровий shader-compatible baseline |
 | TEMPORAL_ONLY | N кадрів → accumulation | skip | BICUBIC | Тільки часове накопичення |
+| TEMPORAL_SHADER | N кадрів → accumulation | skip | Shader-compatible SR | Накопичення + shader-compatible upscale |
 | NEURAL_ONLY | skip (1 кадр) | skip | Neural SR | Тільки нейромережа |
 | HYBRID | N кадрів → accumulation | skip | Neural SR | Накопичення + нейромережа |
 | MFSR | N кадрів → subpixel + fusion | skip | — | Класичний мультифреймовий SR |
@@ -271,9 +280,11 @@ Values:
 | FULL_RESTORE | N кадрів → accumulation | DeBlur + FFT | Neural SR | Максимальний відновлювальний піпелайн |
 
 Invariants:
-- BASELINE та NEURAL_ONLY не використовують FrameBuffer (frame_count = 1)
+- BASELINE, SHADER_ONLY та NEURAL_ONLY не використовують FrameBuffer (frame_count = 1)
+- SHADER_ONLY та TEMPORAL_SHADER потребують shader-compatible `upscale.method`
 - MFSR не має окремого Spatial Upscaler — SR відбувається всередині fusion
 - MFSR_NEURAL потребує і субпіксельної реєстрації, і нейромережі
+- TEMPORAL_SHADER потребує accumulation і не вимагає restoration
 - DEBLUR_UPSCALE потребує accumulation + restoration(deblur_method ≠ NONE)
 - FFT_UPSCALE потребує accumulation + restoration(fft_enhance ≠ NONE)
 - FULL_RESTORE потребує accumulation + restoration(deblur_method ≠ NONE AND fft_enhance ≠ NONE)
@@ -298,13 +309,14 @@ Fields:
 | reference_image_path | string or null | no | null | Файл має існувати, якщо задано | Шлях до ground truth HR зображення для обчислення reference-based метрик |
 
 Invariants:
-- Якщо `mode ∈ {BASELINE, NEURAL_ONLY}`: `accumulation` та `restoration` ігноруються
-- Якщо `mode ∈ {TEMPORAL_ONLY, HYBRID, MFSR, MFSR_NEURAL, DEBLUR_UPSCALE, FFT_UPSCALE, FULL_RESTORE}`: `accumulation` обов'язковий
+- Якщо `mode ∈ {BASELINE, SHADER_ONLY, NEURAL_ONLY}`: `accumulation` та `restoration` ігноруються
+- Якщо `mode ∈ {TEMPORAL_ONLY, TEMPORAL_SHADER, HYBRID, MFSR, MFSR_NEURAL, DEBLUR_UPSCALE, FFT_UPSCALE, FULL_RESTORE}`: `accumulation` обов'язковий
 - Якщо `mode ∈ {MFSR, MFSR_NEURAL}`: `accumulation.strategy` повинен бути SUBPIXEL
 - Якщо `mode ∈ {DEBLUR_UPSCALE, FFT_UPSCALE, FULL_RESTORE}`: `restoration` обов'язковий з `enabled == true`
 - Якщо `mode == DEBLUR_UPSCALE`: `restoration.deblur_method ≠ NONE`
 - Якщо `mode == FFT_UPSCALE`: `restoration.fft_enhance ≠ NONE`
 - Якщо `mode == FULL_RESTORE`: `restoration.deblur_method ≠ NONE AND restoration.fft_enhance ≠ NONE`
+- Якщо `mode ∈ {SHADER_ONLY, TEMPORAL_SHADER}`: `upscale.method ∈ {FSR_COMPAT, FSRCNNX_COMPAT, VSR_COMPAT}`
 - `upscale.method` повинен відповідати `mode` (див. таблицю PipelineMode)
 
 ### 01_15. FrameSourceConfig  {#SP_WUS_01_15}
@@ -916,7 +928,7 @@ Processing logic (pseudocode):
 
 ### 02_09. UpscaleImage  {#SP_WUS_02_09}
 
-Purpose: Просторове підвищення роздільної здатності одного зображення.
+Purpose: Просторове підвищення роздільної здатності одного зображення, включно з neural та shader-compatible backend'ами.
 
 Input:
 | Parameter | Type | Required | Constraints |
@@ -937,6 +949,8 @@ Errors:
 | GPU_UNAVAILABLE | device = GPU, але GPU недоступний | Перемкнути на CPU |
 | OUT_OF_MEMORY | Зображення занадто велике для inference на вибраному пристрої | Зменшити розмір або перемкнути на CPU |
 | OFFSETS_REQUIRED | method = MFSR, але offsets не передані | Спершу запустити AccumulateFrames зі стратегією SUBPIXEL |
+| SHADER_RUNTIME_UNAVAILABLE | Явно запитаний зовнішній shader runtime недоступний, а fallback вимкнено | Увімкнути fallback або перемкнутися на COMPAT |
+| SHADER_BACKEND_FAILED | Shader-compatible backend не зміг завершити обробку | Перемкнутися на BICUBIC або neural method |
 
 Processing logic (pseudocode):
 
@@ -951,6 +965,28 @@ Processing logic (pseudocode):
             model = LOAD_MODEL(config.method, config.model_path, config.device)
             IF model IS NULL: RAISE MODEL_LOAD_FAILED
             result = model.INFERENCE(image)
+
+        ELSE IF config.method IN {FSR_COMPAT, FSRCNNX_COMPAT, VSR_COMPAT}:
+            runtime = SELECT_SHADER_RUNTIME(config.shader_runtime,
+                                            config.allow_shader_fallback)
+
+            IF runtime == OPENGL_GLSL:
+                result = DISPATCH_EXTERNAL_GLSL_SHADER_MULTIPASS(image, config.method,
+                                                                 config.scale_factor,
+                                                                 config.shader_sharpness,
+                                                                 config.shader_denoise)
+            ELSE IF runtime == VULKAN_WGPU:
+                result = DISPATCH_EXTERNAL_VULKAN_SHADER(image, config.method,
+                                                         config.scale_factor,
+                                                         config.shader_sharpness,
+                                                         config.shader_denoise)
+            ELSE IF runtime == COMPAT:
+                result = DISPATCH_COMPAT_SHADER_BACKEND(image, config.method,
+                                                        config.scale_factor,
+                                                        config.shader_sharpness,
+                                                        config.shader_denoise)
+            ELSE:
+                RAISE SHADER_RUNTIME_UNAVAILABLE
 
         ELSE IF config.method == MFSR:
             // MFSR не є самостійним Spatial Upscaler — SR виконується
@@ -1034,7 +1070,7 @@ Processing logic (pseudocode):
         frames = CaptureFrames(config.source)
 
         // 2. Analyze motion & collect usable frames (if accumulation needed)
-        IF config.mode NOT IN {BASELINE, NEURAL_ONLY}:
+        IF config.mode NOT IN {BASELINE, SHADER_ONLY, NEURAL_ONLY}:
             reference = frames[0]
             accepted = []    // (frame, mask_or_null) tuples
             smallest_roi = null  // track smallest overlap ROI across SHIFTED frames
@@ -1176,6 +1212,7 @@ Processing logic (pseudocode):
 | mode з накопиченням → accumulation обов'язковий | PipelineConfig | must |
 | mode ∈ {MFSR, MFSR_NEURAL} → accumulation.strategy == SUBPIXEL | PipelineConfig | must |
 | mode ∈ {DEBLUR_UPSCALE, FFT_UPSCALE, FULL_RESTORE} → restoration обов'язковий, enabled == true | PipelineConfig | must |
+| mode ∈ {SHADER_ONLY, TEMPORAL_SHADER} → upscale.method ∈ {FSR_COMPAT, FSRCNNX_COMPAT, VSR_COMPAT} | PipelineConfig | must |
 | DEBLUR_UPSCALE → deblur_method ≠ NONE; FFT_UPSCALE → fft_enhance ≠ NONE; FULL_RESTORE → обидва ≠ NONE | PipelineConfig | must |
 | method ∈ {REAL_ESRGAN, SWINIR, HAT} → model_path заданий і файл існує | UpscaleConfig | must |
 | deblur_method ∈ {NAFNET, RESTORMER} → deblur_model_path заданий і файл існує | RestorationConfig | must |
@@ -1255,6 +1292,10 @@ State diagram:
 | AccumulateFrames | Subpixel strategy | Кадри з мікрозміщеннями | Зображення з більшою кількістю деталей + offsets != null |
 | AccumulateFrames | Too few frames | 1 кадр | INSUFFICIENT_FRAMES |
 | UpscaleImage | Bicubic ×4 | 320×240 зображення | 1280×960 зображення |
+| UpscaleImage | FSR-compatible ×2 | 320×240 зображення | 640×480 зображення з processing_time > 0 |
+| UpscaleImage | FSRCNNX-compatible ×2 | 320×240 зображення | 640×480 зображення з processing_time > 0 |
+| UpscaleImage | External OpenGL GLSL runtime | runtime available, `shader_runtime=OPENGL_GLSL`, fallback disabled | HR зображення отримано без fallback через multi-pass GLSL path |
+| UpscaleImage | External Vulkan runtime | runtime available, `shader_runtime=VULKAN_WGPU`, fallback disabled | HR зображення отримано без fallback через Vulkan-backed offscreen path |
 | UpscaleImage | Neural SR | Зображення + валідна модель | HR зображення з processing_time > 0 |
 | UpscaleImage | Model missing | Невірний model_path | MODEL_NOT_FOUND |
 | EvaluateQuality | With reference | Output + ground truth HR | psnr, ssim, lpips ≠ null; brisque, niqe ≠ null |
@@ -1278,7 +1319,7 @@ State diagram:
 | RunPipeline | Scene with global shift | Відео з вібрацією камери | Кадри класифікуються як SHIFTED, overlap ROI вирізається, accumulation на ROI |
 | RunPipeline | Scene with local motion | Об'єкт рухається, фон статичний | LOCAL_MOTION кадри з масками, accumulation з масками |
 | RunPipeline | Insufficient usable | Повний рух, мало overlap | INSUFFICIENT_USABLE_FRAMES |
-| CompareModes | 5 modes | Baseline, Neural, Hybrid, Deblur+Upscale, Full Restore | Report з ≥ 4 entries, best_mode визначений |
+| CompareModes | 7 modes | Baseline, Shader-only, Temporal+Shader, Neural, Hybrid, Deblur+Upscale, Full Restore | Report з ≥ 6 entries, best_mode визначений |
 
 ### 05_02. Invariant Checks  {#SP_WUS_05_02}
 
@@ -1303,8 +1344,9 @@ State diagram:
 | Scenario | Preconditions | Steps | Expected result |
 |----------|--------------|-------|-----------------|
 | Full pipeline HYBRID mode | Камера доступна або тестовий відеофайл | 1. CaptureFrames 2. AnalyzeMotion filter 3. AccumulateFrames(MEAN) 4. UpscaleImage(REAL_ESRGAN) 5. EvaluateQuality | HR image з PSNR > baseline bicubic PSNR |
+| Full pipeline TEMPORAL_SHADER mode | Тестовий відеофайл зі статичною сценою | 1. CaptureFrames 2. AnalyzeMotion filter 3. AccumulateFrames(MEAN) 4. UpscaleImage(FSR_COMPAT або FSRCNNX_COMPAT) 5. EvaluateQuality | HR image отримано; accumulation_result != null |
 | Full pipeline HYBRID mode via IP camera | RTSP або HTTP потік доступний, сцена переважно статична | 1. CaptureFrames(IP_CAMERA) 2. AnalyzeMotion filter 3. AccumulateFrames(MEAN) 4. UpscaleImage(REAL_ESRGAN) 5. EvaluateQuality | HR image отримано; статус і звіти містять redacted URL джерела, якщо потік був з credentials |
-| Comparison of all modes | Тестовий відеофайл зі статичною сценою | CompareModes з усіма 9 режимами | ComparisonReport з ≥ 6 successful entries |
+| Comparison of all modes | Тестовий відеофайл зі статичною сценою | CompareModes з усіма 11 режимами | ComparisonReport з ≥ 8 successful entries |
 | Graceful degradation | Відео з частковим рухом | RunPipeline(HYBRID) | Або успіх з меншою кількістю кадрів (SHIFTED ROI / LOCAL_MOTION mask), або INSUFFICIENT_USABLE_FRAMES |
 | Full restore pipeline | Тестовий відеофайл + blur + шум | RunPipeline(FULL_RESTORE) з accumulation + wiener + high-boost + neural | PSNR вищий ніж HYBRID (без restoration) |
 | DeBlur on pre-denoised | Accumulation result (denoised) | RestoreImage(WIENER) | Якісне відновлення без посилення шуму |
@@ -1353,3 +1395,6 @@ State diagram:
 | 2026-05-20 | v1.4 — Motion-aware ROI: MotionResult expanded with tri-state classification (STATIC/SHIFTED/LOCAL_MOTION), displacement vector, overlap_roi, static_mask. DetectMotion → AnalyzeMotion (02_04) with phase correlation and pixel-level mask. RunPipeline step 2 rewritten for adaptive motion handling. PipelineConfig: min_overlap_ratio, static_pixel_threshold added. SCENE_NOT_STATIC → INSUFFICIENT_USABLE_FRAMES |
 | 2026-05-20 | v1.5 — Review fixes: AccumulateFrames (02_05) now accepts optional masks parameter for LOCAL_MOTION mask-aware accumulation. RunPipeline step 2 rewritten with ROI normalization (all frames cropped to smallest_roi when SHIFTED present). MotionResult invariants: added mutual exclusivity (SHIFTED → static_mask==null, LOCAL_MOTION → displacement==null). Fixed stale references: DetectMotion→AnalyzeMotion in 05_03, SCENE_NOT_STATIC→INSUFFICIENT_USABLE_FRAMES |
 | 2026-05-20 | v1.6 — Clarified IP camera support: `FrameSourceConfig.stream_url` may contain credentials but all externalized representations must redact passwords. Added functional scenarios for HTTP MJPEG and auth failure, plus integration and edge-case coverage for IP camera runs |
+| 2026-05-20 | v1.7 — Added shader-compatible spatial support: FSR_COMPAT, FSRCNNX_COMPAT, VSR_COMPAT methods; SHADER_ONLY and TEMPORAL_SHADER pipeline modes; explicit mode-to-shader invariants and verification scenarios |
+| 2026-05-20 | v1.8 — Added `shader_runtime` / `allow_shader_fallback` to shader-compatible upscale config and documented optional external `OPENGL_GLSL` runtime selection with explicit availability/error semantics |
+| 2026-05-20 | v1.9 — Extended shader runtime selection with `VULKAN_WGPU`, documented `AUTO` precedence (`OPENGL_GLSL` → `VULKAN_WGPU` → `COMPAT`), and specified the multi-pass external shader execution paths |

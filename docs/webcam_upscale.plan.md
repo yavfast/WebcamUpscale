@@ -3,7 +3,7 @@
 > **Code:** PL_WUS
 > **Status:** completed
 > **Created:** 2026-05-20
-> **Updated:** 2026-05-20 (v1.5 — phases 1-9 implemented, tested, reviewed, verified)
+> **Updated:** 2026-05-20 (v1.8 — optional external OpenGL GLSL runtime prototyped and smoke-tested)
 >
 > **Concept:** [C_WUS](./webcam_upscale.concept.md)
 > **Specification:** [SP_WUS](./webcam_upscale.sp.md)
@@ -17,7 +17,7 @@
 
 Робочий прототип, що дозволяє через браузер обрати локальну камеру, IP-камеру,
 відеофайл або директорію з кадрами, налаштувати параметри піпелайну
-(накопичення, деблюр, FFT, SR-метод), запустити обробку, побачити результат
+(накопичення, деблюр, FFT, SR-метод, shader-compatible backend), запустити обробку, побачити результат
 з метриками якості та порівняти різні режими.
 
 ## Technology Decisions
@@ -34,6 +34,7 @@
 | Neural DeBlur | NAFNet, Restormer (PyTorch) | State-of-the-art pretrained deblur моделі |
 | Metrics | skimage.metrics (PSNR, SSIM), lpips (PyTorch), pyiqa (BRISQUE, NIQE) | Стандартні реалізації метрик |
 | Dependency management | pyproject.toml + pip | Стандартний Python packaging |
+| Optional shader runtime | ModernGL + glcontext, wgpu | Standalone EGL/OpenGL multi-pass GLSL runtime plus Vulkan-backed offscreen runtime |
 | Frontend | Vanilla HTML + CSS + JS | Мінімальні залежності для дослідницького прототипу |
 | Frontend interactivity | Fetch API + SSE (Server-Sent Events) | Прогрес обробки в реальному часі без складності WebSocket |
 | Image transfer | Base64 inline або статичні файли через /static | Простота; для великих зображень — файли |
@@ -54,7 +55,8 @@ WebcamUpscale/
 │       ├── motion.py              # Motion detection
 │       ├── accumulation.py        # Temporal accumulation strategies
 │       ├── restoration.py         # DeBlur + FFT enhancement
-│       ├── upscale.py             # Spatial upscaling (bicubic + neural)
+│       ├── shader_runtime.py      # Shader-compatible backend adapter / capabilities
+│       ├── upscale.py             # Spatial upscaling (bicubic + neural + shader-compatible)
 │       ├── metrics.py             # Quality evaluation
 │       ├── pipeline.py            # Pipeline orchestration + comparison
 │       ├── api.py                 # FastAPI application
@@ -88,6 +90,7 @@ WebcamUpscale/
 - [x] Phase 9 — Web frontend
 - [backlog] Phase 10 — GPU optimization & model management
 - [backlog] Phase 11 — Batch processing & export
+- [x] Phase 12 — Shader-compatible backends & modes
 
 ## Phases
 
@@ -279,6 +282,9 @@ What to implement:
 | REAL_ESRGAN | RealESRGAN pretrained model inference | basicsr, realesrgan (PyTorch) |
 | SWINIR | SwinIR pretrained model inference | PyTorch |
 | HAT | HAT pretrained model inference | PyTorch |
+| FSR_COMPAT | Edge-aware resize + controlled sharpening compatibility preset | OpenCV + NumPy |
+| FSRCNNX_COMPAT | Luma-first detail reconstruction compatibility preset | OpenCV + NumPy |
+| VSR_COMPAT | Denoise + detail-preserving upscale compatibility preset | OpenCV + NumPy |
 | MFSR | Handled in accumulation (subpixel fusion) | — |
 
 Pseudocode sketch:
@@ -296,6 +302,7 @@ Pseudocode sketch:
 Notes:
 - Real-ESRGAN: використати пакет `realesrgan` або `basicsr` для завантаження та inference
 - SwinIR/HAT: завантажити pretrained weights, реалізувати inference wrapper
+- Shader-compatible methods: реалізувати через окремий adapter seam (`shader_runtime.py`) так, щоб майбутній зовнішній GLSL/Vulkan runtime міг замінити внутрішню реалізацію без зміни API
 - Model caching: завантажувати модель один раз, кешувати в пам'яті
 - Device handling: автодетект GPU, fallback на CPU
 - Для скачування моделей: скрипт `download_models.py` або lazy download при першому використанні
@@ -452,6 +459,27 @@ Notes:
 - Source selector підтримує `Camera / IP Camera / File / Directory`; для `IP Camera` UI показує `stream_url`, `connection_timeout_sec`, `fps_limit` і кнопку `Test Source`, яка викликає `/api/capture` з `max_frames=1`
 - Після втрати фокусу поля `stream_url` пароль у відображенні маскується, а всі прогрес-повідомлення в UI показують лише redacted URL
 
+### Phase 12 — Shader-compatible backends & modes (`models.py`, `shader_runtime.py`, `upscale.py`, `pipeline.py`, `static/`) [DONE]
+
+**Depends on:** Phases 1, 5, 7, 8, 9
+**Implements:** [SP_WUS_01_06](./webcam_upscale.sp.md#SP_WUS_01_06), [SP_WUS_01_13](./webcam_upscale.sp.md#SP_WUS_01_13), [SP_WUS_01_14](./webcam_upscale.sp.md#SP_WUS_01_14), [SP_WUS_02_09](./webcam_upscale.sp.md#SP_WUS_02_09), [SP_WUS_02_11](./webcam_upscale.sp.md#SP_WUS_02_11), [SP_WUS_02_12](./webcam_upscale.sp.md#SP_WUS_02_12)
+
+What to implement:
+| Area | Change | Purpose |
+|------|--------|---------|
+| Data model | Extend `UpscaleMethod` with `FSR_COMPAT`, `FSRCNNX_COMPAT`, `VSR_COMPAT` and `PipelineMode` with `SHADER_ONLY`, `TEMPORAL_SHADER` | Formal shader-compatible control surface |
+| Validation | Add mode-to-method invariants and shader parameter validation | Prevent invalid mode/backend combinations |
+| Runtime adapter | Introduce `shader_runtime.py` with compatibility backends, multi-pass OpenGL GLSL path, Vulkan/wgpu path, and capability metadata | Keep backend execution isolated from pipeline orchestration |
+| Upscale stage | Route shader-compatible methods through adapter seam | Allow current CPU/OpenCV implementation and future external runtime |
+| Pipeline | Support `SHADER_ONLY` and `TEMPORAL_SHADER` compare/run flows | Expose shader paths as first-class modes |
+| Frontend/API | Add method/mode options and wire compare matrix | Make shader paths reachable from UI |
+| Tests | Add unit + pipeline coverage for shader-compatible methods and modes | Lock expected behavior |
+
+Notes:
+- This phase now implements shader-inspired compatibility presets plus two real external runtimes: multi-pass `OPENGL_GLSL` and `VULKAN_WGPU` via `wgpu`.
+- Temporal accumulation remains project-native; a true external temporal shader runtime would still require additional inputs such as motion vectors, jitter, reset semantics, and richer capability queries.
+- The adapter boundary should remain stable so future shader packs or richer runtime providers can replace internals without changing the outer pipeline contract.
+
 ## Backlog
 
 Items deferred from the current implementation cycle:
@@ -463,6 +491,7 @@ Items deferred from the current implementation cycle:
 - **Real-time preview:** Continuous capture + live upscale display
 - **Custom PSF calibration UI:** Інтерактивне визначення PSF через тестовий паттерн
 - **Docker packaging:** Containerization для відтворюваного розгортання
+- **Broader shader runtime support:** richer diagnostics, shader pack loading/versioning, and runtime/provider metadata beyond the current built-in OpenGL/Vulkan passes
 
 ## Changelog
 
@@ -473,3 +502,7 @@ Items deferred from the current implementation cycle:
 | 2026-05-20 | v1.3 — DetectMotion → AnalyzeMotion in Phase 2 (tri-state: STATIC/SHIFTED/LOCAL_MOTION). Phase 3 accumulation now ROI/mask-aware. Updated spec references |
 | 2026-05-20 | v1.4 — Clarified end-to-end IP camera support in the implementation plan: Goal and project structure updated, Phase 2 added redaction note, Phase 8 specifies manual IP camera entry and redacted API payloads, Phase 9 adds IP camera controls and source test flow |
 | 2026-05-20 | v1.5 — Implemented phases 1-9: Python package, FastAPI server, browser UI, functional tests, clean-context review fixups, and live verification. Execution artifacts saved in `reports/` |
+| 2026-05-20 | v1.6 — Added Phase 12 for shader-compatible backends and modes, introduced `shader_runtime.py` as the future adapter seam, and clarified that the current extension targets compatibility presets rather than a full external GPU shader runtime |
+| 2026-05-20 | v1.7 — Implemented Phase 12: shader-compatible methods/modes wired through models, pipeline, API, and frontend; focused tests passed; FidelityFX-SDK adoption analysis saved in `reports/fidelityfx_sdk_adoption.md` |
+| 2026-05-20 | v1.8 — Added optional external `OPENGL_GLSL` runtime selection with `moderngl` + `glcontext`, wired runtime choice into API/UI/config, and recorded a successful EGL smoke-test in `reports/external_shader_runtime_smoke.md` |
+| 2026-05-20 | v1.9 — Upgraded `OPENGL_GLSL` to a multi-pass pipeline, added `VULKAN_WGPU` runtime selection via `wgpu`, and exposed both runtimes through API/UI capability metadata |

@@ -22,6 +22,15 @@ def test_api_root_and_sources(root_dir: Path, tmp_path: Path) -> None:
     assert "files" in payload
     assert "directories" in payload
 
+    models_response = client.get("/api/models")
+    assert models_response.status_code == 200
+    models_payload = models_response.json()
+    assert "FSR_COMPAT" in models_payload["upscale_methods"]
+    assert "SHADER_ONLY" in models_payload["pipeline_modes"]
+    assert any(entry["runtime"] == "OPENGL_GLSL" for entry in models_payload["shader_runtimes"])
+    assert any(entry["runtime"] == "VULKAN_WGPU" for entry in models_payload["shader_runtimes"])
+    assert any(entry["method"] == "FSR_COMPAT" for entry in models_payload["shader_backends"])
+
 
 def test_api_run_pipeline(root_dir: Path, synthetic_directory: Path, tmp_path: Path) -> None:
     app = create_app(project_root=root_dir, output_root=tmp_path / "output")

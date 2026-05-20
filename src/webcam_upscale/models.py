@@ -51,11 +51,46 @@ class UpscaleMethod(str, Enum):
     SWINIR = "SWINIR"
     HAT = "HAT"
     MFSR = "MFSR"
+    FSR_COMPAT = "FSR_COMPAT"
+    FSRCNNX_COMPAT = "FSRCNNX_COMPAT"
+    VSR_COMPAT = "VSR_COMPAT"
 
 
 class DeviceType(str, Enum):
     CPU = "CPU"
     GPU = "GPU"
+
+
+class ShaderRuntimeType(str, Enum):
+    AUTO = "AUTO"
+    COMPAT = "COMPAT"
+    OPENGL_GLSL = "OPENGL_GLSL"
+    VULKAN_WGPU = "VULKAN_WGPU"
+
+
+NEURAL_UPSCALE_METHODS = frozenset(
+    {
+        UpscaleMethod.REAL_ESRGAN,
+        UpscaleMethod.SWINIR,
+        UpscaleMethod.HAT,
+    }
+)
+
+SHADER_UPSCALE_METHODS = frozenset(
+    {
+        UpscaleMethod.FSR_COMPAT,
+        UpscaleMethod.FSRCNNX_COMPAT,
+        UpscaleMethod.VSR_COMPAT,
+    }
+)
+
+
+def is_neural_upscale_method(method: UpscaleMethod) -> bool:
+    return method in NEURAL_UPSCALE_METHODS
+
+
+def is_shader_upscale_method(method: UpscaleMethod) -> bool:
+    return method in SHADER_UPSCALE_METHODS
 
 
 class DeblurMethod(str, Enum):
@@ -91,7 +126,9 @@ class BlurType(str, Enum):
 
 class PipelineMode(str, Enum):
     BASELINE = "BASELINE"
+    SHADER_ONLY = "SHADER_ONLY"
     TEMPORAL_ONLY = "TEMPORAL_ONLY"
+    TEMPORAL_SHADER = "TEMPORAL_SHADER"
     NEURAL_ONLY = "NEURAL_ONLY"
     HYBRID = "HYBRID"
     MFSR = "MFSR"
@@ -99,6 +136,54 @@ class PipelineMode(str, Enum):
     DEBLUR_UPSCALE = "DEBLUR_UPSCALE"
     FFT_UPSCALE = "FFT_UPSCALE"
     FULL_RESTORE = "FULL_RESTORE"
+
+
+SINGLE_FRAME_PIPELINE_MODES = frozenset(
+    {
+        PipelineMode.BASELINE,
+        PipelineMode.SHADER_ONLY,
+        PipelineMode.NEURAL_ONLY,
+    }
+)
+
+ACCUMULATION_PIPELINE_MODES = frozenset(
+    {
+        PipelineMode.TEMPORAL_ONLY,
+        PipelineMode.TEMPORAL_SHADER,
+        PipelineMode.HYBRID,
+        PipelineMode.MFSR,
+        PipelineMode.MFSR_NEURAL,
+        PipelineMode.DEBLUR_UPSCALE,
+        PipelineMode.FFT_UPSCALE,
+        PipelineMode.FULL_RESTORE,
+    }
+)
+
+RESTORATION_PIPELINE_MODES = frozenset(
+    {
+        PipelineMode.DEBLUR_UPSCALE,
+        PipelineMode.FFT_UPSCALE,
+        PipelineMode.FULL_RESTORE,
+    }
+)
+
+NEURAL_PIPELINE_MODES = frozenset(
+    {
+        PipelineMode.NEURAL_ONLY,
+        PipelineMode.HYBRID,
+        PipelineMode.MFSR_NEURAL,
+        PipelineMode.DEBLUR_UPSCALE,
+        PipelineMode.FFT_UPSCALE,
+        PipelineMode.FULL_RESTORE,
+    }
+)
+
+SHADER_PIPELINE_MODES = frozenset(
+    {
+        PipelineMode.SHADER_ONLY,
+        PipelineMode.TEMPORAL_SHADER,
+    }
+)
 
 
 class PrimaryMetric(str, Enum):
@@ -295,16 +380,23 @@ class UpscaleConfig(ModelBase):
     scale_factor: int = 4
     model_path: str | None = None
     device: DeviceType = DeviceType.CPU
+    shader_sharpness: float | None = None
+    shader_denoise: bool = True
+    shader_runtime: ShaderRuntimeType = ShaderRuntimeType.AUTO
+    allow_shader_fallback: bool = True
 
     @model_validator(mode="after")
     def validate_upscale_config(self) -> "UpscaleConfig":
         if self.scale_factor not in (2, 4):
             raise ValueError("scale_factor must be 2 or 4")
-        if self.method in {UpscaleMethod.REAL_ESRGAN, UpscaleMethod.SWINIR, UpscaleMethod.HAT}:
+        if is_neural_upscale_method(self.method):
             if not self.model_path:
                 raise ValueError("model_path is required for neural upscale methods")
             if not Path(self.model_path).exists():
                 raise ValueError("model_path must exist for neural upscale methods")
+        if is_shader_upscale_method(self.method) and self.shader_sharpness is not None:
+            if not 0.0 <= self.shader_sharpness <= 2.0:
+                raise ValueError("shader_sharpness must be in [0, 2]")
         return self
 
 
@@ -474,7 +566,7 @@ class FrameSourceConfig(ModelBase):
         if self.type == FrameSourceType.IP_CAMERA:
             if not self.stream_url:
                 raise ValueError("stream_url is required for IP_CAMERA")
-            if not self.stream_url.startswith(("rtsp://", "http://", "https://")):
+            if not self.stream_url.startswith(("rtsp://", "http://")):
                 raise ValueError("stream_url must start with rtsp:// or http://")
         if self.type == FrameSourceType.FILE:
             if not self.file_path:
@@ -615,24 +707,12 @@ class PipelineConfig(ModelBase):
         if self.reference_image_path is not None and not Path(self.reference_image_path).exists():
             raise ValueError("reference_image_path must exist")
 
-        needs_accumulation = self.mode in {
-            PipelineMode.TEMPORAL_ONLY,
-            PipelineMode.HYBRID,
-            PipelineMode.MFSR,
-            PipelineMode.MFSR_NEURAL,
-            PipelineMode.DEBLUR_UPSCALE,
-            PipelineMode.FFT_UPSCALE,
-            PipelineMode.FULL_RESTORE,
-        }
-        needs_restoration = self.mode in {
-            PipelineMode.DEBLUR_UPSCALE,
-            PipelineMode.FFT_UPSCALE,
-            PipelineMode.FULL_RESTORE,
-        }
+        needs_accumulation = self.mode in ACCUMULATION_PIPELINE_MODES
+        needs_restoration = self.mode in RESTORATION_PIPELINE_MODES
 
         if needs_accumulation and self.accumulation is None:
             raise ValueError("accumulation config is required for this mode")
-        if self.mode in {PipelineMode.BASELINE, PipelineMode.NEURAL_ONLY} and self.accumulation is not None:
+        if self.mode in SINGLE_FRAME_PIPELINE_MODES and self.accumulation is not None:
             pass
         if self.mode in {PipelineMode.MFSR, PipelineMode.MFSR_NEURAL} and self.accumulation is not None:
             if self.accumulation.strategy != AccumulationStrategy.SUBPIXEL:
@@ -650,10 +730,14 @@ class PipelineConfig(ModelBase):
 
         if self.mode == PipelineMode.BASELINE and self.upscale.method != UpscaleMethod.BICUBIC:
             raise ValueError("BASELINE requires BICUBIC upscale")
+        if self.mode == PipelineMode.SHADER_ONLY and not is_shader_upscale_method(self.upscale.method):
+            raise ValueError("SHADER_ONLY requires a shader-compatible upscale method")
         if self.mode == PipelineMode.TEMPORAL_ONLY and self.upscale.method != UpscaleMethod.BICUBIC:
             raise ValueError("TEMPORAL_ONLY requires BICUBIC upscale")
-        if self.mode in {PipelineMode.NEURAL_ONLY, PipelineMode.HYBRID, PipelineMode.DEBLUR_UPSCALE, PipelineMode.FFT_UPSCALE, PipelineMode.FULL_RESTORE, PipelineMode.MFSR_NEURAL}:
-            if self.upscale.method not in {UpscaleMethod.REAL_ESRGAN, UpscaleMethod.SWINIR, UpscaleMethod.HAT}:
+        if self.mode == PipelineMode.TEMPORAL_SHADER and not is_shader_upscale_method(self.upscale.method):
+            raise ValueError("TEMPORAL_SHADER requires a shader-compatible upscale method")
+        if self.mode in NEURAL_PIPELINE_MODES:
+            if not is_neural_upscale_method(self.upscale.method):
                 raise ValueError("selected mode requires a neural upscale method")
         if self.mode == PipelineMode.MFSR and self.upscale.method != UpscaleMethod.MFSR:
             raise ValueError("MFSR mode requires UpscaleMethod.MFSR")

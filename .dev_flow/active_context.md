@@ -13,9 +13,11 @@ only lists what is active and what has recently completed.
 
 | Task | Phase | Completed | Contributors | Result |
 |------|-------|-----------|--------------|--------|
+| [task_20260520_1734_external-shader-runtime](tasks/task_20260520_1734_external-shader-runtime.md) — External OpenGL GLSL shader runtime prototype | implement | 2026-05-20 17:34 | claude-session | Optional `moderngl`/`glcontext` runtime added, UI/API runtime selection exposed, EGL smoke-test succeeded |
+| [task_20260520_1715_shader-implementation](tasks/task_20260520_1715_shader-implementation.md) — Shader-compatible SR spec/plan/implement | implement | 2026-05-20 17:15 | claude-session | Spec and plan synchronized; shader-compatible methods/modes implemented; focused backend tests passed; FidelityFX-SDK adoption report saved |
 | [task_20260520_1652_shader-path](tasks/task_20260520_1652_shader-path.md) — Shader-based SR concept extension | concept | 2026-05-20 16:52 | claude-session | Concept updated: added optional FSR/FSRCNNX/VSR-style shader backend framing and constraints |
 | [task_C_WUS](tasks/task_C_WUS.md) — Webcam Upscale concept+spec+plan | propagate | 2026-05-20 16:34 | claude-session | Full prototype implemented; `pytest` passed; review and live verify reports saved in `reports/` |
 
 ## Notes
 
-Prototype implemented; no active tasks at the moment.
+Prototype, shader-compatible extension, and optional external OpenGL GLSL runtime implemented; no active tasks at the moment.

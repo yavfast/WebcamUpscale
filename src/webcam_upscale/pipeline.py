@@ -18,13 +18,13 @@ from .models import (
     ComparisonEntry,
     ComparisonReport,
     DeblurMethod,
-    FFTEnhanceMethod,
     Frame,
     MotionClass,
     PipelineConfig,
     PipelineMode,
     PrimaryMetric,
     PSFEstimationMethod,
+    QualityMetrics,
     RestorationResult,
     UpscaleMethod,
     UpscaleResult,
@@ -40,7 +40,7 @@ ProgressCallback = Callable[[dict[str, Any]], None]
 @dataclass
 class PipelineExecutionResult:
     upscale_result: UpscaleResult
-    metrics: Any
+    metrics: QualityMetrics
     accumulation_result: AccumulationResult | None
     restoration_result: RestorationResult | None
     stage_image_paths: dict[str, str]
@@ -136,7 +136,7 @@ def run_pipeline(
     restoration_result: RestorationResult | None = None
     current_image = to_float32(frames[0].pixels)
 
-    if config.mode not in {PipelineMode.BASELINE, PipelineMode.NEURAL_ONLY}:
+    if config.mode not in {PipelineMode.BASELINE, PipelineMode.SHADER_ONLY, PipelineMode.NEURAL_ONLY}:
         reference = frames[0]
         accepted: list[tuple[Frame, np.ndarray | None, tuple[float, float] | None]] = []
         smallest_roi: tuple[int, int, int, int] | None = None
@@ -156,7 +156,13 @@ def run_pipeline(
             elif result.motion_class == MotionClass.SHIFTED:
                 if result.overlap_roi is None:
                     continue
-                smallest_roi = result.overlap_roi if smallest_roi is None else _intersect_rois(smallest_roi, result.overlap_roi)
+                if smallest_roi is None:
+                    smallest_roi = result.overlap_roi
+                else:
+                    merged = _intersect_rois(smallest_roi, result.overlap_roi)
+                    if merged is None:
+                        continue
+                    smallest_roi = merged
                 accepted.append((frame, None, result.displacement))
             else:
                 accepted.append((frame, result.static_mask, None))
@@ -188,7 +194,7 @@ def run_pipeline(
         current_image = accumulation_result.image
         _save_stage(run_dir, "accumulated", current_image, stage_paths)
 
-    if config.mode not in {PipelineMode.BASELINE, PipelineMode.NEURAL_ONLY} and config.restoration is not None and config.restoration.enabled:
+    if config.mode in {PipelineMode.DEBLUR_UPSCALE, PipelineMode.FFT_UPSCALE, PipelineMode.FULL_RESTORE} and config.restoration is not None and config.restoration.enabled:
         _emit(progress_callback, "RESTORING", "Running restoration stage")
         psf = None
         if config.restoration.deblur_method in {DeblurMethod.WIENER, DeblurMethod.RICHARDSON_LUCY}:
@@ -226,14 +232,11 @@ def run_pipeline(
             raise WebcamUpscaleError("OFFSETS_REQUIRED", "MFSR_NEURAL requires subpixel accumulation")
         desired_height = frames[0].height * config.upscale.scale_factor
         desired_width = frames[0].width * config.upscale.scale_factor
-        if config.upscale.scale_factor <= 2:
-            final_image = current_image
-            processing_time = 0.0
-        else:
-            adjusted_upscale = config.upscale.model_copy(update={"scale_factor": config.upscale.scale_factor // 2})
-            adjusted_result = upscale_image(current_image, adjusted_upscale)
-            final_image = adjusted_result.image
-            processing_time = adjusted_result.processing_time_sec
+        neural_scale = max(2, config.upscale.scale_factor // 2)
+        adjusted_upscale = config.upscale.model_copy(update={"scale_factor": neural_scale})
+        adjusted_result = upscale_image(current_image, adjusted_upscale)
+        final_image = adjusted_result.image
+        processing_time = adjusted_result.processing_time_sec
         if final_image.shape[0] != desired_height or final_image.shape[1] != desired_width:
             final_image = cv2.resize(final_image, (desired_width, desired_height), interpolation=cv2.INTER_CUBIC)
         upscale_result = UpscaleResult(

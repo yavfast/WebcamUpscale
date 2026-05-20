@@ -2,6 +2,8 @@ from __future__ import annotations
 
 from pathlib import Path
 
+import pytest
+
 from webcam_upscale.models import (
     AccumulationConfig,
     AccumulationStrategy,
@@ -34,6 +36,42 @@ def test_run_pipeline_temporal_only(synthetic_directory: Path, tmp_path: Path) -
     expected_width = result.accumulation_result.image.shape[1] * 2
     assert result.upscale_result.image.shape[:2] == (expected_height, expected_width)
     assert "upscaled" in result.stage_image_paths
+
+
+def test_run_pipeline_shader_only_uses_single_frame(synthetic_directory: Path, tmp_path: Path) -> None:
+    config = PipelineConfig(
+        mode=PipelineMode.SHADER_ONLY,
+        source=FrameSourceConfig(type=FrameSourceType.DIRECTORY, directory_path=str(synthetic_directory), max_frames=2),
+        upscale=UpscaleConfig(method=UpscaleMethod.FSR_COMPAT, scale_factor=2),
+    )
+
+    result = run_pipeline(config, output_dir=tmp_path / "shader-only")
+    assert result.accumulation_result is None
+    assert result.restoration_result is None
+    assert result.upscale_result.method == UpscaleMethod.FSR_COMPAT
+
+
+def test_run_pipeline_temporal_shader_accumulates_then_upscales(synthetic_directory: Path, tmp_path: Path) -> None:
+    config = PipelineConfig(
+        mode=PipelineMode.TEMPORAL_SHADER,
+        source=FrameSourceConfig(type=FrameSourceType.DIRECTORY, directory_path=str(synthetic_directory), max_frames=4),
+        accumulation=AccumulationConfig(strategy=AccumulationStrategy.MEAN, frame_count=4),
+        upscale=UpscaleConfig(method=UpscaleMethod.FSRCNNX_COMPAT, scale_factor=2),
+    )
+
+    result = run_pipeline(config, output_dir=tmp_path / "temporal-shader")
+    assert result.accumulation_result is not None
+    assert result.restoration_result is None
+    assert result.upscale_result.method == UpscaleMethod.FSRCNNX_COMPAT
+
+
+def test_pipeline_config_shader_mode_requires_shader_method(synthetic_directory: Path) -> None:
+    with pytest.raises(ValueError, match="shader-compatible"):
+        PipelineConfig(
+            mode=PipelineMode.SHADER_ONLY,
+            source=FrameSourceConfig(type=FrameSourceType.DIRECTORY, directory_path=str(synthetic_directory), max_frames=1),
+            upscale=UpscaleConfig(method=UpscaleMethod.BICUBIC, scale_factor=2),
+        )
 
 
 def test_compare_modes_returns_report(synthetic_directory: Path, tmp_path: Path) -> None:
