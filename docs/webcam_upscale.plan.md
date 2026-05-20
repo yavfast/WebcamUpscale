@@ -3,7 +3,7 @@
 > **Code:** PL_WUS
 > **Status:** in-progress
 > **Created:** 2026-05-20
-> **Updated:** 2026-05-20 (v1.1 — includes DeBlur & FFT restoration phases)
+> **Updated:** 2026-05-20 (v1.3 — camera config, motion-aware ROI, fixed spec refs)
 >
 > **Concept:** [C_WUS](./webcam_upscale.concept.md)
 > **Specification:** [SP_WUS](./webcam_upscale.sp.md)
@@ -109,7 +109,9 @@ What to create:
 | QualityMetrics | models.py | [SP_WUS_01_12] Метрики якості |
 | PipelineMode, PipelineConfig | models.py | [SP_WUS_01_13, 01_14] Режими та конфігурація |
 | FrameSourceConfig | models.py | [SP_WUS_01_15] Конфіг джерела |
-| ComparisonReport/Entry | models.py | [SP_WUS_01_16, 01_17] Звіт порівняння |
+| CameraConfig | models.py | [SP_WUS_01_16] Автоналаштування камери |
+| CameraCapabilities/ControlInfo | models.py | [SP_WUS_01_17, 01_18] Можливості камери |
+| ComparisonReport/Entry | models.py | [SP_WUS_01_19, 01_20] Звіт порівняння |
 | config.py | config.py | Завантаження/збереження JSON конфігурацій |
 
 Notes:
@@ -122,13 +124,15 @@ Notes:
 ### Phase 2 — Frame capture & motion detection (`capture.py`, `motion.py`) [TODO]
 
 **Depends on:** Phase 1
-**Implements:** [SP_WUS_02_01](./webcam_upscale.sp.md#SP_WUS_02_01) CaptureFrames, [SP_WUS_02_02](./webcam_upscale.sp.md#SP_WUS_02_02) DetectMotion
+**Implements:** [SP_WUS_02_01](./webcam_upscale.sp.md#SP_WUS_02_01) QueryCameraCapabilities, [SP_WUS_02_02](./webcam_upscale.sp.md#SP_WUS_02_02) ConfigureCamera, [SP_WUS_02_03](./webcam_upscale.sp.md#SP_WUS_02_03) CaptureFrames, [SP_WUS_02_04](./webcam_upscale.sp.md#SP_WUS_02_04) AnalyzeMotion
 
 What to implement:
 | Contract | Module | Key dependencies |
 |----------|--------|-----------------|
+| QueryCameraCapabilities | capture.py | cv2.VideoCapture, v4l2-ctl або cv2 properties |
+| ConfigureCamera | capture.py | cv2.VideoCapture.set(), v4l2-ctl |
 | CaptureFrames | capture.py | cv2.VideoCapture (camera, file), glob (directory) |
-| DetectMotion | motion.py | cv2, skimage.metrics.structural_similarity |
+| AnalyzeMotion | motion.py | cv2.phaseCorrelate, numpy, skimage.metrics |
 
 Pseudocode sketch:
 
@@ -143,11 +147,11 @@ Pseudocode sketch:
         ...
 
     # motion.py
-    def detect_motion(a: Frame, b: Frame, threshold: float, method: str) -> MotionResult:
-        if method == MAE:
-            score = np.mean(np.abs(a_float - b_float))
-            is_static = score < threshold
-        elif method == SSIM:
+    def analyze_motion(a: Frame, b: Frame, threshold, method,
+                       min_overlap_ratio=0.5, static_pixel_threshold=0.05) -> MotionResult:
+        # 1. Global score → STATIC if below threshold
+        # 2. Phase correlation → SHIFTED if global displacement + enough overlap
+        # 3. Pixel-level diff → LOCAL_MOTION with static_mask
             score = ssim(a_float, b_float, channel_axis=-1)
             is_static = score > threshold
         ...
@@ -161,7 +165,7 @@ Notes:
 ### Phase 3 — Temporal accumulation (`accumulation.py`) [TODO]
 
 **Depends on:** Phase 1
-**Implements:** [SP_WUS_02_03](./webcam_upscale.sp.md#SP_WUS_02_03) AccumulateFrames
+**Implements:** [SP_WUS_02_05](./webcam_upscale.sp.md#SP_WUS_02_05) AccumulateFrames (with ROI/mask-aware accumulation from AnalyzeMotion)
 
 What to implement:
 | Strategy | Approach | Key function |
@@ -196,7 +200,7 @@ Notes:
 ### Phase 4 — Image restoration (`restoration.py`) [TODO]
 
 **Depends on:** Phase 1
-**Implements:** [SP_WUS_02_04](./webcam_upscale.sp.md#SP_WUS_02_04) MeasureFocus, [SP_WUS_02_05](./webcam_upscale.sp.md#SP_WUS_02_05) EstimatePSF, [SP_WUS_02_06](./webcam_upscale.sp.md#SP_WUS_02_06) RestoreImage
+**Implements:** [SP_WUS_02_06](./webcam_upscale.sp.md#SP_WUS_02_06) MeasureFocus, [SP_WUS_02_07](./webcam_upscale.sp.md#SP_WUS_02_07) EstimatePSF, [SP_WUS_02_08](./webcam_upscale.sp.md#SP_WUS_02_08) RestoreImage
 
 What to implement:
 | Function | Approach | Key dependency |
@@ -261,7 +265,7 @@ Notes:
 ### Phase 5 — Spatial upscaling (`upscale.py`) [TODO]
 
 **Depends on:** Phase 1
-**Implements:** [SP_WUS_02_07](./webcam_upscale.sp.md#SP_WUS_02_07) UpscaleImage
+**Implements:** [SP_WUS_02_09](./webcam_upscale.sp.md#SP_WUS_02_09) UpscaleImage
 
 What to implement:
 | Method | Approach | Key dependency |
@@ -294,7 +298,7 @@ Notes:
 ### Phase 6 — Quality metrics (`metrics.py`) [TODO]
 
 **Depends on:** Phase 1
-**Implements:** [SP_WUS_02_08](./webcam_upscale.sp.md#SP_WUS_02_08) EvaluateQuality
+**Implements:** [SP_WUS_02_10](./webcam_upscale.sp.md#SP_WUS_02_10) EvaluateQuality
 
 What to implement:
 | Metric | Source | Type |
@@ -325,7 +329,7 @@ Notes:
 ### Phase 7 — Pipeline orchestration & comparison (`pipeline.py`) [TODO]
 
 **Depends on:** Phases 2, 3, 4, 5, 6
-**Implements:** [SP_WUS_02_09](./webcam_upscale.sp.md#SP_WUS_02_09) RunPipeline, [SP_WUS_02_10](./webcam_upscale.sp.md#SP_WUS_02_10) CompareModes
+**Implements:** [SP_WUS_02_11](./webcam_upscale.sp.md#SP_WUS_02_11) RunPipeline, [SP_WUS_02_12](./webcam_upscale.sp.md#SP_WUS_02_12) CompareModes
 
 What to implement:
 | Function | Purpose |
@@ -456,3 +460,5 @@ Items deferred from the current implementation cycle:
 | Date | Change |
 |------|--------|
 | 2026-05-20 | Initial version — 9 phases, Python + FastAPI + vanilla JS frontend |
+| 2026-05-20 | v1.2 — Added CameraConfig, CameraCapabilities, CameraControlInfo to Phase 1 models. Added QueryCameraCapabilities, ConfigureCamera contracts to Phase 2 |
+| 2026-05-20 | v1.3 — DetectMotion → AnalyzeMotion in Phase 2 (tri-state: STATIC/SHIFTED/LOCAL_MOTION). Phase 3 accumulation now ROI/mask-aware. Updated spec references |

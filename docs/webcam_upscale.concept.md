@@ -77,15 +77,15 @@
 │                                                                          │
 │  ┌──────────┐  ┌──────────┐  ┌──────────┐  ┌──────────┐  ┌──────────┐  │
 │  │  Frame   │─▶│ Motion   │─▶│ Temporal  │─▶│  Image   │─▶│ Spatial  │  │
-│  │  Source  │  │ Detector │  │ Accumu-   │  │ Restorer │  │ Upscaler │  │
+│  │  Source  │  │ Analyzer │  │ Accumu-   │  │ Restorer │  │ Upscaler │  │
 │  │          │  │          │  │ lator     │  │(DeBlur/  │  │          │  │
 │  │          │  │          │  │           │  │ FFT)     │  │          │  │
 │  └──────────┘  └──────────┘  └──────────┘  └──────────┘  └──────────┘  │
 │       │             │             │             │              │         │
 │       ▼             ▼             ▼             ▼              ▼         │
-│  Raw frames   Static/Dynamic Accumulated   Restored       Upscaled     │
-│  (LR, noisy)  classification frame (LR,   frame (LR,     frame (HR)   │
-│                              denoised)    sharp, enhanced)             │
+│  Raw frames   STATIC/SHIFTED Accumulated   Restored       Upscaled     │
+│  (LR, noisy)  /LOCAL_MOTION  frame (LR,   frame (LR,     frame (HR)   │
+│               + ROI/mask     denoised)    sharp, enhanced)             │
 └──────────────────────────────────────────────────────────────────────────┘
                                     │
                                     ▼
@@ -99,8 +99,9 @@
 
 | Entity | Responsibility |
 |--------|---------------|
+| **Camera Configurator** | Автоматичне налаштування параметрів камери перед захопленням для оптимальних умов постобробки. Встановлює sharpness, contrast, gain та інші параметри через V4L2/OpenCV API |
 | **Frame Source** | Захоплення кадрів з камери або файлу. Абстрагує джерело вхідних даних |
-| **Motion Detector** | Визначає, чи є сцена статичною. Якщо виявлено рух — сигналізує про невалідність умови |
+| **Motion Analyzer** | Аналізує рух між кадрами. У режимі strict — бінарна класифікація static/dynamic. У режимі adaptive — при виявленні глобального зсуву оцінює вектор зміщення та виділяє спільний регіон (overlap ROI) для накопичення; при локальному русі — будує маску статичних пікселів |
 | **Temporal Accumulator** | Накопичує інформацію з N кадрів статичної сцени. Може реалізовувати різні стратегії: усереднення, медіану, зважене усереднення, субпіксельну реєстрацію |
 | **Image Restorer** | Відновлення різкості та підвищення контрасту зображення перед апскейлом. Включає DeBlur (деконволюція — Wiener, Richardson-Lucy, blind, neural) та FFT-обробку (аналіз спектру, фільтрація частот, PSF estimation) |
 | **Spatial Upscaler** | Підвищує роздільну здатність одного зображення. Реалізує конкретний метод SR: інтерполяцію, класичний MFSR, або нейромережу |
@@ -109,21 +110,23 @@
 
 ### 2.2. Data Flows  {#C_WUS_02_02}
 
-**Основний потік (статична сцена):**
+**Основний потік (з адаптивним аналізом руху):**
 
 ```
-Camera ──[frame]──▶ Motion Detector
+Camera ──[frame]──▶ Motion Analyzer
                          │
-                    ┌─────┴─────┐
-                    │ static?   │
-                    ├───yes─────┤
-                    │           │
-                    ▼           ▼
-           Temporal         (skip/fallback
-           Accumulator       to single-frame)
+                ┌────────┼────────────┐
+                │        │            │
+              STATIC   SHIFTED    LOCAL_MOTION
+              (full    (crop ROI,  (build static
+               frame)   align)     pixel mask)
+                │        │            │
+                ▼        ▼            ▼
+              Temporal Accumulator
+              (full frames / aligned ROIs / masked pixels)
                 │
                 ▼
-        Accumulated Frame
+        Accumulated Frame or ROI
         (denoised, LR)
                 │
                 ▼
@@ -165,10 +168,73 @@ Camera ──[frame]──▶ Motion Detector
 
 ### 3.1. Core Algorithm  {#C_WUS_03_01}
 
-**3.1.1. Детекція статичності сцени**
+**3.1.0. Автоматичне налаштування камери (Camera Auto-Configuration)**
 
-Порівняння послідовних кадрів за метрикою (наприклад, MAE або SSIM).
-Якщо різниця нижче порогу — сцена вважається статичною.
+Перед початком захоплення піпелайн автоматично налаштовує доступні параметри
+камери для оптимальних умов постобробки. Мета — отримати «чистий» вхідний сигнал
+з мінімальною апаратною обробкою, щоб алгоритми піпелайну працювали з сирими
+даними без подвійної обробки (камера + софт).
+
+Принципи налаштування:
+- **Мінімальний hardware sharpening** — камера не повинна додавати штучну різкість,
+  бо це створює артефакти, які заважають DeBlur та SR. Sharpness → мінімум.
+- **Нейтральний контраст** — стандартний або знижений contrast для збереження
+  динамічного діапазону. Підвищення контрасту виконується на етапі FFT.
+- **Мінімальний gain** — зменшує електронний шум сенсора. Gain → 0 або мінімум.
+- **Збереження оригінальних кольорів** — saturation та hue залишаються за замовчуванням.
+- **Роздільна здатність** — вибір мінімальної для дослідження (320×240, 640×480)
+  або максимальної (1280×720) залежно від мети експерименту.
+
+Налаштування є опціональним і застосовується лише для live-камери.
+Для файлового або директорного джерела — пропускається.
+
+Підтримка параметрів залежить від конкретної камери — конфігуратор опитує
+доступні контроли і застосовує лише ті, які підтримуються.
+
+**3.1.1. Аналіз руху та виділення спільного регіону (Motion-Aware ROI)**
+
+Замість бінарного рішення «статична / нестатична сцена» Motion Analyzer
+класифікує тип руху і адаптує поведінку піпелайну:
+
+```
+Frame A, Frame B
+       │
+       ▼
+  Compute global metric (MAE / SSIM)
+       │
+  ┌────┴──────────────┐
+  │ score < threshold  │ score ≥ threshold
+  │ (static)           │ (motion detected)
+  ▼                    ▼
+  STATIC          Estimate displacement
+  (use full       (phase correlation /
+   frame)          feature matching)
+                       │
+                  ┌────┴─────────────┐
+                  │ displacement      │ displacement
+                  │ is global shift   │ is complex/local
+                  ▼                   ▼
+             SHIFTED              LOCAL_MOTION
+             Crop overlap ROI     Build static pixel mask
+             Align & accumulate   Accumulate only masked pixels
+```
+
+**Три класи результату:**
+- **STATIC** — різниця в межах порогу. Кадри використовуються повністю.
+- **SHIFTED** — глобальний зсув камери (вібрація, легкий нахил). Вектор
+  зміщення (dx, dy) оцінюється через phase correlation або feature matching.
+  Спільний регіон (overlap ROI) вирізається з обох кадрів, вирівнюється
+  та передається в Temporal Accumulator.
+- **LOCAL_MOTION** — локальний рух об'єктів у сцені (людина пройшла, щось
+  впало). Статичні пікселі визначаються порогуванням абсолютної різниці
+  кадрів. Маска статичних пікселів передається в Accumulator, який
+  накопичує лише замасковану область.
+
+Градація SHIFTED дозволяє використовувати кадри з мікро-зміщеннями, які
+раніше відкидались, збільшуючи ефективну кількість кадрів для накопичення.
+Для MFSR-режиму ці зміщення є не артефактом, а корисною інформацією —
+різниця в субпіксельній позиції дає додаткову просторову інформацію.
+
 Поріг калібрується з урахуванням рівня шуму камери.
 
 **3.1.2. Часове накопичення (Temporal Accumulation)**
@@ -250,7 +316,9 @@ Point Spread Function (PSF) оптичної системи.
 
 | Scenario | Behaviour |
 |----------|-----------|
-| Рух у сцені під час накопичення | Motion Detector сигналізує, Accumulator скидає буфер або переходить у single-frame mode |
+| Глобальний зсув камери (вібрація) | Motion Analyzer класифікує як SHIFTED, оцінює зміщення, вирізає overlap ROI. Accumulator працює з вирівняними кропами |
+| Локальний рух об'єкта у сцені | Motion Analyzer класифікує як LOCAL_MOTION, будує маску статичних пікселів. Accumulator накопичує лише замасковані пікселі |
+| Overlap ROI занадто малий після зсуву | Якщо спільний регіон < 50% від вихідного кадру — кадр відкидається (недостатньо overlap для корисного накопичення) |
 | Зміна освітлення (повільна) | Зважене усереднення з більшою вагою останніх кадрів; або адаптивний поріг статичності |
 | Камера з дуже сильним стисненням (MJPEG low quality) | Артефакти стиснення — окремий виклик; медіана може частково зняти блокові артефакти |
 | Камера з фіксованим паттерном шуму (hot pixels) | Медіана ефективно видаляє; або окремий етап калібровки (dark frame subtraction) |
@@ -267,6 +335,7 @@ Point Spread Function (PSF) оптичної системи.
 
 Зовнішні:
 - Бібліотека комп'ютерного зору для захоплення кадрів та базових операцій
+- V4L2 API (Linux) для низькорівневого налаштування параметрів камери
 - Pretrained SR моделі (Real-ESRGAN, SwinIR, HAT — публічно доступні weights)
 - Pretrained DeBlur моделі (NAFNet, Restormer — публічно доступні weights)
 - FFT-бібліотека для частотного аналізу та фільтрації
@@ -291,3 +360,5 @@ Point Spread Function (PSF) оптичної системи.
 |------|--------|
 | 2026-05-20 | Initial version — research concept for static-scene webcam upscaling |
 | 2026-05-20 | v1.1 — Added Image Restorer entity (DeBlur + FFT): Wiener, Richardson-Lucy, blind deconvolution, neural deblur, FFT-based PSF estimation, frequency filtering, focus measure. 3 new pipeline modes (Deblur+Upscale, FFT+Upscale, Full Restore) |
+| 2026-05-20 | v1.2 — Added Camera Configurator entity and mechanism 3.1.0 (auto-configuration of camera parameters for optimal post-processing: min sharpness, min gain, neutral contrast). V4L2 dependency added |
+| 2026-05-20 | v1.3 — Motion Detector → Motion Analyzer: tri-state classification (STATIC/SHIFTED/LOCAL_MOTION). SHIFTED: displacement estimation + overlap ROI extraction. LOCAL_MOTION: static pixel mask. Updated data flow diagram and edge cases |

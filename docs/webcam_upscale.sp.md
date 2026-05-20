@@ -3,7 +3,7 @@
 > **Code:** SP_WUS
 > **Status:** draft
 > **Created:** 2026-05-20
-> **Updated:** 2026-05-20 (v1.2 — review fixes)
+> **Updated:** 2026-05-20 (v1.5 — review fixes: AccumulateFrames mask-aware, RunPipeline ROI normalization)
 >
 > **Concept:** [C_WUS](./webcam_upscale.concept.md)
 > **Depends on specs:** none
@@ -56,19 +56,29 @@ Invariants:
 
 ### 01_03. MotionResult  {#SP_WUS_01_03}
 
-Результат детекції руху між двома кадрами.
+Результат аналізу руху між двома кадрами. Підтримує три класи: повна статичність,
+глобальний зсув з overlap ROI, та локальний рух з маскою статичних пікселів.
 
 Fields:
 | Field | Type | Required | Default | Constraints | Description |
 |-------|------|----------|---------|-------------|-------------|
-| is_static | bool | yes | — | — | true = сцена статична, false = виявлено рух |
-| score | float | yes | — | ≥ 0.0 | Числова оцінка руху (менше = більш статична) |
+| motion_class | enum(STATIC, SHIFTED, LOCAL_MOTION) | yes | — | — | Класифікація типу руху |
+| score | float | yes | — | ≥ 0.0 | Числова оцінка руху (MAE: менше = статичніше; SSIM: більше = статичніше) |
 | threshold | float | yes | — | > 0.0 | Використаний поріг |
 | method | enum(MAE, SSIM) | yes | — | — | Метрика, якою оцінювався рух |
+| displacement | tuple[float, float] or null | no | null | Заповнюється при SHIFTED | Вектор зміщення (dx, dy) в пікселях |
+| overlap_roi | tuple[int, int, int, int] or null | no | null | (x, y, w, h); w > 0, h > 0. Заповнюється при SHIFTED | Спільний регіон у координатах reference frame |
+| overlap_ratio | float or null | no | null | ∈ (0.0, 1.0]. Заповнюється при SHIFTED | Частка площі overlap ROI від повного кадру |
+| static_mask | ndarray[H, W] or null | no | null | dtype: bool; shape == frame shape. Заповнюється при LOCAL_MOTION | Маска статичних пікселів (true = статичний, false = рух) |
+| static_ratio | float or null | no | null | ∈ [0.0, 1.0]. Заповнюється при LOCAL_MOTION | Частка статичних пікселів |
 
 Invariants:
-- `is_static == (score < threshold)` для MAE
-- `is_static == (score > threshold)` для SSIM (бо SSIM = 1.0 означає ідентичність)
+- `motion_class == STATIC` → `displacement == null`, `overlap_roi == null`, `overlap_ratio == null`, `static_mask == null`, `static_ratio == null`
+- `motion_class == SHIFTED` → `displacement ≠ null`, `overlap_roi ≠ null`, `overlap_ratio ≠ null`, `static_mask == null`, `static_ratio == null`
+- `motion_class == LOCAL_MOTION` → `static_mask ≠ null`, `static_ratio ≠ null`, `displacement == null`, `overlap_roi == null`, `overlap_ratio == null`
+- Для MAE: `STATIC` коли `score < threshold`; `SHIFTED`/`LOCAL_MOTION` коли `score ≥ threshold`
+- Для SSIM: `STATIC` коли `score > threshold`; `SHIFTED`/`LOCAL_MOTION` коли `score ≤ threshold`
+- `overlap_ratio > min_overlap_ratio` (інакше кадр відкидається, не класифікується як SHIFTED)
 
 ### 01_04. AccumulationConfig  {#SP_WUS_01_04}
 
@@ -277,8 +287,11 @@ Fields:
 |-------|------|----------|---------|-------------|-------------|
 | mode | PipelineMode | yes | — | — | Режим піпелайну |
 | source | FrameSourceConfig | yes | — | — | Конфігурація джерела кадрів |
+| camera | CameraConfig | no | null | Застосовується лише при source.type == CAMERA | Автоналаштування камери перед захопленням |
 | motion_threshold | float | yes | 0.02 (MAE) / 0.95 (SSIM) | > 0.0 | Поріг детекції руху. Семантика залежить від motion_method: MAE — максимальна різниця (менше = суворіше); SSIM — мінімальна схожість (більше = суворіше) |
 | motion_method | enum(MAE, SSIM) | no | MAE | — | Метрика руху. Default motion_threshold залежить від вибраного методу |
+| min_overlap_ratio | float | no | 0.5 | ∈ (0.0, 1.0) | Мін. частка overlap ROI для класифікації SHIFTED (менше → відкидається) |
+| static_pixel_threshold | float | no | 0.05 | > 0.0 | Поріг різниці пікселів для маски LOCAL_MOTION |
 | accumulation | AccumulationConfig | no | null | Обов'язковий для режимів з накопиченням | Конфігурація накопичення |
 | restoration | RestorationConfig | no | null | Обов'язковий для DEBLUR_UPSCALE, FFT_UPSCALE, FULL_RESTORE | Конфігурація DeBlur/FFT відновлення |
 | upscale | UpscaleConfig | yes | — | — | Конфігурація апскейлу |
@@ -313,7 +326,62 @@ Invariants:
 - Якщо `type == FILE`: `file_path` обов'язковий і файл має існувати
 - Якщо `type == DIRECTORY`: `directory_path` обов'язковий і директорія має існувати
 
-### 01_16. ComparisonReport  {#SP_WUS_01_16}
+### 01_16. CameraConfig  {#SP_WUS_01_16}
+
+Конфігурація автоматичного налаштування параметрів камери для оптимальних умов постобробки.
+Застосовується лише для live-камери (FrameSourceConfig.type == CAMERA); для FILE/DIRECTORY — ігнорується.
+
+Fields:
+| Field | Type | Required | Default | Constraints | Description |
+|-------|------|----------|---------|-------------|-------------|
+| enabled | bool | yes | true | — | Чи застосовувати автоналаштування |
+| sharpness | int or null | no | 1 | Залежить від камери (типово 1..10) | Мінімальний hardware sharpening — уникаємо подвійної обробки з DeBlur/SR |
+| contrast | int or null | no | null | Залежить від камери | Нейтральний або стандартний contrast. null = залишити default камери |
+| brightness | int or null | no | null | Залежить від камери | null = залишити default камери |
+| gain | int or null | no | 0 | Залежить від камери (типово 0..100) | Мінімальний gain — зменшує електронний шум сенсора |
+| saturation | int or null | no | null | Залежить від камери | null = залишити default камери |
+| gamma | int or null | no | null | Залежить від камери | null = залишити default камери |
+| resolution_width | int or null | no | null | > 0, якщо задано | Бажана ширина. null = залишити поточну |
+| resolution_height | int or null | no | null | > 0, якщо задано | Бажана висота. null = залишити поточну |
+| backlight_compensation | int or null | no | null | Залежить від камери | null = залишити default камери |
+| power_line_frequency | enum(DISABLED, 50HZ, 60HZ) or null | no | null | — | Антимерехтіння. null = залишити default камери |
+
+Invariants:
+- `enabled == false` → всі інші поля ігноруються, камера використовується з поточними налаштуваннями
+- Поля зі значенням `null` залишають поточний параметр камери без змін
+- Фактичне значення обмежене діапазоном конкретної камери — якщо задане значення за межами [min, max] камери, застосовується найближче допустиме
+
+### 01_17. CameraCapabilities  {#SP_WUS_01_17}
+
+Перелік підтримуваних параметрів конкретної камери (read-only, заповнюється при опитуванні).
+
+Fields:
+| Field | Type | Required | Default | Constraints | Description |
+|-------|------|----------|---------|-------------|-------------|
+| camera_index | int | yes | — | ≥ 0 | Індекс камери |
+| camera_name | string | yes | — | — | Назва камери (Card type з V4L2) |
+| supported_resolutions | list[tuple[int, int]] | yes | — | non-empty | Доступні роздільності (width, height) |
+| controls | list[CameraControlInfo] | yes | — | — | Список доступних параметрів з їх діапазонами |
+
+### 01_18. CameraControlInfo  {#SP_WUS_01_18}
+
+Інформація про один параметр камери.
+
+Fields:
+| Field | Type | Required | Default | Constraints | Description |
+|-------|------|----------|---------|-------------|-------------|
+| name | string | yes | — | non-empty | Назва параметра (brightness, contrast, ...) |
+| min_value | int | yes | — | — | Мінімальне значення |
+| max_value | int | yes | — | ≥ min_value | Максимальне значення |
+| step | int | yes | 1 | > 0 | Крок зміни |
+| default_value | int | yes | — | ∈ [min_value, max_value] | Значення за замовчуванням |
+| current_value | int | yes | — | ∈ [min_value, max_value] | Поточне значення |
+
+Invariants:
+- `min_value ≤ default_value ≤ max_value`
+- `min_value ≤ current_value ≤ max_value`
+
+### 01_19. ComparisonReport  {#SP_WUS_01_19}
 
 Звіт порівняння кількох режимів піпелайну.
 
@@ -330,7 +398,7 @@ Invariants:
 - `best_mode` належить до множини `{e.mode for e in entries}` (best_mode — один з фактично виконаних)
 - `input_description` не порожній
 
-### 01_17. ComparisonEntry  {#SP_WUS_01_17}
+### 01_20. ComparisonEntry  {#SP_WUS_01_20}
 
 Один запис у звіті порівняння.
 
@@ -349,7 +417,103 @@ Invariants:
 
 ## 02. Contracts  {#SP_WUS_02}
 
-### 02_01. CaptureFrames  {#SP_WUS_02_01}
+### 02_01. QueryCameraCapabilities  {#SP_WUS_02_01}
+
+Purpose: Опитування камери — отримання списку підтримуваних параметрів та їх діапазонів.
+
+Input:
+| Parameter | Type | Required | Constraints |
+|-----------|------|----------|-------------|
+| camera_index | int | yes | ≥ 0 |
+
+Output:
+| Field | Type | Description |
+|-------|------|-------------|
+| capabilities | CameraCapabilities | Інформація про камеру та доступні контроли |
+
+Errors:
+| Code | Condition | Guidance |
+|------|-----------|----------|
+| CAMERA_NOT_FOUND | Камера з вказаним індексом не існує | Перевірити підключення камери |
+| CAMERA_BUSY | Камера зайнята іншим процесом | Закрити інші програми, що використовують камеру |
+
+Processing logic (pseudocode):
+
+    FUNCTION QueryCameraCapabilities(camera_index):
+        device = OPEN_CAMERA(camera_index)
+        IF device IS NULL: RAISE CAMERA_NOT_FOUND
+
+        name = GET_CAMERA_NAME(device)
+        resolutions = LIST_SUPPORTED_RESOLUTIONS(device)
+        controls = []
+        FOR ctrl IN LIST_V4L2_CONTROLS(device):
+            controls.APPEND(CameraControlInfo(
+                name=ctrl.name,
+                min_value=ctrl.min, max_value=ctrl.max,
+                step=ctrl.step, default_value=ctrl.default,
+                current_value=ctrl.current
+            ))
+        CLOSE(device)
+
+        RETURN CameraCapabilities(camera_index, name, resolutions, controls)
+
+### 02_02. ConfigureCamera  {#SP_WUS_02_02}
+
+Purpose: Застосування оптимальних налаштувань камери для постобробки.
+
+Input:
+| Parameter | Type | Required | Constraints |
+|-----------|------|----------|-------------|
+| camera_index | int | yes | ≥ 0 |
+| config | CameraConfig | yes | enabled == true |
+
+Output:
+| Field | Type | Description |
+|-------|------|-------------|
+| applied | dict[string, int] | Фактично застосовані параметри (name → value) |
+| skipped | list[string] | Параметри, які камера не підтримує (пропущені) |
+| clamped | dict[string, tuple[int, int]] | Параметри, значення яких обрізано до діапазону камери (name → (requested, applied)) |
+
+Errors:
+| Code | Condition | Guidance |
+|------|-----------|----------|
+| CAMERA_NOT_FOUND | Камера не існує | Перевірити підключення |
+| CAMERA_BUSY | Камера зайнята | Закрити інші програми |
+
+Processing logic (pseudocode):
+
+    FUNCTION ConfigureCamera(camera_index, config):
+        IF NOT config.enabled: RETURN ({}, [], {})
+
+        capabilities = QueryCameraCapabilities(camera_index)
+        supported = {c.name: c FOR c IN capabilities.controls}
+
+        applied = {}
+        skipped = []
+        clamped = {}
+
+        FOR (param_name, requested_value) IN config.as_dict():
+            IF requested_value IS NULL: CONTINUE
+            IF param_name NOT IN supported:
+                skipped.APPEND(param_name)
+                CONTINUE
+
+            ctrl = supported[param_name]
+            actual = CLAMP(requested_value, ctrl.min_value, ctrl.max_value)
+            IF actual != requested_value:
+                clamped[param_name] = (requested_value, actual)
+
+            SET_CAMERA_CONTROL(camera_index, param_name, actual)
+            applied[param_name] = actual
+
+        // Resolution (окремий механізм)
+        IF config.resolution_width IS NOT NULL AND config.resolution_height IS NOT NULL:
+            SET_RESOLUTION(camera_index, config.resolution_width, config.resolution_height)
+            applied["resolution"] = (config.resolution_width, config.resolution_height)
+
+        RETURN (applied, skipped, clamped)
+
+### 02_03. CaptureFrames  {#SP_WUS_02_03}
 
 Purpose: Захоплення послідовності кадрів із джерела.
 
@@ -389,22 +553,24 @@ Processing logic (pseudocode):
         IF frames IS EMPTY: RAISE EMPTY_SOURCE
         RETURN frames
 
-### 02_02. DetectMotion  {#SP_WUS_02_02}
+### 02_04. AnalyzeMotion  {#SP_WUS_02_04}
 
-Purpose: Визначення статичності сцени між двома кадрами.
+Purpose: Аналіз руху між двома кадрами з класифікацією типу та виділенням спільного регіону.
 
 Input:
 | Parameter | Type | Required | Constraints |
 |-----------|------|----------|-------------|
-| frame_a | Frame | yes | — |
+| frame_a | Frame | yes | Reference frame |
 | frame_b | Frame | yes | Ті ж розміри, що й frame_a |
 | threshold | float | yes | > 0.0 |
 | method | enum(MAE, SSIM) | yes | — |
+| min_overlap_ratio | float | no | 0.5 | ∈ (0.0, 1.0); мін. частка overlap для SHIFTED |
+| static_pixel_threshold | float | no | 0.05 | > 0.0; поріг різниці для маски статичних пікселів |
 
 Output:
 | Field | Type | Description |
 |-------|------|-------------|
-| result | MotionResult | Результат детекції |
+| result | MotionResult | Результат аналізу з класифікацією, зміщенням або маскою |
 
 Errors:
 | Code | Condition | Guidance |
@@ -413,30 +579,68 @@ Errors:
 
 Processing logic (pseudocode):
 
-    FUNCTION DetectMotion(frame_a, frame_b, threshold, method):
+    FUNCTION AnalyzeMotion(frame_a, frame_b, threshold, method, min_overlap_ratio, static_pixel_threshold):
         IF frame_a.shape != frame_b.shape: RAISE DIMENSION_MISMATCH
 
         a = TO_FLOAT32(frame_a.pixels)
         b = TO_FLOAT32(frame_b.pixels)
 
+        // 1. Global score
         IF method == MAE:
             score = MEAN(ABS(a - b))
-            is_static = score < threshold
+            is_below_threshold = score < threshold
         ELSE IF method == SSIM:
             score = COMPUTE_SSIM(a, b)
-            is_static = score > threshold
+            is_below_threshold = score > threshold
 
-        RETURN MotionResult(is_static, score, threshold, method)
+        // 2. STATIC — нижче порогу
+        IF is_below_threshold:
+            RETURN MotionResult(STATIC, score, threshold, method)
 
-### 02_03. AccumulateFrames  {#SP_WUS_02_03}
+        // 3. Motion detected — classify type
+        // Estimate global displacement via phase correlation
+        (dx, dy), confidence = PHASE_CORRELATE(TO_GRAY(a), TO_GRAY(b))
 
-Purpose: Часове накопичення — об'єднання N кадрів статичної сцени.
+        // Check if displacement explains most of the difference (global shift)
+        IF confidence > 0.5 AND (ABS(dx) > 0.5 OR ABS(dy) > 0.5):
+            // Compute overlap ROI
+            H, W = a.shape[:2]
+            x = MAX(0, ROUND(dx))
+            y = MAX(0, ROUND(dy))
+            w = W - ABS(ROUND(dx))
+            h = H - ABS(ROUND(dy))
+            overlap_ratio = (w × h) / (W × H)
+
+            IF overlap_ratio >= min_overlap_ratio:
+                RETURN MotionResult(SHIFTED, score, threshold, method,
+                    displacement=(dx, dy),
+                    overlap_roi=(x, y, w, h),
+                    overlap_ratio=overlap_ratio)
+
+        // 4. LOCAL_MOTION — build static pixel mask
+        diff = ABS(a - b)
+        IF a.channels == 3:
+            diff_gray = MEAN(diff, axis=2)
+        ELSE:
+            diff_gray = diff
+        static_mask = diff_gray < static_pixel_threshold
+        static_ratio = MEAN(static_mask)
+
+        RETURN MotionResult(LOCAL_MOTION, score, threshold, method,
+            static_mask=static_mask,
+            static_ratio=static_ratio)
+
+### 02_05. AccumulateFrames  {#SP_WUS_02_05}
+
+Purpose: Часове накопичення — об'єднання N кадрів. Підтримує mask-aware accumulation
+для кадрів з масками статичних пікселів (від AnalyzeMotion LOCAL_MOTION).
 
 Input:
 | Parameter | Type | Required | Constraints |
 |-----------|------|----------|-------------|
-| frames | list[Frame] | yes | ≥ 2 кадри; всі однакового розміру |
+| frames | list[Frame] | yes | ≥ 2 кадри; всі однакового розміру (caller відповідає за ROI-нормалізацію) |
 | config | AccumulationConfig | yes | Валідна конфігурація |
+| masks | list[ndarray[H, W] or null] or null | no | null | Якщо задано: len == len(frames); кожна маска — bool ndarray або null (null = всі пікселі валідні). Використовується для LOCAL_MOTION кадрів |
 
 Output:
 | Field | Type | Description |
@@ -447,23 +651,52 @@ Errors:
 | Code | Condition | Guidance |
 |------|-----------|----------|
 | INSUFFICIENT_FRAMES | len(frames) < 2 | Передати більше кадрів |
-| DIMENSION_MISMATCH | Кадри мають різні розміри | Перевірити або відфільтрувати вхідний набір |
+| DIMENSION_MISMATCH | Кадри мають різні розміри | Caller повинен нормалізувати розміри (ROI-crop) перед викликом |
 | REGISTRATION_FAILED | Субпіксельна реєстрація не змогла знайти зміщення (низький контраст) | Спробувати інший метод (MEAN, MEDIAN) |
+| MASK_DIMENSION_MISMATCH | Маска має інші розміри, ніж кадр | Перевірити формування масок |
 
 Processing logic (pseudocode):
 
-    FUNCTION AccumulateFrames(frames, config):
+    FUNCTION AccumulateFrames(frames, config, masks):
         IF len(frames) < 2: RAISE INSUFFICIENT_FRAMES
         VALIDATE_SAME_DIMENSIONS(frames)
+        IF masks IS NOT NULL AND len(masks) != len(frames): RAISE MASK_DIMENSION_MISMATCH
 
         float_frames = [TO_FLOAT32(f.pixels) FOR f IN frames]
 
+        // Build combined mask: per-pixel count of valid contributions
+        IF masks IS NOT NULL:
+            combined_masks = []
+            FOR i, m IN ENUMERATE(masks):
+                IF m IS NOT NULL:
+                    VALIDATE(m.shape == float_frames[i].shape[:2])
+                    combined_masks.APPEND(m)
+                ELSE:
+                    combined_masks.APPEND(ONES(float_frames[i].shape[:2], dtype=bool))
+            has_masks = true
+        ELSE:
+            has_masks = false
+
         IF config.strategy == MEAN:
-            result_image = PIXEL_WISE_MEAN(float_frames)
+            IF has_masks:
+                // Masked mean: sum(pixel × mask) / sum(mask) per pixel
+                weighted_sum = ZEROS_LIKE(float_frames[0])
+                count = ZEROS(float_frames[0].shape[:2])
+                FOR i, f IN ENUMERATE(float_frames):
+                    mask_3c = EXPAND_MASK_TO_CHANNELS(combined_masks[i], f.channels)
+                    weighted_sum += f × mask_3c
+                    count += combined_masks[i]
+                result_image = weighted_sum / MAX(count, 1)[..., NEWAXIS]
+            ELSE:
+                result_image = PIXEL_WISE_MEAN(float_frames)
             offsets = null
 
         ELSE IF config.strategy == MEDIAN:
-            result_image = PIXEL_WISE_MEDIAN(float_frames)
+            IF has_masks:
+                // Masked median: per-pixel median only over valid frames
+                result_image = MASKED_PIXEL_WISE_MEDIAN(float_frames, combined_masks)
+            ELSE:
+                result_image = PIXEL_WISE_MEDIAN(float_frames)
             offsets = null
 
         ELSE IF config.strategy == WEIGHTED:
@@ -472,7 +705,10 @@ Processing logic (pseudocode):
                 noise = ESTIMATE_NOISE(f, config.noise_estimation)
                 weights.APPEND(1.0 / MAX(noise, EPSILON))
             NORMALIZE(weights)
-            result_image = WEIGHTED_MEAN(float_frames, weights)
+            IF has_masks:
+                result_image = MASKED_WEIGHTED_MEAN(float_frames, weights, combined_masks)
+            ELSE:
+                result_image = WEIGHTED_MEAN(float_frames, weights)
             offsets = null
 
         ELSE IF config.strategy == SUBPIXEL:
@@ -486,7 +722,7 @@ Processing logic (pseudocode):
 
         RETURN AccumulationResult(result_image, len(frames), config.strategy, offsets)
 
-### 02_04. MeasureFocus  {#SP_WUS_02_04}
+### 02_06. MeasureFocus  {#SP_WUS_02_06}
 
 Purpose: Оцінка різкості зображення через аналіз частотного спектру (FFT).
 
@@ -526,7 +762,7 @@ Processing logic (pseudocode):
 
         RETURN FocusMeasure(score, high_freq_energy, total_energy, is_in_focus)
 
-### 02_05. EstimatePSF  {#SP_WUS_02_05}
+### 02_07. EstimatePSF  {#SP_WUS_02_07}
 
 Purpose: Оцінка Point Spread Function (PSF) оптичної системи камери.
 
@@ -578,7 +814,7 @@ Processing logic (pseudocode):
         kernel = kernel / SUM(kernel)  // Нормалізація
         RETURN PSFEstimate(kernel, kernel_size, method, blur_type, estimated_radius)
 
-### 02_06. RestoreImage  {#SP_WUS_02_06}
+### 02_08. RestoreImage  {#SP_WUS_02_08}
 
 Purpose: Відновлення зображення — DeBlur та/або FFT-підсилення контрасту.
 
@@ -665,7 +901,7 @@ Processing logic (pseudocode):
         RETURN RestorationResult(result, config.deblur_method, config.fft_enhance,
                                  psf, focus_before, focus_after, elapsed)
 
-### 02_07. UpscaleImage  {#SP_WUS_02_07}
+### 02_09. UpscaleImage  {#SP_WUS_02_09}
 
 Purpose: Просторове підвищення роздільної здатності одного зображення.
 
@@ -714,7 +950,7 @@ Processing logic (pseudocode):
         elapsed = NOW() - start_time
         RETURN UpscaleResult(result, config.scale_factor, config.method, elapsed)
 
-### 02_08. EvaluateQuality  {#SP_WUS_02_08}
+### 02_10. EvaluateQuality  {#SP_WUS_02_10}
 
 Purpose: Обчислення метрик якості для результату апскейлу.
 
@@ -750,7 +986,7 @@ Processing logic (pseudocode):
 
         RETURN metrics
 
-### 02_09. RunPipeline  {#SP_WUS_02_09}
+### 02_11. RunPipeline  {#SP_WUS_02_11}
 
 Purpose: Запуск повного піпелайну: захоплення → детекція → накопичення → відновлення → апскейл → оцінка.
 
@@ -770,28 +1006,72 @@ Output:
 Errors:
 | Code | Condition | Guidance |
 |------|-----------|----------|
-| SCENE_NOT_STATIC | Детектор руху не знайшов достатньо статичних кадрів | Перевірити стабільність сцени або збільшити threshold |
-| (all errors from sub-contracts) | — | Помилки з CaptureFrames, AccumulateFrames, RestoreImage, UpscaleImage, EvaluateQuality пропагуються |
+| INSUFFICIENT_USABLE_FRAMES | Після аналізу руху недостатньо придатних кадрів (< 2) | Перевірити стабільність сцени, збільшити threshold або min_overlap_ratio |
+| (all errors from sub-contracts) | — | Помилки з ConfigureCamera, CaptureFrames, AnalyzeMotion, AccumulateFrames, RestoreImage, UpscaleImage, EvaluateQuality пропагуються |
 
 Processing logic (pseudocode):
 
     FUNCTION RunPipeline(config):
+        // 0. Configure camera (if live source)
+        IF config.source.type == CAMERA AND config.camera IS NOT NULL AND config.camera.enabled:
+            ConfigureCamera(config.source.camera_index, config.camera)
+
         // 1. Capture
         frames = CaptureFrames(config.source)
 
-        // 2. Filter static frames (if accumulation needed)
+        // 2. Analyze motion & collect usable frames (if accumulation needed)
         IF config.mode NOT IN {BASELINE, NEURAL_ONLY}:
-            static_frames = []
             reference = frames[0]
-            FOR frame IN frames[1:]:
-                result = DetectMotion(reference, frame, config.motion_threshold, config.motion_method)
-                IF result.is_static:
-                    static_frames.APPEND(frame)
-            IF len(static_frames) < 2: RAISE SCENE_NOT_STATIC
-            static_frames.INSERT(0, reference)
+            accepted = []    // (frame, mask_or_null) tuples
+            smallest_roi = null  // track smallest overlap ROI across SHIFTED frames
 
-            // 3. Accumulate
-            accum_result = AccumulateFrames(static_frames, config.accumulation)
+            // 2a. Classify each frame
+            FOR frame IN frames[1:]:
+                result = AnalyzeMotion(reference, frame,
+                    config.motion_threshold, config.motion_method,
+                    config.min_overlap_ratio, config.static_pixel_threshold)
+
+                IF result.motion_class == STATIC:
+                    accepted.APPEND((frame, null))
+
+                ELSE IF result.motion_class == SHIFTED:
+                    roi = result.overlap_roi
+                    // Track the intersection of all SHIFTED ROIs
+                    IF smallest_roi IS NULL:
+                        smallest_roi = roi
+                    ELSE:
+                        smallest_roi = INTERSECT_ROIS(smallest_roi, roi)
+                    accepted.APPEND((frame, null))  // will be cropped later
+
+                ELSE IF result.motion_class == LOCAL_MOTION:
+                    accepted.APPEND((frame, result.static_mask))
+
+            IF len(accepted) < 1: RAISE INSUFFICIENT_USABLE_FRAMES
+
+            // 2b. Normalize dimensions: if any SHIFTED → crop ALL frames to smallest_roi
+            masks = []
+            IF smallest_roi IS NOT NULL:
+                normalized = [Frame(pixels=CROP(reference.pixels, smallest_roi), ...)]
+                FOR (frame, mask) IN accepted:
+                    cropped = Frame(pixels=CROP(frame.pixels, smallest_roi), ...)
+                    normalized.APPEND(cropped)
+                    IF mask IS NOT NULL:
+                        masks.APPEND(CROP(mask, smallest_roi))
+                    ELSE:
+                        masks.APPEND(null)
+                usable_frames = normalized
+            ELSE:
+                usable_frames = [reference] + [f FOR (f, _) IN accepted]
+                masks = [null] + [m FOR (_, m) IN accepted]
+
+            // Masks: null list if all masks are null (no LOCAL_MOTION)
+            IF ALL(m IS NULL FOR m IN masks):
+                masks = null
+
+            IF len(usable_frames) < 2: RAISE INSUFFICIENT_USABLE_FRAMES
+
+            // 3. Accumulate (with optional mask awareness)
+            accum_result = AccumulateFrames(usable_frames, config.accumulation, masks)
             input_image = accum_result.image
         ELSE:
             accum_result = null
@@ -820,7 +1100,7 @@ Processing logic (pseudocode):
 
         RETURN (upscale_result, metrics, accum_result, restoration_result)
 
-### 02_10. CompareModes  {#SP_WUS_02_10}
+### 02_12. CompareModes  {#SP_WUS_02_12}
 
 Purpose: Запуск кількох режимів піпелайну на одних і тих же вхідних даних та порівняння результатів.
 
@@ -922,10 +1202,12 @@ Transition rules:
 
 State diagram:
 
-    [IDLE] --run()--> [CAPTURING]
-    [CAPTURING] --frames_ready()--> [DETECTING]
-    [DETECTING] --static_confirmed()--> [ACCUMULATING]
-    [DETECTING] --motion_detected()--> [FALLBACK_SINGLE_FRAME]
+    [IDLE] --run()--> [CONFIGURING_CAMERA]
+    [CONFIGURING_CAMERA] --camera_configured()--> [CAPTURING]
+    [CONFIGURING_CAMERA] --not_camera_source()--> [CAPTURING]
+    [CAPTURING] --frames_ready()--> [ANALYZING_MOTION]
+    [ANALYZING_MOTION] --usable_frames_found()--> [ACCUMULATING]
+    [ANALYZING_MOTION] --insufficient_frames()--> [FALLBACK_SINGLE_FRAME]
     [ACCUMULATING] --accumulated()--> [RESTORING]
     [FALLBACK_SINGLE_FRAME] --> [RESTORING]
     [RESTORING] --restoration_enabled()--> [RESTORING_DEBLUR]
@@ -945,9 +1227,11 @@ State diagram:
 | CaptureFrames | Camera source | Індекс існуючої камери | Список ≥ 1 Frame з валідними полями |
 | CaptureFrames | File source | Шлях до відеофайлу | Кадри з файлу у правильному порядку |
 | CaptureFrames | Missing source | Неіснуючий файл | SOURCE_UNAVAILABLE |
-| DetectMotion | Static scene | Два майже ідентичних кадри | is_static = true, score < threshold |
-| DetectMotion | Dynamic scene | Два кадри з різним контентом | is_static = false, score ≥ threshold |
-| DetectMotion | Different sizes | Кадри різних розмірів | DIMENSION_MISMATCH |
+| AnalyzeMotion | Static scene | Два майже ідентичних кадри | motion_class = STATIC |
+| AnalyzeMotion | Global shift | Кадри зі зміщенням 10px вправо | motion_class = SHIFTED, displacement ≈ (10, 0), overlap_roi ≠ null |
+| AnalyzeMotion | Local motion | Один об'єкт рухається, фон статичний | motion_class = LOCAL_MOTION, static_mask ≠ null, static_ratio > 0.7 |
+| AnalyzeMotion | Shift too large | Зміщення > 50% кадру | overlap_ratio < min_overlap_ratio → кадр не класифікується як SHIFTED, fallback до LOCAL_MOTION |
+| AnalyzeMotion | Different sizes | Кадри різних розмірів | DIMENSION_MISMATCH |
 | AccumulateFrames | Mean strategy | 16 кадрів статичної сцени з шумом | Зображення з меншим шумом (PSNR вищий за окремий кадр) |
 | AccumulateFrames | Median strategy | 16 кадрів, 2 з hot pixels | Hot pixels видалені |
 | AccumulateFrames | Subpixel strategy | Кадри з мікрозміщеннями | Зображення з більшою кількістю деталей + offsets != null |
@@ -973,7 +1257,9 @@ State diagram:
 | RunPipeline | HYBRID | 16 кадрів, mean + neural ×4 | HR image + metrics; accumulation_result != null |
 | RunPipeline | DEBLUR_UPSCALE | 16 кадрів, mean + wiener + neural ×4 | HR image; restoration_result != null; focus improved |
 | RunPipeline | FULL_RESTORE | 16 кадрів, mean + wiener + high-boost + neural ×4 | HR image; restoration applied; best quality expected |
-| RunPipeline | Scene not static | Відео з рухом | SCENE_NOT_STATIC |
+| RunPipeline | Scene with global shift | Відео з вібрацією камери | Кадри класифікуються як SHIFTED, overlap ROI вирізається, accumulation на ROI |
+| RunPipeline | Scene with local motion | Об'єкт рухається, фон статичний | LOCAL_MOTION кадри з масками, accumulation з масками |
+| RunPipeline | Insufficient usable | Повний рух, мало overlap | INSUFFICIENT_USABLE_FRAMES |
 | CompareModes | 5 modes | Baseline, Neural, Hybrid, Deblur+Upscale, Full Restore | Report з ≥ 4 entries, best_mode визначений |
 
 ### 05_02. Invariant Checks  {#SP_WUS_05_02}
@@ -985,7 +1271,10 @@ State diagram:
 | Float32 output ∈ [0.0, 1.0] | MIN(output) ≥ 0.0 AND MAX(output) ≤ 1.0 |
 | FrameBuffer FIFO | Додати max_size+1 кадрів, перевірити що перший видалений |
 | QualityMetrics completeness | При reference: psnr, ssim, lpips ≠ null; без reference: brisque, niqe ≠ null |
-| MotionResult consistency | is_static відповідає score vs threshold |
+| MotionResult STATIC consistency | STATIC → displacement == null, static_mask == null |
+| MotionResult SHIFTED consistency | SHIFTED → displacement ≠ null, overlap_roi ≠ null, overlap_ratio ≥ min_overlap_ratio |
+| MotionResult LOCAL_MOTION consistency | LOCAL_MOTION → static_mask ≠ null, static_mask.shape == frame.shape[:2] |
+| MotionResult overlap ROI bounds | overlap_roi (x,y,w,h) — x+w ≤ frame.width, y+h ≤ frame.height |
 | RestorationResult dimensions preserved | output.shape == input.shape (restoration не змінює розміри) |
 | FocusMeasure score = high/total | score == high_freq_energy / total_energy |
 | PSFEstimate normalization | ABS(SUM(kernel) - 1.0) < 1e-6 |
@@ -995,9 +1284,9 @@ State diagram:
 
 | Scenario | Preconditions | Steps | Expected result |
 |----------|--------------|-------|-----------------|
-| Full pipeline HYBRID mode | Камера доступна або тестовий відеофайл | 1. CaptureFrames 2. DetectMotion filter 3. AccumulateFrames(MEAN) 4. UpscaleImage(REAL_ESRGAN) 5. EvaluateQuality | HR image з PSNR > baseline bicubic PSNR |
+| Full pipeline HYBRID mode | Камера доступна або тестовий відеофайл | 1. CaptureFrames 2. AnalyzeMotion filter 3. AccumulateFrames(MEAN) 4. UpscaleImage(REAL_ESRGAN) 5. EvaluateQuality | HR image з PSNR > baseline bicubic PSNR |
 | Comparison of all modes | Тестовий відеофайл зі статичною сценою | CompareModes з усіма 9 режимами | ComparisonReport з ≥ 6 successful entries |
-| Graceful degradation | Відео з частковим рухом | RunPipeline(HYBRID) | Або успіх з меншою кількістю кадрів, або SCENE_NOT_STATIC |
+| Graceful degradation | Відео з частковим рухом | RunPipeline(HYBRID) | Або успіх з меншою кількістю кадрів (SHIFTED ROI / LOCAL_MOTION mask), або INSUFFICIENT_USABLE_FRAMES |
 | Full restore pipeline | Тестовий відеофайл + blur + шум | RunPipeline(FULL_RESTORE) з accumulation + wiener + high-boost + neural | PSNR вищий ніж HYBRID (без restoration) |
 | DeBlur on pre-denoised | Accumulation result (denoised) | RestoreImage(WIENER) | Якісне відновлення без посилення шуму |
 
@@ -1011,7 +1300,9 @@ State diagram:
 | Дуже малий розмір | 32×24 зображення | Upscale працює (32×24 → 128×96 при ×4) |
 | Великий розмір | 1920×1080 зображення | Може бути OUT_OF_MEMORY на GPU — fallback на CPU |
 | Нульовий рух (ідентичні кадри) | Копії одного кадру | Accumulation працює; MEAN = вхідний кадр; SUBPIXEL може знайти offsets (0,0) |
-| motion_threshold = 0 | Поріг нуль | Жоден кадр не буде static (score > 0 завжди для реальних кадрів) → SCENE_NOT_STATIC |
+| motion_threshold = 0 | Поріг нуль | Жоден кадр не буде STATIC; всі класифікуються як SHIFTED або LOCAL_MOTION |
+| Всі кадри SHIFTED з малим overlap | Великі зсуви, overlap_ratio < min_overlap_ratio | Кадри fallback до LOCAL_MOTION; якщо static_ratio теж низький → INSUFFICIENT_USABLE_FRAMES |
+| Змішані типи руху | Частина STATIC, частина SHIFTED, частина LOCAL_MOTION | RunPipeline нормалізує: при наявності SHIFTED — всі кадри кропаються до спільного ROI; LOCAL_MOTION маски кропаються відповідно; AccumulateFrames отримує однорозмірні кадри + masks |
 | DeBlur на зашумленому вході (без accumulation) | 1 шумний кадр + WIENER | Деконволюція посилює шум — focus_after може бути ≤ focus_before |
 | Невірна PSF | Штучно невірне ядро PSF | Wiener/RL створює ringing artifacts; focus може погіршитись |
 | DeBlur на вже різкому | Зображення з focus.score > 0.3 | Over-sharpening — попередження, що deblur не потрібен |
@@ -1038,3 +1329,6 @@ State diagram:
 | 2026-05-20 | Initial version — full data structures, contracts, validation, verification criteria |
 | 2026-05-20 | v1.1 — Added restoration stage: RestorationConfig (01_08), FocusMeasure (01_09), PSFEstimate (01_10), RestorationResult (01_11). New contracts: MeasureFocus (02_04), EstimatePSF (02_05), RestoreImage (02_06). 3 new pipeline modes: DEBLUR_UPSCALE, FFT_UPSCALE, FULL_RESTORE. Updated RunPipeline with restoration step. DeBlur methods: Wiener, Richardson-Lucy, Blind, NAFNet, Restormer. FFT methods: High-boost, Homomorphic, Bandpass filtering |
 | 2026-05-20 | v1.2 — Review fixes: motion_threshold default per-method (MAE=0.02, SSIM=0.95); MeasureFocus.focus_threshold as explicit parameter; FocusMeasure.score invariant clarified (subset guarantee); RestorationResult focus improvement reclassified from invariant to expected outcome; ComparisonReport/Entry invariants added; MFSR routing documented in UpscaleImage/UpscaleConfig |
+| 2026-05-20 | v1.3 — Camera auto-configuration: CameraConfig (01_16), CameraCapabilities (01_17), CameraControlInfo (01_18). Contracts: QueryCameraCapabilities (02_01), ConfigureCamera (02_02). PipelineConfig.camera field added. RunPipeline step 0: configure camera before capture. Pipeline state: CONFIGURING_CAMERA added |
+| 2026-05-20 | v1.4 — Motion-aware ROI: MotionResult expanded with tri-state classification (STATIC/SHIFTED/LOCAL_MOTION), displacement vector, overlap_roi, static_mask. DetectMotion → AnalyzeMotion (02_04) with phase correlation and pixel-level mask. RunPipeline step 2 rewritten for adaptive motion handling. PipelineConfig: min_overlap_ratio, static_pixel_threshold added. SCENE_NOT_STATIC → INSUFFICIENT_USABLE_FRAMES |
+| 2026-05-20 | v1.5 — Review fixes: AccumulateFrames (02_05) now accepts optional masks parameter for LOCAL_MOTION mask-aware accumulation. RunPipeline step 2 rewritten with ROI normalization (all frames cropped to smallest_roi when SHIFTED present). MotionResult invariants: added mutual exclusivity (SHIFTED → static_mask==null, LOCAL_MOTION → displacement==null). Fixed stale references: DetectMotion→AnalyzeMotion in 05_03, SCENE_NOT_STATIC→INSUFFICIENT_USABLE_FRAMES |
