@@ -3,7 +3,7 @@
 > **Code:** C_WUS
 > **Status:** draft
 > **Created:** 2026-05-20
-> **Updated:** 2026-05-20 (v1.1 — DeBlur & FFT restoration)
+> **Updated:** 2026-05-20 (v1.5 — IP camera operational constraints and entry flow)
 > **Author:** Claude (concept phase)
 > **Owner:** yavfast
 > **Complexity:** high
@@ -48,6 +48,7 @@
 |------------|-----------|
 | Статична сцена — обов'язкова передумова | Всі методи часового накопичення припускають мінімальний рух у сцені |
 | Вхід — реальний потік з камери | Робота з синтетичними даними лише для калібровки, основна оцінка — на реальному вході |
+| IP-камера — runtime-джерело | RTSP/HTTP URL може містити credentials, тому вони мають залишатися лише в runtime-конфігурації та не потрапляти у звіти, статус-події чи збережені конфіги без явної дії користувача |
 | Дослідницький, не продакшн контекст | Пріоритет — якість результату та розуміння trade-offs, не latency чи throughput |
 | Модульність піпелайну | Кожен етап обробки — незалежний, замінний блок для порівняння альтернатив |
 | Кількісна оцінка якості | Кожен підхід оцінюється метриками (PSNR, SSIM, LPIPS), а не лише візуально |
@@ -100,7 +101,7 @@
 | Entity | Responsibility |
 |--------|---------------|
 | **Camera Configurator** | Автоматичне налаштування параметрів камери перед захопленням для оптимальних умов постобробки. Встановлює sharpness, contrast, gain та інші параметри через V4L2/OpenCV API |
-| **Frame Source** | Захоплення кадрів з камери або файлу. Абстрагує джерело вхідних даних |
+| **Frame Source** | Захоплення кадрів з локальної камери, IP-камери (RTSP/HTTP потік) або файлу. Абстрагує джерело вхідних даних |
 | **Motion Analyzer** | Аналізує рух між кадрами. У режимі strict — бінарна класифікація static/dynamic. У режимі adaptive — при виявленні глобального зсуву оцінює вектор зміщення та виділяє спільний регіон (overlap ROI) для накопичення; при локальному русі — будує маску статичних пікселів |
 | **Temporal Accumulator** | Накопичує інформацію з N кадрів статичної сцени. Може реалізовувати різні стратегії: усереднення, медіану, зважене усереднення, субпіксельну реєстрацію |
 | **Image Restorer** | Відновлення різкості та підвищення контрасту зображення перед апскейлом. Включає DeBlur (деконволюція — Wiener, Richardson-Lucy, blind, neural) та FFT-обробку (аналіз спектру, фільтрація частот, PSF estimation) |
@@ -352,7 +353,7 @@ Point Spread Function (PSF) оптичної системи.
 | **Capture → Accumulate → Restore → Upscale** | Основний піпелайн: від захоплення кадрів через відновлення до HR результату |
 | **Compare modes** | Запуск усіх режимів піпелайну на одному наборі кадрів з порівнянням метрик |
 | **Evaluate** | Обчислення метрик якості для довільного зображення або пари (output, reference) |
-| **Configure** | Налаштування параметрів кожного етапу: кількість кадрів, поріг статичності, метод SR, коефіцієнт збільшення |
+| **Configure** | Налаштування параметрів кожного етапу й джерела: локальна камера, IP-камера, файл або директорія; для IP-камери окремо задаються URL потоку, timeout та fps-limit |
 
 ## Changelog
 
@@ -362,3 +363,5 @@ Point Spread Function (PSF) оптичної системи.
 | 2026-05-20 | v1.1 — Added Image Restorer entity (DeBlur + FFT): Wiener, Richardson-Lucy, blind deconvolution, neural deblur, FFT-based PSF estimation, frequency filtering, focus measure. 3 new pipeline modes (Deblur+Upscale, FFT+Upscale, Full Restore) |
 | 2026-05-20 | v1.2 — Added Camera Configurator entity and mechanism 3.1.0 (auto-configuration of camera parameters for optimal post-processing: min sharpness, min gain, neutral contrast). V4L2 dependency added |
 | 2026-05-20 | v1.3 — Motion Detector → Motion Analyzer: tri-state classification (STATIC/SHIFTED/LOCAL_MOTION). SHIFTED: displacement estimation + overlap ROI extraction. LOCAL_MOTION: static pixel mask. Updated data flow diagram and edge cases |
+| 2026-05-20 | v1.4 — Frame Source: added IP camera support (RTSP/HTTP streams) alongside local camera |
+| 2026-05-20 | v1.5 — Clarified IP camera operational model: stream credentials stay runtime-only, Configure contract now explicitly covers manual browser/API entry of IP camera URL, timeout, and fps limit |

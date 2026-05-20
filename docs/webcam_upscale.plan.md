@@ -3,7 +3,7 @@
 > **Code:** PL_WUS
 > **Status:** in-progress
 > **Created:** 2026-05-20
-> **Updated:** 2026-05-20 (v1.3 — camera config, motion-aware ROI, fixed spec refs)
+> **Updated:** 2026-05-20 (v1.4 — IP camera API/UI flow and verification coverage)
 >
 > **Concept:** [C_WUS](./webcam_upscale.concept.md)
 > **Specification:** [SP_WUS](./webcam_upscale.sp.md)
@@ -15,9 +15,10 @@
 
 ## Goal
 
-Робочий прототип, що дозволяє через браузер обрати джерело відео, налаштувати
-параметри піпелайну (накопичення, деблюр, FFT, SR-метод), запустити обробку,
-побачити результат з метриками якості та порівняти різні режими.
+Робочий прототип, що дозволяє через браузер обрати локальну камеру, IP-камеру,
+відеофайл або директорію з кадрами, налаштувати параметри піпелайну
+(накопичення, деблюр, FFT, SR-метод), запустити обробку, побачити результат
+з метриками якості та порівняти різні режими.
 
 ## Technology Decisions
 
@@ -49,7 +50,7 @@ WebcamUpscale/
 │   └── webcam_upscale/
 │       ├── __init__.py
 │       ├── models.py              # Data structures (dataclasses/Pydantic)
-│       ├── capture.py             # Frame source: camera, file, directory
+│       ├── capture.py             # Frame source: local camera, IP camera, file, directory
 │       ├── motion.py              # Motion detection
 │       ├── accumulation.py        # Temporal accumulation strategies
 │       ├── restoration.py         # DeBlur + FFT enhancement
@@ -131,7 +132,7 @@ What to implement:
 |----------|--------|-----------------|
 | QueryCameraCapabilities | capture.py | cv2.VideoCapture, v4l2-ctl або cv2 properties |
 | ConfigureCamera | capture.py | cv2.VideoCapture.set(), v4l2-ctl |
-| CaptureFrames | capture.py | cv2.VideoCapture (camera, file), glob (directory) |
+| CaptureFrames | capture.py | cv2.VideoCapture (camera, RTSP/HTTP stream, file), glob (directory) |
 | AnalyzeMotion | motion.py | cv2.phaseCorrelate, numpy, skimage.metrics |
 
 Pseudocode sketch:
@@ -140,6 +141,8 @@ Pseudocode sketch:
     def capture_frames(config: FrameSourceConfig) -> list[Frame]:
         if config.type == CAMERA:
             cap = cv2.VideoCapture(config.camera_index)
+        elif config.type == IP_CAMERA:
+            cap = cv2.VideoCapture(config.stream_url)  # OpenCV handles RTSP/HTTP natively
         elif config.type == FILE:
             cap = cv2.VideoCapture(config.file_path)
         elif config.type == DIRECTORY:
@@ -157,10 +160,12 @@ Pseudocode sketch:
         ...
 
 Notes:
-- Camera capture: cv2.VideoCapture з fps_limit через time.sleep
+- Camera capture: cv2.VideoCapture(index) з fps_limit через time.sleep
+- IP camera: cv2.VideoCapture(url) — OpenCV підтримує RTSP та HTTP потоки нативно; connection_timeout через cv2.CAP_PROP_OPEN_TIMEOUT_MSEC
 - File capture: cv2.VideoCapture для відео, cv2.imread для окремих зображень
 - Directory: sorted glob по *.png, *.jpg, *.bmp
 - Конвертація BGR → RGB при захопленні (OpenCV за замовчуванням BGR)
+- У логах, SSE-статусах і збережених metadata для IP_CAMERA використовувати лише redacted `stream_url`, без відкритого пароля
 
 ### Phase 3 — Temporal accumulation (`accumulation.py`) [TODO]
 
@@ -355,8 +360,8 @@ FastAPI endpoints:
 | Method | Path | Purpose |
 |--------|------|---------|
 | GET | `/` | Serve index.html |
-| GET | `/api/sources` | Список доступних камер та файлів |
-| POST | `/api/capture` | Захоплення кадрів з джерела |
+| GET | `/api/sources` | Список локальних камер та локальних тестових файлів; IP-камера вводиться вручну у формі |
+| POST | `/api/capture` | Захоплення кадрів з джерела; для IP-камери використовується і як preflight smoke-check при `max_frames=1` |
 | POST | `/api/pipeline/run` | Запуск одного режиму піпелайну |
 | POST | `/api/pipeline/compare` | Запуск порівняння режимів |
 | GET | `/api/pipeline/status` | SSE: прогрес поточного запуску |
@@ -393,6 +398,8 @@ Notes:
 - Image serving: збереження в output/{run_id}/ та serving через API endpoint
 - CORS: дозволити localhost для розробки
 - Pydantic моделі вже є — FastAPI автоматично генерує OpenAPI schema
+- `POST /api/capture` і `POST /api/pipeline/run` приймають `PipelineConfig.source.type ∈ {CAMERA, IP_CAMERA, FILE, DIRECTORY}`; для `IP_CAMERA` обов'язкові `stream_url` та `connection_timeout_sec`
+- У progress payloads, exception messages і збережених run metadata пароль з `stream_url` маскується; сирий URL не повертається у SSE та результатах
 
 ### Phase 9 — Web frontend (`static/`) [TODO]
 
@@ -413,12 +420,12 @@ UI sections:
 │  Source Config  │  Pipeline Config  │  Run Controls  │
 ├─────────────────┼───────────────────┼────────────────┤
 │ ○ Camera [0]    │ Mode: [dropdown]  │ [▶ Run]        │
-│ ○ File [browse] │ Frames: [16]      │ [Compare All]  │
-│ ○ Directory     │ Threshold: [0.02] │ Progress: ███░ │
-│                 │ DeBlur: [dropdown]│                │
-│                 │ FFT: [dropdown]   │                │
-│                 │ SR: [dropdown]    │                │
-│                 │ Scale: [2x][4x]  │                │
+│ ○ IP Cam [URL]  │ Frames: [16]      │ [Compare All]  │
+│ ○ File [browse] │ Threshold: [0.02] │ Progress: ███░ │
+│ ○ Directory     │ DeBlur: [dropdown]│                │
+│ Timeout: [10s]  │ FFT: [dropdown]   │                │
+│ FPS: [auto]     │ SR: [dropdown]    │                │
+│ [Test Source]   │ Scale: [2x][4x]   │                │
 ├─────────────────┴───────────────────┴────────────────┤
 │            Image Display / Comparison                 │
 │  ┌────────┐ ┌────────┐ ┌────────┐ ┌────────┐        │
@@ -442,6 +449,8 @@ Notes:
 - Зображення завантажуються як blob URLs через `/api/results/{id}/image/{stage}`
 - Dropdown для pipeline mode автоматично показує/ховає відповідні налаштування
 - Таблиця метрик з підсвіткою найкращого значення
+- Source selector підтримує `Camera / IP Camera / File / Directory`; для `IP Camera` UI показує `stream_url`, `connection_timeout_sec`, `fps_limit` і кнопку `Test Source`, яка викликає `/api/capture` з `max_frames=1`
+- Після втрати фокусу поля `stream_url` пароль у відображенні маскується, а всі прогрес-повідомлення в UI показують лише redacted URL
 
 ## Backlog
 
@@ -462,3 +471,4 @@ Items deferred from the current implementation cycle:
 | 2026-05-20 | Initial version — 9 phases, Python + FastAPI + vanilla JS frontend |
 | 2026-05-20 | v1.2 — Added CameraConfig, CameraCapabilities, CameraControlInfo to Phase 1 models. Added QueryCameraCapabilities, ConfigureCamera contracts to Phase 2 |
 | 2026-05-20 | v1.3 — DetectMotion → AnalyzeMotion in Phase 2 (tri-state: STATIC/SHIFTED/LOCAL_MOTION). Phase 3 accumulation now ROI/mask-aware. Updated spec references |
+| 2026-05-20 | v1.4 — Clarified end-to-end IP camera support in the implementation plan: Goal and project structure updated, Phase 2 added redaction note, Phase 8 specifies manual IP camera entry and redacted API payloads, Phase 9 adds IP camera controls and source test flow |

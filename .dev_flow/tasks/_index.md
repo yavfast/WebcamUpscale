@@ -9,7 +9,7 @@ This directory holds **per-task context files**.
 
 ## Active Tasks
 
-- [task_C_WUS](task_C_WUS.md) — `claude-session` — `concept` — Webcam Upscale static-scene SR research
+- [task_C_WUS](task_C_WUS.md) — `claude-session` — `fix` — Webcam Upscale static-scene SR research
 
 ## Recently Completed
 

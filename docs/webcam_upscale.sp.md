@@ -3,7 +3,7 @@
 > **Code:** SP_WUS
 > **Status:** draft
 > **Created:** 2026-05-20
-> **Updated:** 2026-05-20 (v1.5 — review fixes: AccumulateFrames mask-aware, RunPipeline ROI normalization)
+> **Updated:** 2026-05-20 (v1.6 — IP camera verification and redaction rules)
 >
 > **Concept:** [C_WUS](./webcam_upscale.concept.md)
 > **Depends on specs:** none
@@ -314,22 +314,26 @@ Invariants:
 Fields:
 | Field | Type | Required | Default | Constraints | Description |
 |-------|------|----------|---------|-------------|-------------|
-| type | enum(CAMERA, FILE, DIRECTORY) | yes | — | — | Тип джерела |
-| camera_index | int | no | 0 | ≥ 0 | Індекс камери (для CAMERA) |
+| type | enum(CAMERA, IP_CAMERA, FILE, DIRECTORY) | yes | — | — | Тип джерела |
+| camera_index | int | no | 0 | ≥ 0 | Індекс локальної камери (для CAMERA) |
+| stream_url | string | no | null | Валідний RTSP або HTTP URL (для IP_CAMERA) | URL потоку IP-камери (напр. `rtsp://user:pass@192.168.1.10:554/stream`, `http://192.168.1.10/video`). URL може містити credentials у userinfo-частині, але в логах, статусах і збережених артефактах має використовуватися лише redacted-подання |
 | file_path | string | no | null | Файл має існувати (для FILE) | Шлях до відеофайлу |
 | directory_path | string | no | null | Директорія має існувати (для DIRECTORY) | Шлях до директорії з зображеннями |
 | max_frames | int | no | 100 | 1..10000 | Максимальна кількість кадрів для захоплення |
-| fps_limit | float | no | null | > 0.0, якщо задано | Обмеження FPS (для CAMERA) |
+| fps_limit | float | no | null | > 0.0, якщо задано | Обмеження FPS (для CAMERA, IP_CAMERA) |
+| connection_timeout_sec | float | no | 10.0 | > 0.0 | Таймаут підключення до IP-камери (для IP_CAMERA) |
 
 Invariants:
 - Якщо `type == CAMERA`: `camera_index` обов'язковий
+- Якщо `type == IP_CAMERA`: `stream_url` обов'язковий, має починатися з `rtsp://` або `http://`
 - Якщо `type == FILE`: `file_path` обов'язковий і файл має існувати
 - Якщо `type == DIRECTORY`: `directory_path` обов'язковий і директорія має існувати
+- Якщо `type == IP_CAMERA` і `stream_url` містить credentials: зовнішні представлення конфігурації (логи, SSE/status payloads, збережені reports/config snapshots) повинні редагувати пароль у вигляді `user:***@host`
 
 ### 01_16. CameraConfig  {#SP_WUS_01_16}
 
 Конфігурація автоматичного налаштування параметрів камери для оптимальних умов постобробки.
-Застосовується лише для live-камери (FrameSourceConfig.type == CAMERA); для FILE/DIRECTORY — ігнорується.
+Застосовується лише для локальної камери (FrameSourceConfig.type == CAMERA); для IP_CAMERA, FILE, DIRECTORY — ігнорується (IP-камери мають власні налаштування через веб-інтерфейс).
 
 Fields:
 | Field | Type | Required | Default | Constraints | Description |
@@ -530,14 +534,23 @@ Output:
 Errors:
 | Code | Condition | Guidance |
 |------|-----------|----------|
-| SOURCE_UNAVAILABLE | Камера не знайдена або файл не існує | Перевірити конфігурацію джерела |
-| CAPTURE_FAILED | Помилка під час захоплення (камера відключена, пошкоджений файл) | Повторити або змінити джерело |
+| SOURCE_UNAVAILABLE | Камера не знайдена, файл не існує, або IP-камера недоступна | Перевірити конфігурацію джерела |
+| STREAM_CONNECTION_FAILED | Не вдалося підключитися до RTSP/HTTP потоку IP-камери (таймаут або auth error) | Перевірити URL, мережу, логін/пароль |
+| CAPTURE_FAILED | Помилка під час захоплення (камера відключена, пошкоджений файл, обрив потоку) | Повторити або змінити джерело |
 | EMPTY_SOURCE | Джерело не повернуло жодного кадру | Перевірити, що камера дає зображення або файл не порожній |
 
 Processing logic (pseudocode):
 
     FUNCTION CaptureFrames(config):
-        source = OPEN_SOURCE(config)
+        IF config.type == CAMERA:
+            source = OPEN_CAMERA(config.camera_index)
+        ELSE IF config.type == IP_CAMERA:
+            source = OPEN_STREAM(config.stream_url, timeout=config.connection_timeout_sec)
+            IF source IS NULL OR NOT source.IS_OPENED: RAISE STREAM_CONNECTION_FAILED
+        ELSE IF config.type == FILE:
+            source = OPEN_VIDEO_FILE(config.file_path)
+        ELSE IF config.type == DIRECTORY:
+            source = OPEN_IMAGE_DIRECTORY(config.directory_path)
         IF source IS NULL: RAISE SOURCE_UNAVAILABLE
 
         frames = []
@@ -1015,6 +1028,7 @@ Processing logic (pseudocode):
         // 0. Configure camera (if live source)
         IF config.source.type == CAMERA AND config.camera IS NOT NULL AND config.camera.enabled:
             ConfigureCamera(config.source.camera_index, config.camera)
+        // IP_CAMERA: no auto-config (managed via camera's own web interface)
 
         // 1. Capture
         frames = CaptureFrames(config.source)
@@ -1224,7 +1238,11 @@ State diagram:
 
 | Contract | Scenario | Input | Expected outcome |
 |----------|----------|-------|------------------|
-| CaptureFrames | Camera source | Індекс існуючої камери | Список ≥ 1 Frame з валідними полями |
+| CaptureFrames | Local camera | Індекс існуючої камери | Список ≥ 1 Frame з валідними полями |
+| CaptureFrames | IP camera (RTSP) | Валідний RTSP URL | Список ≥ 1 Frame з валідними полями |
+| CaptureFrames | IP camera (HTTP MJPEG) | Валідний HTTP URL потоку | Список ≥ 1 Frame з валідними полями |
+| CaptureFrames | IP camera auth failure | Валідний URL з невалідними credentials | STREAM_CONNECTION_FAILED |
+| CaptureFrames | IP camera unreachable | Невалідний або недоступний URL | STREAM_CONNECTION_FAILED |
 | CaptureFrames | File source | Шлях до відеофайлу | Кадри з файлу у правильному порядку |
 | CaptureFrames | Missing source | Неіснуючий файл | SOURCE_UNAVAILABLE |
 | AnalyzeMotion | Static scene | Два майже ідентичних кадри | motion_class = STATIC |
@@ -1285,6 +1303,7 @@ State diagram:
 | Scenario | Preconditions | Steps | Expected result |
 |----------|--------------|-------|-----------------|
 | Full pipeline HYBRID mode | Камера доступна або тестовий відеофайл | 1. CaptureFrames 2. AnalyzeMotion filter 3. AccumulateFrames(MEAN) 4. UpscaleImage(REAL_ESRGAN) 5. EvaluateQuality | HR image з PSNR > baseline bicubic PSNR |
+| Full pipeline HYBRID mode via IP camera | RTSP або HTTP потік доступний, сцена переважно статична | 1. CaptureFrames(IP_CAMERA) 2. AnalyzeMotion filter 3. AccumulateFrames(MEAN) 4. UpscaleImage(REAL_ESRGAN) 5. EvaluateQuality | HR image отримано; статус і звіти містять redacted URL джерела, якщо потік був з credentials |
 | Comparison of all modes | Тестовий відеофайл зі статичною сценою | CompareModes з усіма 9 режимами | ComparisonReport з ≥ 6 successful entries |
 | Graceful degradation | Відео з частковим рухом | RunPipeline(HYBRID) | Або успіх з меншою кількістю кадрів (SHIFTED ROI / LOCAL_MOTION mask), або INSUFFICIENT_USABLE_FRAMES |
 | Full restore pipeline | Тестовий відеофайл + blur + шум | RunPipeline(FULL_RESTORE) з accumulation + wiener + high-boost + neural | PSNR вищий ніж HYBRID (без restoration) |
@@ -1299,6 +1318,7 @@ State diagram:
 | Один канал (grayscale) | Grayscale кадри | Обробляється коректно через весь піпелайн |
 | Дуже малий розмір | 32×24 зображення | Upscale працює (32×24 → 128×96 при ×4) |
 | Великий розмір | 1920×1080 зображення | Може бути OUT_OF_MEMORY на GPU — fallback на CPU |
+| IP camera URL with credentials | `rtsp://user:password@host/stream` | При валідних credentials захоплення працює; у логах та збережених артефактах пароль маскується як `***` |
 | Нульовий рух (ідентичні кадри) | Копії одного кадру | Accumulation працює; MEAN = вхідний кадр; SUBPIXEL може знайти offsets (0,0) |
 | motion_threshold = 0 | Поріг нуль | Жоден кадр не буде STATIC; всі класифікуються як SHIFTED або LOCAL_MOTION |
 | Всі кадри SHIFTED з малим overlap | Великі зсуви, overlap_ratio < min_overlap_ratio | Кадри fallback до LOCAL_MOTION; якщо static_ratio теж низький → INSUFFICIENT_USABLE_FRAMES |
@@ -1332,3 +1352,4 @@ State diagram:
 | 2026-05-20 | v1.3 — Camera auto-configuration: CameraConfig (01_16), CameraCapabilities (01_17), CameraControlInfo (01_18). Contracts: QueryCameraCapabilities (02_01), ConfigureCamera (02_02). PipelineConfig.camera field added. RunPipeline step 0: configure camera before capture. Pipeline state: CONFIGURING_CAMERA added |
 | 2026-05-20 | v1.4 — Motion-aware ROI: MotionResult expanded with tri-state classification (STATIC/SHIFTED/LOCAL_MOTION), displacement vector, overlap_roi, static_mask. DetectMotion → AnalyzeMotion (02_04) with phase correlation and pixel-level mask. RunPipeline step 2 rewritten for adaptive motion handling. PipelineConfig: min_overlap_ratio, static_pixel_threshold added. SCENE_NOT_STATIC → INSUFFICIENT_USABLE_FRAMES |
 | 2026-05-20 | v1.5 — Review fixes: AccumulateFrames (02_05) now accepts optional masks parameter for LOCAL_MOTION mask-aware accumulation. RunPipeline step 2 rewritten with ROI normalization (all frames cropped to smallest_roi when SHIFTED present). MotionResult invariants: added mutual exclusivity (SHIFTED → static_mask==null, LOCAL_MOTION → displacement==null). Fixed stale references: DetectMotion→AnalyzeMotion in 05_03, SCENE_NOT_STATIC→INSUFFICIENT_USABLE_FRAMES |
+| 2026-05-20 | v1.6 — Clarified IP camera support: `FrameSourceConfig.stream_url` may contain credentials but all externalized representations must redact passwords. Added functional scenarios for HTTP MJPEG and auth failure, plus integration and edge-case coverage for IP camera runs |

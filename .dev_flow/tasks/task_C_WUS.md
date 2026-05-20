@@ -2,7 +2,7 @@
 
 > **Task ID:** `task_C_WUS`
 > **Created:** 2026-05-20 13:50
-> **Last updated:** 2026-05-20 14:45
+> **Last updated:** 2026-05-20 15:54
 > **Status:** `in-progress`
 > **Contributors:** `claude-session`
 
@@ -10,9 +10,9 @@
 
 | Field | Value |
 |-------|-------|
-| **Document** | plan — [docs/webcam_upscale.plan.md](../../docs/webcam_upscale.plan.md) |
-| **Pipeline phase** | plan |
-| **Traceable ID** | PL_WUS |
+| **Document** | concept/spec/plan — [docs/webcam_upscale.concept.md](../../docs/webcam_upscale.concept.md), [docs/webcam_upscale.sp.md](../../docs/webcam_upscale.sp.md), [docs/webcam_upscale.plan.md](../../docs/webcam_upscale.plan.md) |
+| **Pipeline phase** | fix |
+| **Traceable ID** | C_WUS / SP_WUS / PL_WUS |
 
 ## Description
 
@@ -54,8 +54,23 @@ image quality beyond what single-frame methods can achieve. — claude-session
 **Activity:**
 - 14:10 — Created specification `docs/webcam_upscale.sp.md` — all sections complete
 
+### Subtask: Document IP camera support
+> Author: `claude-session` — Created: 15:54 — Last updated: 15:54 — Status: `done`
+
+**Goal:** Уточнити concept/spec/plan, щоб підтримка IP-камер була повністю визначена до реалізації, без змін у коді.
+
+**Progress:**
+- [x] Перевірити поточне покриття IP_CAMERA в concept/spec/plan
+- [x] Уточнити spec: runtime-правила для `stream_url`, сценарії верифікації та edge cases
+- [x] Уточнити plan: API/frontend flow для ручного введення IP-камери
+- [x] Синхронізувати changelog і dev-flow context
+
+**Activity:**
+- 15:54 — Updated concept/spec/plan for IP camera runtime constraints, API/UI flow, and verification scenarios
+
 ## Coordination Notes
 
+- 15:54 [claude-session] — Docs-only fix: clarified IP camera support in concept/spec/plan, including manual browser/API entry flow, redaction rule for credentialed URLs, and verification scenarios
 - 14:45 [claude-session] — Implementation plan PL_WUS created: 9 phases, Python + FastAPI + vanilla JS, full project structure
 - 14:30 [claude-session] — Updated concept & spec v1.1: added Image Restorer (DeBlur + FFT). +4 data structures, +3 contracts, 3 new pipeline modes
 - 14:10 [claude-session] — Specification phase complete: 13 data structures, 7 contracts, full verification criteria
@@ -75,6 +90,7 @@ image quality beyond what single-frame methods can achieve. — claude-session
 
 ## Shared Activity Log
 
+- 15:54 [claude-session] — docs-only fix: IP camera support clarified across concept/spec/plan
 - 14:45 [claude-session] — plan PL_WUS created: 9 phases
 - 14:30 [claude-session] — concept C_WUS v1.1 + spec SP_WUS v1.1: DeBlur & FFT restoration stage added
 - 14:10 [claude-session] — specification SP_WUS complete

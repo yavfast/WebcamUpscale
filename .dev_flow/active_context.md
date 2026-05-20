@@ -8,7 +8,7 @@ only lists what is active and what has recently completed.
 
 | Task | Phase | Status | Contributors | Updated |
 |------|-------|--------|--------------|---------|
-| [task_C_WUS](tasks/task_C_WUS.md) — Webcam Upscale concept+spec+plan | plan | in-progress | claude-session | 2026-05-20 14:45 |
+| [task_C_WUS](tasks/task_C_WUS.md) — Webcam Upscale concept+spec+plan | fix | in-progress | claude-session | 2026-05-20 15:54 |
 
 ## Recently Completed
 
