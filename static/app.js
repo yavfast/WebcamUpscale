@@ -143,6 +143,9 @@ function updateModeConstraints() {
   const showShader = shaderModes.includes(m) || shaderMethods.includes(upscaleMethod.value);
   shaderRuntime.closest('label').style.display = showShader ? '' : 'none';
   allowShaderFallback.closest('label').style.display = showShader ? '' : 'none';
+
+  const showSubpixelFusion = accumulationStrategy.value === 'SUBPIXEL' || mfsrModes.includes(m);
+  $('subpixelFusion').closest('label').style.display = showSubpixelFusion ? '' : 'none';
 }
 
 function setStatus(title, detail) {
@@ -386,6 +389,7 @@ function buildPipelineConfig(modeOverride = null, upscaleMethodOverride = null) 
       strategy: accumulationStrategy.value,
       frame_count: Number(maxFrames.value || 8),
       noise_estimation: noiseEstimation.value,
+      subpixel_fusion: $('subpixelFusion').value,
     };
   }
   const restoration = buildRestorationConfig();
@@ -534,7 +538,7 @@ function configForMode(name) {
   const neural = shaderMethods.includes(upscaleMethod.value) || upscaleMethod.value === 'BICUBIC' ? 'REAL_ESRGAN' : upscaleMethod.value;
   const c = buildPipelineConfig(name, neural);
   if (!c.accumulation && !singleFrameModes.includes(name))
-    c.accumulation = { strategy: accumulationStrategy.value, frame_count: Number(maxFrames.value || 8), noise_estimation: noiseEstimation.value };
+    c.accumulation = { strategy: accumulationStrategy.value, frame_count: Number(maxFrames.value || 8), noise_estimation: noiseEstimation.value, subpixel_fusion: $('subpixelFusion').value };
   if (name === 'MFSR_NEURAL') c.accumulation.strategy = 'SUBPIXEL';
   if (['DEBLUR_UPSCALE', 'FULL_RESTORE'].includes(name) && deblurMethod.value === 'NONE') {
     const r = buildRestorationConfig() || {};
@@ -566,7 +570,7 @@ const _STORAGE_KEY = 'webcamUpscale_settings';
 const _PERSISTED_IDS = [
   'sourceType', 'cameraIndex', 'streamUrl', 'maxFrames', 'fpsLimit', 'timeoutSec',
   'mode', 'motionMethod', 'motionThreshold', 'staticPixelThreshold', 'minOverlapRatio',
-  'accumulationStrategy', 'noiseEstimation', 'scaleFactor', 'upscaleMethod',
+  'accumulationStrategy', 'noiseEstimation', 'subpixelFusion', 'scaleFactor', 'upscaleMethod',
   'shaderRuntime', 'upscaleModelPath', 'deblurMethod', 'fftEnhance', 'deblurModelPath',
 ];
 const _PERSISTED_CHECKBOXES = ['allowShaderFallback', 'liveEnabled'];
@@ -615,6 +619,7 @@ streamUrl.addEventListener('focus', unmaskStreamInput);
 streamUrl.addEventListener('blur', maskStreamInput);
 mode.addEventListener('change', updateModeConstraints);
 upscaleMethod.addEventListener('change', updateModeConstraints);
+accumulationStrategy.addEventListener('change', updateModeConstraints);
 $('testSourceButton').addEventListener('click', () => testSource().catch((e) => setStatus('Error', e.message)));
 $('runButton').addEventListener('click', () => runPipeline().catch((e) => setStatus('Failed', e.message)));
 $('compareButton').addEventListener('click', () => compareModes().catch((e) => setStatus('Failed', e.message)));

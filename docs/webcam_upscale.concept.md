@@ -3,7 +3,7 @@
 > **Code:** C_WUS
 > **Status:** draft
 > **Created:** 2026-05-20
-> **Updated:** 2026-05-20 (v1.7 — luma-chroma separation for restoration and shader upscalers)
+> **Updated:** 2026-05-20 (v1.8 — subpixel fusion variants: Mean/Median/Geometric/Max-of-min/IBP)
 > **Author:** Claude (concept phase)
 > **Owner:** yavfast
 > **Complexity:** high
@@ -252,8 +252,14 @@ Frame A, Frame B
 - **Медіана:** pixel-wise median. Стійкий до одиничних викидів (hot pixels, рідкісні артефакти).
 - **Зважене усереднення:** вага кожного кадру обернено пропорційна його оцінці шуму.
 - **Субпіксельна реєстрація:** оцінка зміщення кадрів з субпіксельною точністю
-  (cross-correlation або phase-correlation) з подальшим розміщенням пікселів
-  на сітці вищої роздільної здатності.
+  (phase-correlation) з подальшим розміщенням пікселів на сітці вищої роздільної
+  здатності (Lanczos4 інтерполяція). Етап fusion підтримує 5 стратегій злиття
+  вирівняних HR кадрів:
+  - **Mean** — просте усереднення, добре для шуму, але втрачає темні деталі на світлому фоні через asymmetric clipping
+  - **Median** — стійкий до викидів, краще зберігає екстремальні значення
+  - **Geometric mean** — логарифмічна шкала, краще зберігає темні деталі
+  - **Max-of-min** — максимум з попарних мінімумів, зберігає і темні, і світлі деталі одночасно
+  - **IBP (Iterative Back-Projection)** — ітеративно мінімізує помилку реконструкції, найвища якість
 
 **3.1.3. Відновлення зображення — DeBlur (Deconvolution)**
 
@@ -412,3 +418,4 @@ Shader-based path є допоміжним, а не альтернативою mo
 | 2026-05-20 | v1.5 — Clarified IP camera operational model: stream credentials stay runtime-only, Configure contract now explicitly covers manual browser/API entry of IP camera URL, timeout, and fps limit |
 | 2026-05-20 | v1.6 — Added specialized shader upscaling track: FSR-class and FSRCNNX-class shaders as optional spatial backends, RTX VSR-class systems as optional vendor-specific benchmark path, and explicit exclusion of game-style temporal upscalers from the webcam concept |
 | 2026-05-20 | v1.7 — Luma-chroma separation: restoration (DeBlur, FFT) and shader-compat upscalers (FSR/FSRCNNX/VSR) now operate on Y channel only, preserving chroma intact to eliminate chromatic artifacts |
+| 2026-05-20 | v1.8 — Subpixel fusion variants: 5 strategies (Mean, Median, Geometric, Max-of-min, IBP) for HR grid fusion. Lanczos4 interpolation, pre-clip per frame, BORDER_REPLICATE |

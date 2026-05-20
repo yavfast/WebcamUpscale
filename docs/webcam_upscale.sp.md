@@ -3,7 +3,7 @@
 > **Code:** SP_WUS
 > **Status:** draft
 > **Created:** 2026-05-20
-> **Updated:** 2026-05-20 (v1.10 — luma-chroma separation, relaxed restoration mode constraints, camera API)
+> **Updated:** 2026-05-20 (v1.11 — subpixel fusion variants, luma-chroma separation, camera API)
 >
 > **Concept:** [C_WUS](./webcam_upscale.concept.md)
 > **Depends on specs:** none
@@ -90,10 +90,12 @@ Fields:
 | strategy | enum(MEAN, MEDIAN, WEIGHTED, SUBPIXEL) | yes | MEAN | — | Метод накопичення |
 | frame_count | int | yes | 16 | 2..1000 | Цільова кількість кадрів для накопичення |
 | noise_estimation | enum(MAD, STD, NONE) | no | NONE | Тільки для WEIGHTED | Метод оцінки шуму кадру |
+| subpixel_fusion | enum(MEAN, MEDIAN, GEOMETRIC, MAX_OF_MIN, IBP) | no | MEAN | Тільки для SUBPIXEL | Стратегія злиття вирівняних HR кадрів |
 
 Invariants:
 - Якщо `strategy == WEIGHTED`, `noise_estimation` не може бути NONE
 - `frame_count ≥ 2` (при 1 кадрі накопичення не має сенсу — fallback до single-frame)
+- `subpixel_fusion` використовується лише при `strategy == SUBPIXEL`, інакше ігнорується
 
 ### 01_05. AccumulationResult  {#SP_WUS_01_05}
 
@@ -1412,3 +1414,4 @@ State diagram:
 | 2026-05-20 | v1.8 — Added `shader_runtime` / `allow_shader_fallback` to shader-compatible upscale config and documented optional external `OPENGL_GLSL` runtime selection with explicit availability/error semantics |
 | 2026-05-20 | v1.9 — Extended shader runtime selection with `VULKAN_WGPU`, documented `AUTO` precedence (`OPENGL_GLSL` → `VULKAN_WGPU` → `COMPAT`), and specified the multi-pass external shader execution paths |
 | 2026-05-20 | v1.10 — Luma-chroma separation in RestoreImage: deblur and FFT enhancement operate on Y channel only (YCrCb), chroma preserved intact. Relaxed neural-only constraint for restoration modes (DEBLUR/FFT/FULL_RESTORE now accept any upscale method). Added camera capabilities/configure API endpoints, live preview frame endpoint, diagnostic logging |
+| 2026-05-20 | v1.11 — Added `subpixel_fusion` field to AccumulationConfig with 5 strategies (MEAN, MEDIAN, GEOMETRIC, MAX_OF_MIN, IBP). Lanczos4 interpolation for SUBPIXEL HR grid, pre-clip per frame |

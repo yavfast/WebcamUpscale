@@ -39,6 +39,14 @@ class AccumulationStrategy(str, Enum):
     SUBPIXEL = "SUBPIXEL"
 
 
+class SubpixelFusion(str, Enum):
+    MEAN = "MEAN"
+    MEDIAN = "MEDIAN"
+    GEOMETRIC = "GEOMETRIC"
+    MAX_OF_MIN = "MAX_OF_MIN"
+    IBP = "IBP"
+
+
 class NoiseEstimation(str, Enum):
     MAD = "MAD"
     STD = "STD"
@@ -337,6 +345,7 @@ class AccumulationConfig(ModelBase):
     strategy: AccumulationStrategy = AccumulationStrategy.MEAN
     frame_count: int = 16
     noise_estimation: NoiseEstimation = NoiseEstimation.NONE
+    subpixel_fusion: SubpixelFusion = SubpixelFusion.MEAN
 
     @model_validator(mode="after")
     def validate_accumulation(self) -> "AccumulationConfig":

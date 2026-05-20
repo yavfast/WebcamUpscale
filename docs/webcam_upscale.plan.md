@@ -3,7 +3,7 @@
 > **Code:** PL_WUS
 > **Status:** completed
 > **Created:** 2026-05-20
-> **Updated:** 2026-05-20 (v1.10 — luma-chroma separation, compact UI, camera API, security fixes)
+> **Updated:** 2026-05-20 (v1.11 — subpixel fusion variants, luma-chroma, compact UI, camera API)
 >
 > **Concept:** [C_WUS](./webcam_upscale.concept.md)
 > **Specification:** [SP_WUS](./webcam_upscale.sp.md)
@@ -511,3 +511,4 @@ Items deferred from the current implementation cycle:
 | 2026-05-20 | v1.8 — Added optional external `OPENGL_GLSL` runtime selection with `moderngl` + `glcontext`, wired runtime choice into API/UI/config, and recorded a successful EGL smoke-test in `reports/external_shader_runtime_smoke.md` |
 | 2026-05-20 | v1.9 — Upgraded `OPENGL_GLSL` to a multi-pass pipeline, added `VULKAN_WGPU` runtime selection via `wgpu`, and exposed both runtimes through API/UI capability metadata |
 | 2026-05-20 | v1.10 — Security hardening (path traversal, XSS, unbounded state, async SSE), luma-chroma separation for restoration and shader upscalers, compact two-column UI with live camera preview, dynamic camera settings sliders, mode-aware parameter filtering, localStorage persistence, diagnostic logging API, Wiener FFT padding fix |
+| 2026-05-20 | v1.11 — 5 subpixel fusion strategies (Mean/Median/Geometric/Max-of-min/IBP), Lanczos4 interpolation, pre-clip per frame, SubpixelFusion enum + UI selector |

@@ -4,7 +4,7 @@ import cv2
 import numpy as np
 
 from .exceptions import WebcamUpscaleError
-from .models import AccumulationConfig, AccumulationResult, AccumulationStrategy, Frame, NoiseEstimation
+from .models import AccumulationConfig, AccumulationResult, AccumulationStrategy, Frame, NoiseEstimation, SubpixelFusion
 from .utils import clip_image, to_float32, to_gray
 
 
@@ -61,11 +61,11 @@ def _masked_median(float_frames: list[np.ndarray], masks: list[np.ndarray]) -> n
     return clip_image(result)
 
 
-def _fuse_on_hr_grid(float_frames: list[np.ndarray], scale: int = 2) -> tuple[np.ndarray, list[tuple[float, float]]]:
+def _align_on_hr_grid(float_frames: list[np.ndarray], scale: int = 2) -> tuple[list[np.ndarray], list[tuple[float, float]]]:
     reference = float_frames[0]
     reference_gray = to_gray(reference).astype(np.float32)
     height, width = reference.shape[:2]
-    fused: list[np.ndarray] = []
+    aligned: list[np.ndarray] = []
     offsets: list[tuple[float, float]] = []
 
     for frame in float_frames:
@@ -73,18 +73,86 @@ def _fuse_on_hr_grid(float_frames: list[np.ndarray], scale: int = 2) -> tuple[np
         shift, _ = cv2.phaseCorrelate(reference_gray, gray)
         dx, dy = float(shift[0]), float(shift[1])
         offsets.append((dx, dy))
-        upscaled = cv2.resize(frame, (width * scale, height * scale), interpolation=cv2.INTER_CUBIC)
+        upscaled = cv2.resize(frame, (width * scale, height * scale), interpolation=cv2.INTER_LANCZOS4)
         matrix = np.array([[1.0, 0.0, -dx * scale], [0.0, 1.0, -dy * scale]], dtype=np.float32)
-        aligned = cv2.warpAffine(
+        warped = cv2.warpAffine(
             upscaled,
             matrix,
             (width * scale, height * scale),
-            flags=cv2.INTER_LINEAR,
-            borderMode=cv2.BORDER_REFLECT,
+            flags=cv2.INTER_LANCZOS4,
+            borderMode=cv2.BORDER_REPLICATE,
         )
-        fused.append(aligned)
+        aligned.append(clip_image(warped))
 
-    return clip_image(np.mean(np.stack(fused, axis=0), axis=0)), offsets
+    return aligned, offsets
+
+
+def _fuse_mean(frames: list[np.ndarray]) -> np.ndarray:
+    return clip_image(np.mean(np.stack(frames, axis=0), axis=0))
+
+
+def _fuse_median(frames: list[np.ndarray]) -> np.ndarray:
+    return clip_image(np.median(np.stack(frames, axis=0), axis=0))
+
+
+def _fuse_geometric(frames: list[np.ndarray]) -> np.ndarray:
+    eps = 1e-6
+    stack = np.stack(frames, axis=0)
+    log_sum = np.sum(np.log(stack + eps), axis=0)
+    return clip_image(np.exp(log_sum / len(frames)))
+
+
+def _fuse_max_of_min(frames: list[np.ndarray]) -> np.ndarray:
+    if len(frames) <= 2:
+        return clip_image(np.mean(np.stack(frames, axis=0), axis=0))
+    running_max = np.minimum(frames[0], frames[1])
+    for i in range(len(frames)):
+        for j in range(i + 1, len(frames)):
+            pair_min = np.minimum(frames[i], frames[j])
+            running_max = np.maximum(running_max, pair_min)
+    return clip_image(running_max)
+
+
+def _fuse_ibp(frames: list[np.ndarray], offsets: list[tuple[float, float]], scale: int, iterations: int = 5) -> np.ndarray:
+    estimate = clip_image(np.mean(np.stack(frames, axis=0), axis=0))
+    height, width = frames[0].shape[:2]
+
+    for _ in range(iterations):
+        correction = np.zeros_like(estimate)
+        for frame, (dx, dy) in zip(frames, offsets):
+            hr_dx, hr_dy = dx * scale, dy * scale
+            shift_back = np.array([[1.0, 0.0, hr_dx], [0.0, 1.0, hr_dy]], dtype=np.float32)
+            simulated = cv2.warpAffine(estimate, shift_back, (width, height),
+                                       flags=cv2.INTER_LANCZOS4, borderMode=cv2.BORDER_REPLICATE)
+            diff = frame - simulated
+            shift_fwd = np.array([[1.0, 0.0, -hr_dx], [0.0, 1.0, -hr_dy]], dtype=np.float32)
+            back_projected = cv2.warpAffine(diff, shift_fwd, (width, height),
+                                            flags=cv2.INTER_LANCZOS4, borderMode=cv2.BORDER_REPLICATE)
+            if back_projected.ndim == 2 and estimate.ndim == 3:
+                back_projected = back_projected[..., np.newaxis]
+            correction += back_projected
+        estimate = clip_image(estimate + correction / len(frames))
+
+    return estimate
+
+
+_FUSION_SIMPLE = {
+    SubpixelFusion.MEAN: _fuse_mean,
+    SubpixelFusion.MEDIAN: _fuse_median,
+    SubpixelFusion.GEOMETRIC: _fuse_geometric,
+    SubpixelFusion.MAX_OF_MIN: _fuse_max_of_min,
+}
+
+
+def _fuse_on_hr_grid(
+    float_frames: list[np.ndarray],
+    fusion: SubpixelFusion = SubpixelFusion.MEAN,
+    scale: int = 2,
+) -> tuple[np.ndarray, list[tuple[float, float]]]:
+    aligned, offsets = _align_on_hr_grid(float_frames, scale)
+    if fusion == SubpixelFusion.IBP:
+        return _fuse_ibp(aligned, offsets, scale), offsets
+    return _FUSION_SIMPLE[fusion](aligned), offsets
 
 
 def accumulate_frames(
@@ -127,7 +195,7 @@ def accumulate_frames(
             image = clip_image(weighted_sum / count)
         return AccumulationResult(image=image, frame_count=len(frames), strategy=config.strategy)
 
-    image, offsets = _fuse_on_hr_grid(float_frames)
+    image, offsets = _fuse_on_hr_grid(float_frames, fusion=config.subpixel_fusion)
     return AccumulationResult(
         image=image,
         frame_count=len(frames),
