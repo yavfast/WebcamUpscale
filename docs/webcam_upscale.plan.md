@@ -1,24 +1,27 @@
 # Implementation Plan: Webcam Image Upscale  {#PL_WUS}
 
 > **Code:** PL_WUS
-> **Status:** completed
+> **Status:** in-progress
 > **Created:** 2026-05-20
-> **Updated:** 2026-05-20 (v1.11 — subpixel fusion variants, luma-chroma, compact UI, camera API)
+> **Updated:** 2026-05-21 (v1.12 — video stream, adaptive camera, pre-correction, FFT filter, AI correction, flexible stages)
 >
 > **Concept:** [C_WUS](./webcam_upscale.concept.md)
 > **Specification:** [SP_WUS](./webcam_upscale.sp.md)
 > **Depends on plans:** none
 > **Used by plans:** —
 >
-> Імплементація модульного піпелайну підвищення роздільної здатності зображень
-> з веб-камер. Python API-сервер + веб-інтерфейс у браузері.
+> Імплементація модульного піпелайну обробки відео потоку з камер
+> з підвищенням якості зображення. Python API-сервер + веб-інтерфейс у браузері.
+> Batch та video stream режими з опціональними етапами обробки.
 
 ## Goal
 
-Робочий прототип, що дозволяє через браузер обрати локальну камеру, IP-камеру,
-відеофайл або директорію з кадрами, налаштувати параметри піпелайну
-(накопичення, деблюр, FFT, SR-метод, shader-compatible backend), запустити обробку, побачити результат
-з метриками якості та порівняти різні режими.
+Робочий піпелайн обробки відео потоку, де через браузер можна:
+- Обрати джерело (камера, IP-камера, файл, директорія)
+- Увімкнути/вимкнути будь-яку комбінацію з 8 етапів обробки [1]-[8]
+- Запустити batch обробку або video stream з відображенням результату
+- Бачити результат з метриками якості та порівнювати конфігурації
+- UI відображає панелі налаштувань у порядку етапів піпелайну
 
 ## Technology Decisions
 
@@ -37,6 +40,8 @@
 | Optional shader runtime | ModernGL + glcontext, wgpu | Standalone EGL/OpenGL multi-pass GLSL runtime plus Vulkan-backed offscreen runtime |
 | Frontend | Vanilla HTML + CSS + JS | Мінімальні залежності для дослідницького прототипу |
 | Frontend interactivity | Fetch API + SSE (Server-Sent Events) | Прогрес обробки в реальному часі без складності WebSocket |
+| Threading | threading.Thread + queue.Queue | Стандартний Python для capture/processing concurrency |
+| Stream output | MJPEG polling або base64 | Простота для дослідницького прототипу, без складності WebRTC |
 | Image transfer | Base64 inline або статичні файли через /static | Простота; для великих зображень — файли |
 | Configuration | JSON файли + API endpoint | Зручно для збереження/завантаження конфігурацій |
 
@@ -54,11 +59,15 @@ WebcamUpscale/
 │       ├── capture.py             # Frame source: local camera, IP camera, file, directory
 │       ├── motion.py              # Motion detection
 │       ├── accumulation.py        # Temporal accumulation strategies
-│       ├── restoration.py         # DeBlur + FFT enhancement
+│       ├── pre_correction.py      # [2] Software pre-correction (gamma, WB, levels)
+│       ├── restoration.py         # [5] DeBlur (Wiener, R-L, blind, neural)
 │       ├── shader_runtime.py      # Shader-compatible backend adapter / capabilities
-│       ├── upscale.py             # Spatial upscaling (bicubic + neural + shader-compatible)
+│       ├── upscale.py             # [6] Spatial upscaling (bicubic + neural + shader-compatible)
+│       ├── fft_filter.py          # [7] Post-upscale FFT filtering
+│       ├── ai_correction.py       # [8] Neural post-correction
 │       ├── metrics.py             # Quality evaluation
-│       ├── pipeline.py            # Pipeline orchestration + comparison
+│       ├── pipeline.py            # Pipeline orchestration + comparison (batch)
+│       ├── streaming.py           # Video stream mode (capture/processing threads, double-buffer)
 │       ├── api.py                 # FastAPI application
 │       └── config.py              # Configuration management
 ├── static/
@@ -88,9 +97,18 @@ WebcamUpscale/
 - [x] Phase 7 — Pipeline orchestration & comparison
 - [x] Phase 8 — API server
 - [x] Phase 9 — Web frontend
-- [backlog] Phase 10 — GPU optimization & model management
+- [backlog] Phase 10 — GPU optimization & model management (see [C_PO](./pipeline_optimization.concept.md))
 - [backlog] Phase 11 — Batch processing & export
 - [x] Phase 12 — Shader-compatible backends & modes
+- [ ] Phase 13 — New data models (PreCorrection, FFTFilter, AICorrection, StageFlags, Stream)
+- [ ] Phase 14 — Software Pre-Correction module
+- [ ] Phase 15 — Adaptive Camera Configuration
+- [ ] Phase 16 — Post-upscale FFT Filter module
+- [ ] Phase 17 — AI Correction module
+- [ ] Phase 18 — Flexible pipeline stages & updated orchestration
+- [ ] Phase 19 — Video Stream Mode
+- [ ] Phase 20 — API updates (new stages, stream endpoints)
+- [ ] Phase 21 — Frontend: pipeline-ordered UI panels
 
 ## Phases
 
@@ -484,15 +502,197 @@ Notes:
 - Temporal accumulation remains project-native; a true external temporal shader runtime would still require additional inputs such as motion vectors, jitter, reset semantics, and richer capability queries.
 - The adapter boundary should remain stable so future shader packs or richer runtime providers can replace internals without changing the outer pipeline contract.
 
+### Phase 13 — New data models (`models.py`) [TODO]
+
+**Depends on:** Phase 1 (existing models)
+**Implements:** [SP_WUS_01_21](./webcam_upscale.sp.md#SP_WUS_01_21) PreCorrectionConfig, [SP_WUS_01_22](./webcam_upscale.sp.md#SP_WUS_01_22) PreCorrectionResult, [SP_WUS_01_23](./webcam_upscale.sp.md#SP_WUS_01_23) FFTFilterConfig, [SP_WUS_01_24](./webcam_upscale.sp.md#SP_WUS_01_24) FFTFilterResult, [SP_WUS_01_25](./webcam_upscale.sp.md#SP_WUS_01_25) AICorrectionConfig, [SP_WUS_01_26](./webcam_upscale.sp.md#SP_WUS_01_26) AICorrectionResult, [SP_WUS_01_27](./webcam_upscale.sp.md#SP_WUS_01_27) PipelineStageFlags, [SP_WUS_01_28](./webcam_upscale.sp.md#SP_WUS_01_28) StreamConfig
+
+What to create:
+| Entity | Module | Purpose |
+|--------|--------|---------|
+| PreCorrectionConfig | models.py | [SP_WUS_01_21] gamma, WB, levels, exposure comp config |
+| PreCorrectionResult | models.py | [SP_WUS_01_22] Corrected image + metadata |
+| FFTFilterConfig | models.py | [SP_WUS_01_23] Post-upscale FFT filter config |
+| FFTFilterResult | models.py | [SP_WUS_01_24] Filtered image + metadata |
+| AICorrectionConfig | models.py | [SP_WUS_01_25] AI correction config (model, strength) |
+| AICorrectionResult | models.py | [SP_WUS_01_26] Corrected image + metadata |
+| PipelineStageFlags | models.py | [SP_WUS_01_27] 8 boolean flags for optional stages |
+| StreamConfig | models.py | [SP_WUS_01_28] EMA/rolling window, queue, target fps |
+| StreamAccumulationStrategy | models.py | Enum: EMA, ROLLING_MEAN, ROLLING_WEIGHTED |
+| AICorrectionModelType | models.py | Enum: GENERAL_ENHANCE, DENOISE, FACE_RESTORE, ARTIFACT_REMOVE |
+
+Notes:
+- Pydantic v2 models consistent with existing patterns
+- Update CameraConfig [SP_WUS_01_16]: add `adaptive`, `target_brightness`, `adaptation_interval_sec`, `brightness_change_threshold` fields
+- Update PipelineConfig [SP_WUS_01_14]: add `stages`, `stream`, `pre_correction`, `fft_filter`, `ai_correction` fields; `mode` becomes optional (XOR with `stages`)
+- Update RestorationConfig [SP_WUS_01_08]: keep existing FFT fields for legacy mode backward compat; in flexible stages mode FFT uses FFTFilterConfig exclusively (mutual exclusivity enforced by RunPipeline)
+
+### Phase 14 — Software Pre-Correction module (`pre_correction.py`) [TODO]
+
+**Depends on:** Phase 13
+**Implements:** [SP_WUS_02_13](./webcam_upscale.sp.md#SP_WUS_02_13) PreCorrectImage
+
+What to implement:
+| Contract | Module | Key dependencies |
+|----------|--------|-----------------|
+| PreCorrectImage | pre_correction.py | numpy, cv2 (color conversion) |
+
+Notes:
+- Processing order: white_balance → exposure_compensation → gamma_correction → auto_levels
+- White balance: gray world assumption (mean per channel → normalize to gray mean)
+- Gamma: auto-detect from histogram mean brightness (<0.4 → brighten, >0.7 → darken)
+- Auto-levels: percentile-based clip + stretch
+- Overcorrection warning: if >5% pixels clipped after correction
+- All operations in float32 space
+
+### Phase 15 — Adaptive Camera Configuration (`capture.py`) [TODO]
+
+**Depends on:** Phase 13 (CameraConfig adaptive fields from [SP_WUS_01_16])
+**Implements:** [SP_WUS_02_02](./webcam_upscale.sp.md#SP_WUS_02_02) ConfigureCamera (adaptive mode extension), [SP_WUS_01_16](./webcam_upscale.sp.md#SP_WUS_01_16) CameraConfig adaptive fields
+
+What to implement:
+- Extend existing `configure_camera()` with adaptive mode
+- Histogram analysis of initial frames (5-10) for brightness estimation
+- Auto-selection of exposure/gain/contrast based on scene brightness
+- Periodic re-adaptation logic (for video stream mode): timer-based with brightness_change_threshold
+- Step-by-step parameter changes (not abrupt) in video stream mode
+
+Notes:
+- Existing fixed-mode ConfigureCamera continues to work unchanged
+- Adaptive mode: analyze frames → compute target → adjust parameters
+- Re-adaptation: compare current brightness with target, adjust if delta > threshold
+
+### Phase 16 — Post-upscale FFT Filter module (`fft_filter.py`) [TODO]
+
+**Depends on:** Phase 13
+**Implements:** [SP_WUS_02_14](./webcam_upscale.sp.md#SP_WUS_02_14) ApplyFFTFilter
+
+What to implement:
+| Contract | Module | Key dependencies |
+|----------|--------|-----------------|
+| ApplyFFTFilter | fft_filter.py | numpy.fft, cv2 (color conversion) |
+
+Notes:
+- Extract FFT filtering logic from existing `restoration.py` into separate module
+- Luma-only processing (Y channel in YCrCb)
+- Three methods: HIGH_BOOST, HOMOMORPHIC, BANDPASS
+- Works on HR image (after upscale), not LR input
+- Reuse existing FFT functions from restoration.py (import, don't duplicate)
+
+### Phase 17 — AI Correction module (`ai_correction.py`) [TODO]
+
+**Depends on:** Phase 13
+**Implements:** [SP_WUS_02_15](./webcam_upscale.sp.md#SP_WUS_02_15) AICorrectImage
+
+What to implement:
+| Contract | Module | Key dependencies |
+|----------|--------|-----------------|
+| AICorrectImage | ai_correction.py | torch (PyTorch), model-specific loaders |
+
+Notes:
+- Model loading: same pattern as upscale.py neural models
+- Strength blending: `output = (1 - strength) * input + strength * ai_output`
+- Four model types: GENERAL_ENHANCE, DENOISE, FACE_RESTORE, ARTIFACT_REMOVE
+- Initially: implement GENERAL_ENHANCE and DENOISE (Real-ESRGAN scale=1, NAFNet)
+- FACE_RESTORE (GFPGAN) and ARTIFACT_REMOVE: stub with model loading interface
+- GPU/CPU device selection consistent with existing patterns
+
+### Phase 18 — Flexible pipeline stages & orchestration (`pipeline.py`) [TODO]
+
+**Depends on:** Phase 14, Phase 15, Phase 16, Phase 17
+**Implements:** [SP_WUS_02_11](./webcam_upscale.sp.md#SP_WUS_02_11) RunPipeline (updated)
+
+What to implement:
+- `PipelineStageFlags` → stage routing in `run_pipeline()`
+- Legacy `PipelineMode` → `PipelineStageFlags` conversion function
+- Updated pipeline flow: camera [1] → pre-correction [2] → motion [3] → accumulation [4] → deblur [5] → upscale [6] → FFT filter [7] → AI correction [8] → metrics
+- Each stage skipped when its flag is false
+- Return expanded result with fft_result, ai_result fields
+
+Notes:
+- Backward compat: existing `mode`-based calls continue to work
+- New `stages`-based calls route through the same run_pipeline() function
+- Add timing per-stage to result for diagnostics
+
+### Phase 19 — Video Stream Mode (`streaming.py`) [TODO]
+
+**Depends on:** Phase 18
+**Implements:** [SP_WUS_02_16](./webcam_upscale.sp.md#SP_WUS_02_16) StartStream, [SP_WUS_02_17](./webcam_upscale.sp.md#SP_WUS_02_17) StopStream, [SP_WUS_02_18](./webcam_upscale.sp.md#SP_WUS_02_18) GetStreamFrame
+
+What to implement:
+| Entity | Module | Purpose |
+|--------|--------|---------|
+| CaptureThread | streaming.py | Producer: continuous frame capture into bounded queue |
+| ProcessingThread | streaming.py | Consumer: per-frame pipeline processing |
+| RollingAccumulator | streaming.py | Incremental accumulation (EMA / rolling mean / rolling weighted) |
+| OutputDoubleBuffer | streaming.py | Front/back buffer with atomic swap |
+| StreamManager | streaming.py | Start/stop/get_frame API, stats collection |
+
+Notes:
+- `threading.Thread` for capture and processing (daemon threads)
+- `queue.Queue(maxsize=K)` for bounded input queue; drop-oldest on overflow
+- EMA: `result = alpha * new + (1 - alpha) * result` — no window storage needed
+- Rolling mean: maintain running sum + oldest frame reference
+- Double buffer: `threading.Lock` for swap, lock-free read of front buffer
+- Stats: actual_fps (moving average over 30 frames), frame_number, drop count
+- CaptureThread: reuse existing `capture_frames()` logic in a loop
+- ProcessingThread: call `run_pipeline()` stages per frame (using PipelineStageFlags)
+- Adaptive camera re-adaptation: timer in capture thread calls ConfigureCamera periodically
+
+### Phase 20 — API updates (`api.py`) [TODO]
+
+**Depends on:** Phase 18, Phase 19
+**Implements:** API endpoints for new stages and video stream
+
+What to implement:
+- `POST /stream/start` — StartStream, returns stream_id
+- `POST /stream/stop` — StopStream, returns final stats
+- `GET /stream/frame` — GetStreamFrame, returns JPEG frame + stats header
+- `GET /stream/stats` — Current stream diagnostics (fps, tier, drops)
+- Update `POST /run` — accept `stages` field alongside legacy `mode`
+- Update `POST /run` — return fft_result, ai_result in response
+- New config endpoints for pre-correction, FFT filter, AI correction parameters
+- SSE events for stream status changes
+
+Notes:
+- Stream frame endpoint: MJPEG-style streaming response or polling with base64
+- Stream stats: JSON with actual_fps, frame_number, drop_count, active stages
+- Config endpoints follow existing patterns (GET/POST per stage)
+
+### Phase 21 — Frontend: pipeline-ordered UI panels (`static/`) [TODO]
+
+**Depends on:** Phase 20
+**Implements:** UI layout matching pipeline stage order
+
+What to implement:
+- Reorganize settings panels in pipeline stage order [1]→[8]
+- Each panel: collapsible, with enable/disable toggle
+- [1] Camera Config panel: existing + adaptive mode toggle, target brightness slider
+- [2] Pre-Correction panel: gamma, WB, auto-levels toggles; exposure comp slider
+- [3] Motion Analysis panel: existing (threshold, method)
+- [4] Accumulation panel: existing (strategy, frame count)
+- [5] DeBlur panel: existing (method, PSF, iterations)
+- [6] Upscale panel: existing (method, scale, shader options)
+- [7] FFT Filter panel: method selector, frequency params
+- [8] AI Correction panel: model type, strength slider
+- Stream controls: Start/Stop button, live preview area, fps indicator
+- Preset selector: Quick enhance, Temporal, Full pipeline, AI-focused, Custom
+
+Notes:
+- Reuse existing panel components, reorganize order
+- Stream preview: `<img>` tag polling /stream/frame or MJPEG stream
+- localStorage persistence for stage enable/disable state
+- Mode selector: "Batch" / "Stream" toggle, shows/hides relevant controls
+
 ## Backlog
 
 Items deferred from the current implementation cycle:
-- **GPU optimization:** CUDA stream management, batch inference, memory pooling
+- **GPU optimization (Level 1 — OpenCV UMat):** Replace numpy.ndarray with cv2.UMat in hot path for automatic OpenCL GPU acceleration. Cross-vendor (NVIDIA/AMD/Intel). Targets: resize, warpAffine, phaseCorrelate, GaussianBlur, bilateralFilter, dft. ~70% speedup with minimal code changes
+- **GPU optimization (Level 2 — shader_runtime):** Extend existing OpenGL/Vulkan runtime with compute shaders for FFT, accumulation, motion. GPU-resident pipeline with Texture Pool, single readback. ~95% speedup. See [C_PO](./pipeline_optimization.concept.md)
 - **Model management UI:** Скачування, вибір, видалення pretrained weights через UI
 - **Batch processing:** Обробка серії зображень/відео з збереженням звітів
 - **Export:** PDF/HTML звіт з порівняльними результатами
 - **Video output:** Збереження результату як відео (для презентацій)
-- **Real-time preview:** Continuous capture + live upscale display
 - **Custom PSF calibration UI:** Інтерактивне визначення PSF через тестовий паттерн
 - **Docker packaging:** Containerization для відтворюваного розгортання
 - **Broader shader runtime support:** richer diagnostics, shader pack loading/versioning, and runtime/provider metadata beyond the current built-in OpenGL/Vulkan passes
@@ -512,3 +712,4 @@ Items deferred from the current implementation cycle:
 | 2026-05-20 | v1.9 — Upgraded `OPENGL_GLSL` to a multi-pass pipeline, added `VULKAN_WGPU` runtime selection via `wgpu`, and exposed both runtimes through API/UI capability metadata |
 | 2026-05-20 | v1.10 — Security hardening (path traversal, XSS, unbounded state, async SSE), luma-chroma separation for restoration and shader upscalers, compact two-column UI with live camera preview, dynamic camera settings sliders, mode-aware parameter filtering, localStorage persistence, diagnostic logging API, Wiener FFT padding fix |
 | 2026-05-20 | v1.11 — 5 subpixel fusion strategies (Mean/Median/Geometric/Max-of-min/IBP), Lanczos4 interpolation, pre-clip per frame, SubpixelFusion enum + UI selector |
+| 2026-05-21 | v1.12 — Added phases 13-21 for C_WUS v1.9 / SP_WUS v1.12: new data models (PreCorrection, FFTFilter, AICorrection, StageFlags, Stream), 4 new processing modules, flexible stage orchestration, video stream mode with rolling accumulation, API stream endpoints, pipeline-ordered UI. Removed "Real-time preview" from backlog (now Phase 19). Linked GPU optimization backlog to C_PO concept |

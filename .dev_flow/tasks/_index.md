@@ -9,7 +9,7 @@ This directory holds **per-task context files**.
 
 ## Active Tasks
 
-(none)
+- [task_C_PO](task_C_PO.md) — `claude-session` — `concept` — Pipeline Processing Optimization (GPU acceleration, data path, mpv/libplacebo patterns)
 
 ## Recently Completed
 
