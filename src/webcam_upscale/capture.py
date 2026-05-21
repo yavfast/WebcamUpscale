@@ -1,13 +1,17 @@
 from __future__ import annotations
 
+import logging
 import time
 from pathlib import Path
 
 import cv2
+import numpy as np
 
 from .exceptions import WebcamUpscaleError
 from .models import CameraCapabilities, CameraConfig, CameraControlInfo, Frame, FrameSourceConfig, FrameSourceType
 from .utils import bgr_to_rgb, describe_source, is_image_path, load_image, redact_stream_url
+
+logger = logging.getLogger(__name__)
 
 COMMON_RESOLUTIONS = [(320, 240), (640, 480), (1280, 720), (1920, 1080)]
 CAMERA_CONTROL_MAP = {
@@ -30,6 +34,62 @@ COMMON_CONTROL_RANGES = {
 }
 
 
+def _query_v4l2_controls(device_path: str) -> dict[str, tuple[int, int, int, int]]:
+    """Query real V4L2 control ranges via v4l2-ctl. Returns {name: (min, max, step, default)}."""
+    import subprocess
+    result: dict[str, tuple[int, int, int, int]] = {}
+    try:
+        out = subprocess.run(
+            ["v4l2-ctl", "-d", device_path, "--list-ctrls"],
+            capture_output=True, text=True, timeout=3,
+        )
+        for line in out.stdout.splitlines():
+            line = line.strip()
+            if not line or ":" not in line:
+                continue
+            name_part = line.split("(")[0].strip().lower().replace(" ", "_")
+            attrs: dict[str, int] = {}
+            for token in line.split(":")[1].split():
+                if "=" in token:
+                    k, v = token.split("=", 1)
+                    try:
+                        attrs[k] = int(v)
+                    except ValueError:
+                        pass
+            if "min" in attrs and "max" in attrs:
+                result[name_part] = (
+                    attrs["min"], attrs["max"],
+                    attrs.get("step", 1), attrs.get("default", attrs["min"]),
+                )
+    except (FileNotFoundError, subprocess.TimeoutExpired, OSError):
+        pass
+    return result
+
+
+def _query_v4l2_framesizes(device_path: str) -> list[tuple[int, int]]:
+    """Query real frame sizes via v4l2-ctl."""
+    import subprocess
+    sizes: set[tuple[int, int]] = set()
+    for fmt in ("MJPG", "YUYV"):
+        try:
+            out = subprocess.run(
+                ["v4l2-ctl", "-d", device_path, f"--list-framesizes={fmt}"],
+                capture_output=True, text=True, timeout=3,
+            )
+            for line in out.stdout.splitlines():
+                line = line.strip()
+                if "Discrete" in line:
+                    parts = line.split("Discrete")[-1].strip().split("x")
+                    if len(parts) == 2:
+                        try:
+                            sizes.add((int(parts[0]), int(parts[1])))
+                        except ValueError:
+                            pass
+        except (FileNotFoundError, subprocess.TimeoutExpired, OSError):
+            pass
+    return sorted(sizes, key=lambda s: s[0] * s[1], reverse=True)
+
+
 def _open_capture(source: int | str, timeout_sec: float | None = None) -> cv2.VideoCapture:
     if isinstance(source, str):
         cap = cv2.VideoCapture()
@@ -49,23 +109,33 @@ def query_camera_capabilities(camera_index: int) -> CameraCapabilities:
     current_width = max(int(cap.get(getattr(cv2, "CAP_PROP_FRAME_WIDTH", 0)) or 640), 1)
     current_height = max(int(cap.get(getattr(cv2, "CAP_PROP_FRAME_HEIGHT", 0)) or 480), 1)
     resolutions = sorted({(current_width, current_height), *COMMON_RESOLUTIONS})
-    controls: list[CameraControlInfo] = []
 
+    v4l2_ranges = _query_v4l2_controls(f"/dev/video{camera_index}")
+
+    controls: list[CameraControlInfo] = []
     for name, prop_id in CAMERA_CONTROL_MAP.items():
         if prop_id is None:
             continue
         value = cap.get(prop_id)
         if value == -1:
             continue
-        minimum, maximum, step = COMMON_CONTROL_RANGES[name]
         current = int(round(value))
+
+        if name in v4l2_ranges:
+            minimum, maximum, step, default = v4l2_ranges[name]
+        elif name in COMMON_CONTROL_RANGES:
+            minimum, maximum, step = COMMON_CONTROL_RANGES[name]
+            default = current
+        else:
+            continue
+
         controls.append(
             CameraControlInfo(
                 name=name,
                 min_value=minimum,
                 max_value=maximum,
                 step=step,
-                default_value=max(minimum, min(maximum, current)),
+                default_value=max(minimum, min(maximum, default)),
                 current_value=max(minimum, min(maximum, current)),
             )
         )
@@ -126,6 +196,56 @@ def configure_camera(
 
     cap.release()
     return applied, skipped, clamped
+
+
+def _analyze_brightness(frames: list[Frame]) -> float:
+    """Compute mean brightness (0-255 scale) across a set of frames."""
+    if not frames:
+        return 128.0
+    total = 0.0
+    for frame in frames:
+        pixels = frame.pixels
+        if pixels.dtype == np.float32:
+            gray = np.mean(pixels) * 255.0
+        else:
+            gray = float(np.mean(pixels))
+        total += gray
+    return total / len(frames)
+
+
+def adaptive_configure_camera(
+    camera_index: int,
+    config: CameraConfig,
+    sample_frames: list[Frame] | None = None,
+) -> tuple[dict[str, int | tuple[int, int]], list[str], dict[str, tuple[int, int]]]:
+    """[SP_WUS_02_02] Adaptive camera configuration based on scene brightness."""
+    if not config.enabled or not config.adaptive:
+        return configure_camera(camera_index, config)
+
+    brightness = _analyze_brightness(sample_frames or [])
+    target = float(config.target_brightness)
+    delta = abs(brightness - target) / max(target, 1.0)
+
+    if delta < config.brightness_change_threshold:
+        logger.debug("Adaptive camera: brightness %.1f within threshold of target %d", brightness, config.target_brightness)
+        return configure_camera(camera_index, config)
+
+    adjusted = CameraConfig(**config.model_dump())
+
+    if brightness < target * 0.7:
+        if adjusted.gain is not None:
+            adjusted.gain = min((adjusted.gain or 0) + 20, 255)
+        if adjusted.brightness is not None:
+            adjusted.brightness = min((adjusted.brightness or 128) + 15, 255)
+        logger.info("Adaptive camera: scene dark (%.0f), increasing gain/brightness", brightness)
+    elif brightness > target * 1.3:
+        if adjusted.gain is not None:
+            adjusted.gain = max((adjusted.gain or 0) - 10, 0)
+        if adjusted.brightness is not None:
+            adjusted.brightness = max((adjusted.brightness or 128) - 15, 0)
+        logger.info("Adaptive camera: scene bright (%.0f), decreasing gain/brightness", brightness)
+
+    return configure_camera(camera_index, adjusted)
 
 
 def _capture_from_directory(config: FrameSourceConfig) -> list[Frame]:

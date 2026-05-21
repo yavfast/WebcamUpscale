@@ -3,7 +3,7 @@
 > **Code:** SP_WUS
 > **Status:** draft
 > **Created:** 2026-05-20
-> **Updated:** 2026-05-21 (v1.12 — video stream, adaptive camera, pre-correction, FFT filter, AI correction, flexible stages)
+> **Updated:** 2026-05-21 (v1.13 — ROLLING_SUBPIXEL, chroma-aware denoising, CameraService, hot-updatable stream config)
 >
 > **Concept:** [C_WUS](./webcam_upscale.concept.md)
 > **Depends on specs:** none
@@ -593,8 +593,8 @@ Fields:
 |-------|------|----------|---------|-------------|-------------|
 | enabled | bool | yes | false | — | Video stream mode (false = batch mode) |
 | accumulation_window | int | no | 6 | 2..30 | Розмір ковзного вікна для stream accumulation |
-| accumulation_strategy | enum(EMA, ROLLING_MEAN, ROLLING_WEIGHTED) | no | EMA | — | Стратегія інкрементального накопичення |
-| ema_alpha | float | no | 0.3 | ∈ (0.0, 1.0) | Коефіцієнт EMA (більше = більша вага нового кадру) |
+| accumulation_strategy | enum(EMA, ROLLING_MEAN, ROLLING_WEIGHTED, ROLLING_SUBPIXEL) | no | EMA | — | Стратегія інкрементального накопичення |
+| ema_alpha | float | no | 0.1 | ∈ (0.0, 1.0) | Коефіцієнт EMA (більше = більша вага нового кадру) |
 | input_queue_capacity | int | no | 3 | 1..10 | Ємність черги між capture та processing threads |
 | target_fps | float | no | 15.0 | ≥ 5.0 | Цільова частота виведення (для діагностики) |
 
@@ -602,6 +602,8 @@ Invariants:
 - `enabled == false` → batch mode, всі інші поля ігноруються
 - `accumulation_strategy == EMA` → `accumulation_window` ігнорується (EMA не потребує вікна)
 - `ema_alpha` використовується лише при `accumulation_strategy == EMA`
+- `accumulation_strategy == ROLLING_SUBPIXEL` → вихідне зображення 2× від вхідного (subpixel SR fusion), потребує `accumulation_window ≥ 2`
+- Всі стратегії використовують **chroma-aware denoising**: RGB → YCrCb, luma (Y) акумулюється з α, chroma (Cr, Cb) з α × 0.25 (в 4× сильніше згладжування кольоровості), результат конвертується назад у RGB
 
 ## 02. Contracts  {#SP_WUS_02}
 
@@ -1913,3 +1915,4 @@ State diagram (video stream mode):
 | 2026-05-20 | v1.10 — Luma-chroma separation in RestoreImage: deblur and FFT enhancement operate on Y channel only (YCrCb), chroma preserved intact. Relaxed neural-only constraint for restoration modes (DEBLUR/FFT/FULL_RESTORE now accept any upscale method). Added camera capabilities/configure API endpoints, live preview frame endpoint, diagnostic logging |
 | 2026-05-20 | v1.11 — Added `subpixel_fusion` field to AccumulationConfig with 5 strategies (MEAN, MEDIAN, GEOMETRIC, MAX_OF_MIN, IBP). Lanczos4 interpolation for SUBPIXEL HR grid, pre-clip per frame |
 | 2026-05-21 | v1.12 — Video stream mode + flexible pipeline stages. New data structures: PreCorrectionConfig/Result (01_21-22), FFTFilterConfig/Result (01_23-24), AICorrectionConfig/Result (01_25-26), PipelineStageFlags (01_27), StreamConfig (01_28). New contracts: PreCorrectImage (02_13), ApplyFFTFilter (02_14), AICorrectImage (02_15), StartStream (02_16), StopStream (02_17), GetStreamFrame (02_18). CameraConfig: added adaptive mode with target_brightness, adaptation_interval, brightness_change_threshold. PipelineConfig: dual mechanism (legacy PipelineMode + flexible PipelineStageFlags), added stream/pre_correction/fft_filter/ai_correction configs. RunPipeline: updated with pre-correction [2], FFT filter [7], AI correction [8] stages and flexible routing. Pipeline lifecycle: added PRE_CORRECTING, FFT_FILTERING, AI_CORRECTING states and video stream state machine |
+| 2026-05-21 | v1.13 — StreamConfig: added ROLLING_SUBPIXEL strategy (2× SR output via rolling phaseCorrelate + HR grid fusion), default ema_alpha changed 0.3→0.1. All stream accumulation strategies now use chroma-aware denoising (YCrCb separation, chroma smoothed 4× stronger than luma). CameraService/CameraPool architecture: dedicated capture thread per camera, thread-safe frame distribution to all consumers (MJPEG preview, pipeline, auto-tune, streaming). Hot-updatable stream config via UpdateStream contract. New API endpoints: /stream/update, /stream/mjpeg, /camera/mjpeg, /camera/auto-tune. V4L2 real control ranges and frame sizes via v4l2-ctl |

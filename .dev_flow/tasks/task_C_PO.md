@@ -4,7 +4,7 @@
 |-------|-------|
 | **Task ID** | C_PO |
 | **Created** | 2026-05-21 |
-| **Last updated** | 2026-05-21 |
+| **Last updated** | 2026-05-22 |
 | **Status** | in-progress |
 | **Contributors** | claude-session |
 
@@ -13,8 +13,8 @@
 | Field | Value |
 |-------|-------|
 | **Document** | `docs/pipeline_optimization.concept.md` |
-| **Phase** | plan |
-| **Traceable ID** | C_PO |
+| **Phase** | implement |
+| **Traceable ID** | PL_WUS (phases 13-21) |
 
 ## Description
 
@@ -69,3 +69,4 @@
 - 2026-05-21: C_WUS updated to v1.9 — video stream mode, adaptive camera, pre-correction, AI correction, optional stages, UI layout — claude-session
 - 2026-05-21: SP_WUS updated to v1.12 — 8 new data structures, 6 new contracts, flexible pipeline stages, video stream API — claude-session
 - 2026-05-21: PL_WUS updated to v1.12 — 9 new phases (13-21): models, pre-correction, adaptive camera, FFT filter, AI correction, flexible orchestration, video stream, API, frontend — claude-session
+- 2026-05-21: Phases 13-21 implemented — new models, pre_correction.py, fft_filter.py, ai_correction.py, streaming.py, flexible pipeline, API stream endpoints, pipeline-ordered UI — claude-session

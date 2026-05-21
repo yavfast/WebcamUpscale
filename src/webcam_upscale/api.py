@@ -13,19 +13,22 @@ from pathlib import Path
 from typing import Any
 
 import cv2
+import numpy as np
 from fastapi import FastAPI, HTTPException
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse, JSONResponse, StreamingResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field
 
-from .capture import capture_frames, configure_camera, query_camera_capabilities
+from .camera_service import CameraPool
+from .capture import capture_frames
 from .config import save_json
 from .exceptions import WebcamUpscaleError
-from .models import FrameSourceConfig, PipelineConfig, PipelineMode, PrimaryMetric, SHADER_UPSCALE_METHODS, ShaderRuntimeType, UpscaleMethod
+from .models import FrameSourceConfig, FrameSourceType, PipelineConfig, PipelineMode, PrimaryMetric, SHADER_UPSCALE_METHODS, ShaderRuntimeType, UpscaleMethod
 from .pipeline import compare_modes, run_pipeline
 from .shader_runtime import describe_shader_backend, list_external_shader_runtimes
-from .utils import describe_source, ensure_dir, json_default, redact_stream_url, save_image
+from .streaming import StreamManager
+from .utils import describe_source, ensure_dir, json_default, redact_stream_url, save_image, to_uint8
 
 _logger = logging.getLogger(__name__)
 _SAFE_PATH_SEGMENT = re.compile(r"^[a-zA-Z0-9_-]+$")
@@ -113,13 +116,15 @@ def _model_files(models_root: Path) -> list[str]:
 
 
 def _pipeline_result_payload(run_id: str, result: Any) -> dict[str, Any]:
-    return {
+    payload: dict[str, Any] = {
         "status": "completed",
         "run_id": run_id,
         "source": result.source_description,
         "frame_count": result.frame_count,
         "metrics": result.metrics.model_dump(mode="json"),
-        "upscale": {
+        "upscale": None
+        if result.upscale_result is None
+        else {
             "method": result.upscale_result.method.value,
             "scale_factor": result.upscale_result.scale_factor,
             "processing_time_sec": result.upscale_result.processing_time_sec,
@@ -140,8 +145,29 @@ def _pipeline_result_payload(run_id: str, result: Any) -> dict[str, Any]:
             "focus_before": result.restoration_result.focus_before.model_dump(mode="json"),
             "focus_after": result.restoration_result.focus_after.model_dump(mode="json"),
         },
+        "pre_correction": None
+        if not hasattr(result, "pre_correction_result") or result.pre_correction_result is None
+        else {
+            "applied_gamma": result.pre_correction_result.applied_gamma,
+            "white_balance_gains": result.pre_correction_result.white_balance_gains,
+            "processing_time_sec": result.pre_correction_result.processing_time_sec,
+        },
+        "fft_filter": None
+        if not hasattr(result, "fft_result") or result.fft_result is None
+        else {
+            "method": result.fft_result.method.value,
+            "processing_time_sec": result.fft_result.processing_time_sec,
+        },
+        "ai_correction": None
+        if not hasattr(result, "ai_result") or result.ai_result is None
+        else {
+            "model_type": result.ai_result.model_type.value,
+            "strength": result.ai_result.strength,
+            "processing_time_sec": result.ai_result.processing_time_sec,
+        },
         "stage_images": {stage: f"/api/results/{run_id}/image/{stage}" for stage in result.stage_image_paths},
     }
+    return payload
 
 
 def _compare_result_payload(run_id: str, report: Any) -> dict[str, Any]:
@@ -230,71 +256,146 @@ def create_app(project_root: Path | None = None, output_root: Path | None = None
             ],
         }
 
-    _camera_lock = threading.Lock()
+    cam_pool = CameraPool()
 
     @app.get("/api/camera/frame")
     async def camera_frame(camera_index: int = 0) -> StreamingResponse:
         import io
-        loop = asyncio.get_running_loop()
-
-        def _grab() -> bytes:
-            with _camera_lock:
-                cap = cv2.VideoCapture(camera_index)
-                if not cap.isOpened():
-                    raise WebcamUpscaleError("CAMERA_NOT_FOUND", f"Camera {camera_index} not found")
-                ok, frame = cap.read()
-                cap.release()
-            if not ok or frame is None:
-                raise WebcamUpscaleError("CAPTURE_FAILED", "Failed to read frame")
-            _, buf = cv2.imencode(".jpg", frame, [cv2.IMWRITE_JPEG_QUALITY, 80])
-            return buf.tobytes()
-
-        data = await loop.run_in_executor(None, _grab)
+        svc = cam_pool.get(camera_index)
+        result = svc.get_jpeg()
+        if result is None:
+            raise WebcamUpscaleError("CAPTURE_FAILED", "No frame available")
+        data, _ = result
         return StreamingResponse(io.BytesIO(data), media_type="image/jpeg")
+
+    @app.get("/api/camera/mjpeg")
+    async def camera_mjpeg(camera_index: int = 0, fps: float = 15) -> StreamingResponse:
+        svc = cam_pool.get(camera_index)
+        return StreamingResponse(
+            svc.mjpeg_generator(fps),
+            media_type="multipart/x-mixed-replace; boundary=frame",
+        )
 
     @app.get("/api/camera/capabilities")
     async def camera_capabilities(camera_index: int = 0) -> dict[str, Any]:
+        from .capture import _query_v4l2_controls, _query_v4l2_framesizes, CAMERA_CONTROL_MAP, COMMON_CONTROL_RANGES
+        from .models import CameraControlInfo
         loop = asyncio.get_running_loop()
 
         def _query() -> dict[str, Any]:
-            with _camera_lock:
-                caps = query_camera_capabilities(camera_index)
+            svc = cam_pool.get(camera_index)
+            w = max(int(svc.get_property(cv2.CAP_PROP_FRAME_WIDTH) or 640), 1)
+            h = max(int(svc.get_property(cv2.CAP_PROP_FRAME_HEIGHT) or 480), 1)
+            v4l2 = _query_v4l2_controls(f"/dev/video{camera_index}")
+            real_sizes = _query_v4l2_framesizes(f"/dev/video{camera_index}")
+            resolutions = real_sizes if real_sizes else sorted({(w, h), (640, 480)})
+            controls = []
+            for name, prop_id in CAMERA_CONTROL_MAP.items():
+                if prop_id is None:
+                    continue
+                value = svc.get_property(prop_id)
+                if value == -1:
+                    continue
+                current = int(round(value))
+                if name in v4l2:
+                    mn, mx, step, default = v4l2[name]
+                elif name in COMMON_CONTROL_RANGES:
+                    mn, mx, step = COMMON_CONTROL_RANGES[name]
+                    default = current
+                else:
+                    continue
+                controls.append(CameraControlInfo(
+                    name=name, min_value=mn, max_value=mx, step=step,
+                    default_value=max(mn, min(mx, default)),
+                    current_value=max(mn, min(mx, current)),
+                ).model_dump(mode="json"))
             return {
-                "camera_index": caps.camera_index,
-                "camera_name": caps.camera_name,
-                "resolutions": caps.supported_resolutions,
-                "controls": [c.model_dump(mode="json") for c in caps.controls],
+                "camera_index": camera_index,
+                "camera_name": f"Camera {camera_index}",
+                "resolutions": resolutions,
+                "controls": controls,
             }
 
         return await loop.run_in_executor(None, _query)
 
     @app.post("/api/camera/configure")
     async def camera_configure(request: CameraConfigureRequest) -> dict[str, Any]:
-        from .models import CameraConfig
+        from .capture import CAMERA_CONTROL_MAP
+        svc = cam_pool.get(request.camera_index)
+        applied = {}
+        res_w = request.settings.pop("resolution_width", None)
+        res_h = request.settings.pop("resolution_height", None)
+        if res_w is not None and res_h is not None:
+            svc.set_resolution(int(res_w), int(res_h))
+            applied["resolution"] = f"{res_w}x{res_h}"
+        for name, value in request.settings.items():
+                prop_id = CAMERA_CONTROL_MAP.get(name)
+                if prop_id is None:
+                    continue
+                svc.set_property(prop_id, value)
+                applied[name] = value
+        _logger.info("Camera %d configured: %s", request.camera_index, applied)
+        return {"applied": applied, "skipped": [], "clamped": {}}
+
+    @app.post("/api/camera/auto-tune")
+    async def camera_auto_tune(request: CameraConfigureRequest) -> dict[str, Any]:
+        from .capture import CAMERA_CONTROL_MAP, _query_v4l2_controls
         loop = asyncio.get_running_loop()
-        s = request.settings
-        config = CameraConfig(
-            enabled=True,
-            sharpness=s.get("sharpness"),
-            contrast=s.get("contrast"),
-            brightness=s.get("brightness"),
-            gain=s.get("gain"),
-            saturation=s.get("saturation"),
-            gamma=s.get("gamma"),
-            backlight_compensation=s.get("backlight_compensation"),
-        )
 
-        def _apply() -> tuple:
-            with _camera_lock:
-                return configure_camera(request.camera_index, config)
+        def _tune() -> dict[str, Any]:
+            svc = cam_pool.get(request.camera_index)
+            frames_bgr = []
+            for _ in range(5):
+                result = svc.get_frame_bgr()
+                if result:
+                    frames_bgr.append(result[0])
+                time.sleep(0.05)
+            if not frames_bgr:
+                raise WebcamUpscaleError("CAPTURE_FAILED", "Could not grab frames for analysis")
+            mean_brightness = float(np.mean([np.mean(cv2.cvtColor(f, cv2.COLOR_BGR2GRAY)) for f in frames_bgr]))
+            target = 120.0
+            applied = {}
+            v4l2 = _query_v4l2_controls(f"/dev/video{request.camera_index}")
+            bright_prop = CAMERA_CONTROL_MAP.get("brightness")
+            gain_prop = CAMERA_CONTROL_MAP.get("gain")
+            if bright_prop is not None:
+                info = v4l2.get("brightness")
+                mn, mx = (info[0], info[1]) if info else (0, 255)
+                current = int(svc.get_property(bright_prop))
+                if mean_brightness < target * 0.75:
+                    new_val = min(current + int((target - mean_brightness) * 0.5), mx)
+                elif mean_brightness > target * 1.25:
+                    new_val = max(current - int((mean_brightness - target) * 0.5), mn)
+                else:
+                    new_val = current
+                svc.set_property(bright_prop, new_val)
+                applied["brightness"] = new_val
+            if gain_prop is not None:
+                info = v4l2.get("gain")
+                mn, mx = (info[0], info[1]) if info else (0, 255)
+                if mean_brightness < target * 0.6:
+                    new_val = min(int(svc.get_property(gain_prop)) + 10, mx)
+                    svc.set_property(gain_prop, new_val)
+                    applied["gain"] = new_val
+            return {"applied": applied, "skipped": [], "clamped": {}}
 
-        applied, skipped, clamped = await loop.run_in_executor(None, _apply)
-        _logger.info("Camera %d configured: applied=%s skipped=%s clamped=%s", request.camera_index, applied, skipped, clamped)
-        return {"applied": applied, "skipped": skipped, "clamped": clamped}
+        return await loop.run_in_executor(None, _tune)
+
+    def _capture_via_service(config: FrameSourceConfig) -> list:
+        """Capture frames: from CameraService for cameras, from capture_frames otherwise."""
+        from .models import Frame
+        if config.type == FrameSourceType.CAMERA:
+            svc = cam_pool.get(config.camera_index)
+            rgbs = svc.grab_frames_rgb(config.max_frames, config.fps_limit)
+            if not rgbs:
+                raise WebcamUpscaleError("EMPTY_SOURCE", "Camera returned no frames")
+            return [Frame.from_array(rgb, i * 0.033, f"camera:{config.camera_index}") for i, rgb in enumerate(rgbs)]
+        return capture_frames(config)
 
     @app.post("/api/capture")
     async def capture_endpoint(config: FrameSourceConfig) -> dict[str, Any]:
-        frames = capture_frames(config)
+        loop = asyncio.get_running_loop()
+        frames = await loop.run_in_executor(None, _capture_via_service, config)
         preview_id = uuid.uuid4().hex
         preview_dir = ensure_dir(output_root / "previews")
         save_image(frames[0].pixels, preview_dir / f"{preview_id}.png")
@@ -318,7 +419,11 @@ def create_app(project_root: Path | None = None, output_root: Path | None = None
         record = app.state.runs[run_id]
         record.status = "running"
         record.output_dir = str(ensure_dir(output_root / run_id))
-        _logger.info("Pipeline %s started: mode=%s source=%s", run_id, config.mode.value, describe_source(config.source))
+        _logger.info("Pipeline %s started: mode=%s source=%s", run_id, config.mode.value if config.mode else "flexible", describe_source(config.source))
+
+        pre_frames = None
+        if config.source.type == FrameSourceType.CAMERA:
+            pre_frames = _capture_via_service(config.source)
 
         def callback(event: dict[str, Any]) -> None:
             source = event.get("source")
@@ -331,12 +436,12 @@ def create_app(project_root: Path | None = None, output_root: Path | None = None
             _append_event(record, stage, message, **{k: v for k, v in event.items() if k not in {"stage", "message"}})
 
         try:
-            result = run_pipeline(config, output_dir=record.output_dir, progress_callback=callback)
+            result = run_pipeline(config, output_dir=record.output_dir, progress_callback=callback, pre_captured_frames=pre_frames)
             payload = _pipeline_result_payload(run_id, result)
             save_json(Path(record.output_dir) / "api_result.json", payload)
             record.result = payload
             record.status = "completed"
-            _logger.info("Pipeline %s completed: mode=%s", run_id, config.mode.value)
+            _logger.info("Pipeline %s completed: mode=%s", run_id, config.mode.value if config.mode else "flexible")
             _append_event(record, "COMPLETED", "Pipeline run completed", result=payload)
         except Exception as exc:  # noqa: BLE001
             error = exc.to_dict() if isinstance(exc, WebcamUpscaleError) else {"code": "INTERNAL_ERROR", "message": str(exc), "details": {}}
@@ -447,6 +552,108 @@ def create_app(project_root: Path | None = None, output_root: Path | None = None
         min_level = getattr(logging, level.upper(), logging.DEBUG)
         entries = [e for e in log_handler.records if logging.getLevelName(e["level"]) >= min_level]
         return {"entries": list(entries)[-limit:], "total": len(entries)}
+
+    # --- Stream endpoints ---
+    stream_manager = StreamManager()
+
+    @app.post("/api/stream/start")
+    async def stream_start(config: PipelineConfig) -> dict[str, Any]:
+        loop = asyncio.get_running_loop()
+        cam_svc = None
+        if config.source.type == FrameSourceType.CAMERA:
+            cam_svc = cam_pool.get(config.source.camera_index)
+
+        def _do_start():
+            return stream_manager.start(config, camera_service=cam_svc)
+
+        stream_id = await loop.run_in_executor(None, _do_start)
+        return {"stream_id": stream_id, "status": "started"}
+
+    @app.post("/api/stream/update")
+    async def stream_update(config: PipelineConfig) -> dict[str, Any]:
+        sid = stream_manager.active_stream_id
+        if not sid:
+            raise WebcamUpscaleError("STREAM_NOT_FOUND", "No active stream")
+        stream_manager.update_config(sid, config)
+        return {"status": "updated", "stream_id": sid}
+
+    @app.post("/api/stream/stop")
+    async def stream_stop(stream_id: str) -> dict[str, Any]:
+        loop = asyncio.get_running_loop()
+        stats = await loop.run_in_executor(None, stream_manager.stop, stream_id)
+        return {
+            "status": "stopped",
+            "stream_id": stream_id,
+            "stats": {
+                "frame_number": stats.frame_number,
+                "actual_fps": stats.actual_fps,
+                "drop_count": stats.drop_count,
+            },
+        }
+
+    @app.get("/api/stream/frame")
+    async def stream_frame(stream_id: str) -> StreamingResponse:
+        loop = asyncio.get_running_loop()
+        frame, frame_num, fps = await loop.run_in_executor(
+            None, stream_manager.get_frame, stream_id
+        )
+        frame_uint8 = to_uint8(frame)
+        if frame_uint8.ndim == 3 and frame_uint8.shape[2] == 3:
+            _, jpeg_data = cv2.imencode(".jpg", cv2.cvtColor(frame_uint8, cv2.COLOR_RGB2BGR))
+        else:
+            _, jpeg_data = cv2.imencode(".jpg", frame_uint8)
+        return StreamingResponse(
+            iter([jpeg_data.tobytes()]),
+            media_type="image/jpeg",
+            headers={
+                "X-Frame-Number": str(frame_num),
+                "X-Actual-FPS": f"{fps:.1f}",
+            },
+        )
+
+    @app.get("/api/stream/mjpeg")
+    async def stream_mjpeg(stream_id: str) -> StreamingResponse:
+        def _generate():
+            last_num = -1
+            while True:
+                try:
+                    frame, frame_num, fps = stream_manager.get_frame(stream_id)
+                    if frame_num == last_num:
+                        time.sleep(0.03)
+                        continue
+                    last_num = frame_num
+                    frame_uint8 = to_uint8(frame)
+                    if frame_uint8.ndim == 3 and frame_uint8.shape[2] == 3:
+                        _, buf = cv2.imencode(".jpg", cv2.cvtColor(frame_uint8, cv2.COLOR_RGB2BGR))
+                    else:
+                        _, buf = cv2.imencode(".jpg", frame_uint8)
+                    data = buf.tobytes()
+                    yield (
+                        b"--frame\r\n"
+                        b"Content-Type: image/jpeg\r\n"
+                        b"Content-Length: " + str(len(data)).encode() + b"\r\n\r\n"
+                        + data + b"\r\n"
+                    )
+                except WebcamUpscaleError:
+                    time.sleep(0.1)
+                except Exception:
+                    break
+
+        return StreamingResponse(
+            _generate(),
+            media_type="multipart/x-mixed-replace; boundary=frame",
+        )
+
+    @app.get("/api/stream/stats")
+    async def stream_stats() -> dict[str, Any]:
+        sid = stream_manager.active_stream_id
+        if sid is None:
+            return {"active": False}
+        try:
+            _, frame_num, fps = stream_manager.get_frame(sid)
+            return {"active": True, "stream_id": sid, "frame_number": frame_num, "actual_fps": fps}
+        except WebcamUpscaleError:
+            return {"active": True, "stream_id": sid, "frame_number": 0, "actual_fps": 0.0}
 
     return app
 

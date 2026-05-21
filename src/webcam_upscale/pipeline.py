@@ -9,27 +9,36 @@ import cv2
 import numpy as np
 
 from .accumulation import accumulate_frames
-from .capture import capture_frames, configure_camera
+from .ai_correction import ai_correct_image
+from .capture import adaptive_configure_camera, capture_frames, configure_camera
 from .config import save_comparison_report, save_json, save_pipeline_config
 from .exceptions import WebcamUpscaleError
+from .fft_filter import apply_fft_filter
 from .metrics import evaluate_quality
 from .models import (
     AccumulationResult,
+    AICorrectionResult,
     ComparisonEntry,
     ComparisonReport,
     DeblurMethod,
+    FFTFilterResult,
     Frame,
+    FrameSourceType,
     MotionClass,
     PipelineConfig,
     PipelineMode,
+    PipelineStageFlags,
+    PreCorrectionResult,
     PrimaryMetric,
     PSFEstimationMethod,
     QualityMetrics,
     RestorationResult,
     UpscaleMethod,
     UpscaleResult,
+    resolve_mode_to_stages,
 )
 from .motion import analyze_motion
+from .pre_correction import pre_correct_image
 from .restoration import estimate_psf, restore_image
 from .upscale import upscale_image
 from .utils import clip_image, describe_source, ensure_dir, load_image, save_image, to_float32
@@ -39,10 +48,13 @@ ProgressCallback = Callable[[dict[str, Any]], None]
 
 @dataclass
 class PipelineExecutionResult:
-    upscale_result: UpscaleResult
+    upscale_result: UpscaleResult | None
     metrics: QualityMetrics
     accumulation_result: AccumulationResult | None
     restoration_result: RestorationResult | None
+    pre_correction_result: PreCorrectionResult | None
+    fft_result: FFTFilterResult | None
+    ai_result: AICorrectionResult | None
     stage_image_paths: dict[str, str]
     source_description: str
     frame_count: int
@@ -111,32 +123,65 @@ def _save_stage(output_dir: Path | None, stage_name: str, image: np.ndarray, sta
     stage_paths[stage_name] = str(path)
 
 
+def _resolve_stages(config: PipelineConfig) -> PipelineStageFlags:
+    if config.stages is not None:
+        return config.stages
+    assert config.mode is not None
+    return resolve_mode_to_stages(config.mode)
+
+
 def run_pipeline(
     config: PipelineConfig,
     *,
     output_dir: str | Path | None = None,
     progress_callback: ProgressCallback | None = None,
+    pre_captured_frames: list[Frame] | None = None,
 ) -> PipelineExecutionResult:
     source_description = describe_source(config.source)
     stage_paths: dict[str, str] = {}
     run_dir = ensure_dir(output_dir) if output_dir is not None else None
+    stages = _resolve_stages(config)
 
     if run_dir is not None:
         save_pipeline_config(run_dir / "config.json", config, redact_secrets=True)
 
+    # [1] Camera config
     _emit(progress_callback, "CONFIGURING_CAMERA", "Configuring live camera if requested", source=source_description)
-    if config.source.type.value == "CAMERA" and config.camera is not None and config.camera.enabled:
+    if config.source.type == FrameSourceType.CAMERA and stages.camera_config and config.camera is not None and config.camera.enabled:
+        if config.camera.adaptive:
+            adaptive_configure_camera(config.source.camera_index, config.camera)
+        else:
+            configure_camera(config.source.camera_index, config.camera)
+    elif config.source.type == FrameSourceType.CAMERA and config.camera is not None and config.camera.enabled:
         configure_camera(config.source.camera_index, config.camera)
 
+    # Capture
     _emit(progress_callback, "CAPTURING", "Capturing frames", source=source_description)
-    frames = capture_frames(config.source)
+    frames = pre_captured_frames if pre_captured_frames else capture_frames(config.source)
     _save_stage(run_dir, "original", frames[0].pixels, stage_paths)
 
     accumulation_result: AccumulationResult | None = None
     restoration_result: RestorationResult | None = None
+    pre_correction_result: PreCorrectionResult | None = None
+    fft_result: FFTFilterResult | None = None
+    ai_result: AICorrectionResult | None = None
     current_image = to_float32(frames[0].pixels)
 
-    if config.mode not in {PipelineMode.BASELINE, PipelineMode.SHADER_ONLY, PipelineMode.NEURAL_ONLY}:
+    # [2] Pre-correction
+    if stages.pre_correction and config.pre_correction is not None and config.pre_correction.enabled:
+        _emit(progress_callback, "PRE_CORRECTING", "Applying software pre-correction")
+        corrected_frames: list[Frame] = []
+        last_pc: PreCorrectionResult | None = None
+        for frame in frames:
+            last_pc = pre_correct_image(to_float32(frame.pixels), config.pre_correction)
+            corrected_frames.append(Frame.from_array(last_pc.image, frame.timestamp, frame.source_id))
+        pre_correction_result = last_pc
+        frames = corrected_frames
+        current_image = to_float32(frames[0].pixels)
+        _save_stage(run_dir, "pre_corrected", current_image, stage_paths)
+
+    # [3]+[4] Motion analysis + Accumulation
+    if stages.accumulation and stages.motion_analysis:
         reference = frames[0]
         accepted: list[tuple[Frame, np.ndarray | None, tuple[float, float] | None]] = []
         smallest_roi: tuple[int, int, int, int] | None = None
@@ -194,7 +239,8 @@ def run_pipeline(
         current_image = accumulation_result.image
         _save_stage(run_dir, "accumulated", current_image, stage_paths)
 
-    if config.mode in {PipelineMode.DEBLUR_UPSCALE, PipelineMode.FFT_UPSCALE, PipelineMode.FULL_RESTORE} and config.restoration is not None and config.restoration.enabled:
+    # [5] DeBlur
+    if stages.deblur and config.restoration is not None and config.restoration.enabled:
         _emit(progress_callback, "RESTORING", "Running restoration stage")
         psf = None
         if config.restoration.deblur_method in {DeblurMethod.WIENER, DeblurMethod.RICHARDSON_LUCY}:
@@ -212,53 +258,75 @@ def run_pipeline(
         current_image = restoration_result.image
         _save_stage(run_dir, "restored", current_image, stage_paths)
 
-    _emit(progress_callback, "UPSCALING", "Upscaling image")
-    if config.mode == PipelineMode.MFSR:
-        if accumulation_result is None:
-            raise WebcamUpscaleError("OFFSETS_REQUIRED", "MFSR mode requires subpixel accumulation")
-        desired_height = frames[0].height * config.upscale.scale_factor
-        desired_width = frames[0].width * config.upscale.scale_factor
-        final_image = accumulation_result.image
-        if final_image.shape[0] != desired_height or final_image.shape[1] != desired_width:
-            final_image = cv2.resize(final_image, (desired_width, desired_height), interpolation=cv2.INTER_CUBIC)
-        upscale_result = UpscaleResult(
-            image=clip_image(final_image),
-            scale_factor=config.upscale.scale_factor,
-            method=UpscaleMethod.MFSR,
-            processing_time_sec=0.0,
-        )
-    elif config.mode == PipelineMode.MFSR_NEURAL:
-        if accumulation_result is None:
-            raise WebcamUpscaleError("OFFSETS_REQUIRED", "MFSR_NEURAL requires subpixel accumulation")
-        desired_height = frames[0].height * config.upscale.scale_factor
-        desired_width = frames[0].width * config.upscale.scale_factor
-        neural_scale = max(2, config.upscale.scale_factor // 2)
-        adjusted_upscale = config.upscale.model_copy(update={"scale_factor": neural_scale})
-        adjusted_result = upscale_image(current_image, adjusted_upscale)
-        final_image = adjusted_result.image
-        processing_time = adjusted_result.processing_time_sec
-        if final_image.shape[0] != desired_height or final_image.shape[1] != desired_width:
-            final_image = cv2.resize(final_image, (desired_width, desired_height), interpolation=cv2.INTER_CUBIC)
-        upscale_result = UpscaleResult(
-            image=clip_image(final_image),
-            scale_factor=config.upscale.scale_factor,
-            method=config.upscale.method,
-            processing_time_sec=processing_time,
-        )
-    else:
-        upscale_result = upscale_image(current_image, config.upscale)
-    _save_stage(run_dir, "upscaled", upscale_result.image, stage_paths)
+    # [6] Upscale
+    upscale_result: UpscaleResult | None = None
+    is_mfsr = config.mode == PipelineMode.MFSR or (config.upscale is not None and config.upscale.method == UpscaleMethod.MFSR)
+    is_mfsr_neural = config.mode == PipelineMode.MFSR_NEURAL
+    if stages.upscale and config.upscale is not None:
+        _emit(progress_callback, "UPSCALING", "Upscaling image")
+        if is_mfsr:
+            if accumulation_result is None:
+                raise WebcamUpscaleError("OFFSETS_REQUIRED", "MFSR mode requires subpixel accumulation")
+            desired_height = frames[0].height * config.upscale.scale_factor
+            desired_width = frames[0].width * config.upscale.scale_factor
+            final_image = accumulation_result.image
+            if final_image.shape[0] != desired_height or final_image.shape[1] != desired_width:
+                final_image = cv2.resize(final_image, (desired_width, desired_height), interpolation=cv2.INTER_CUBIC)
+            upscale_result = UpscaleResult(
+                image=clip_image(final_image),
+                scale_factor=config.upscale.scale_factor,
+                method=UpscaleMethod.MFSR,
+                processing_time_sec=0.0,
+            )
+        elif is_mfsr_neural:
+            if accumulation_result is None:
+                raise WebcamUpscaleError("OFFSETS_REQUIRED", "MFSR_NEURAL requires subpixel accumulation")
+            desired_height = frames[0].height * config.upscale.scale_factor
+            desired_width = frames[0].width * config.upscale.scale_factor
+            neural_scale = max(2, config.upscale.scale_factor // 2)
+            adjusted_upscale = config.upscale.model_copy(update={"scale_factor": neural_scale})
+            adjusted_result = upscale_image(current_image, adjusted_upscale)
+            final_image = adjusted_result.image
+            processing_time = adjusted_result.processing_time_sec
+            if final_image.shape[0] != desired_height or final_image.shape[1] != desired_width:
+                final_image = cv2.resize(final_image, (desired_width, desired_height), interpolation=cv2.INTER_CUBIC)
+            upscale_result = UpscaleResult(
+                image=clip_image(final_image),
+                scale_factor=config.upscale.scale_factor,
+                method=config.upscale.method,
+                processing_time_sec=processing_time,
+            )
+        else:
+            upscale_result = upscale_image(current_image, config.upscale)
+        current_image = upscale_result.image
+        _save_stage(run_dir, "upscaled", current_image, stage_paths)
 
+    # [7] FFT filter (post-upscale)
+    if stages.fft_filter and config.fft_filter is not None and config.fft_filter.enabled:
+        _emit(progress_callback, "FFT_FILTERING", "Applying post-upscale FFT filter")
+        fft_result = apply_fft_filter(current_image, config.fft_filter)
+        current_image = fft_result.image
+        _save_stage(run_dir, "fft_filtered", current_image, stage_paths)
+
+    # [8] AI correction
+    if stages.ai_correction and config.ai_correction is not None and config.ai_correction.enabled:
+        _emit(progress_callback, "AI_CORRECTING", "Applying AI correction")
+        ai_result = ai_correct_image(current_image, config.ai_correction)
+        current_image = ai_result.image
+        _save_stage(run_dir, "ai_corrected", current_image, stage_paths)
+
+    # Evaluate
     _emit(progress_callback, "EVALUATING", "Evaluating quality metrics")
     reference_image = load_image(config.reference_image_path) if config.reference_image_path else None
-    metrics = evaluate_quality(upscale_result.image, reference_image)
+    metrics = evaluate_quality(current_image, reference_image)
 
+    mode_label = config.mode.value if config.mode else "flexible"
     summary = {
         "source": source_description,
         "frame_count": len(frames),
         "metrics": metrics.model_dump(mode="json"),
         "stage_images": stage_paths,
-        "mode": config.mode.value,
+        "mode": mode_label,
     }
     if run_dir is not None:
         save_json(run_dir / "run_summary.json", summary)
@@ -269,6 +337,9 @@ def run_pipeline(
         metrics=metrics,
         accumulation_result=accumulation_result,
         restoration_result=restoration_result,
+        pre_correction_result=pre_correction_result,
+        fft_result=fft_result,
+        ai_result=ai_result,
         stage_image_paths=stage_paths,
         source_description=source_description,
         frame_count=len(frames),
@@ -297,13 +368,16 @@ def compare_modes(
     failures: list[dict[str, str]] = []
 
     for mode_config in modes:
-        mode_dir = ensure_dir(root / mode_config.mode.value.lower())
+        mode_label = mode_config.mode.value if mode_config.mode else "flexible"
+        mode_dir = ensure_dir(root / mode_label.lower())
         started = time.perf_counter()
         try:
             result = run_pipeline(mode_config, output_dir=mode_dir, progress_callback=progress_callback)
-            output_path = result.stage_image_paths.get("upscaled")
+            output_path = result.stage_image_paths.get("upscaled") or result.stage_image_paths.get("ai_corrected") or result.stage_image_paths.get("fft_filtered") or result.stage_image_paths.get("original")
             if not output_path:
-                raise WebcamUpscaleError("OUTPUT_DIR_ERROR", "Upscaled image was not saved")
+                raise WebcamUpscaleError("OUTPUT_DIR_ERROR", "No output image was saved")
+            if mode_config.mode is None:
+                continue
             entries.append(
                 ComparisonEntry(
                     mode=mode_config.mode,
@@ -313,7 +387,7 @@ def compare_modes(
                 )
             )
         except WebcamUpscaleError as exc:
-            failures.append({"mode": mode_config.mode.value, "error": exc.code, "message": str(exc)})
+            failures.append({"mode": mode_label, "error": exc.code, "message": str(exc)})
 
     if len(entries) < 2:
         raise WebcamUpscaleError("TOO_FEW_MODES", "Fewer than two modes completed successfully")

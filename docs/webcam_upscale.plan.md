@@ -3,7 +3,7 @@
 > **Code:** PL_WUS
 > **Status:** in-progress
 > **Created:** 2026-05-20
-> **Updated:** 2026-05-21 (v1.12 — video stream, adaptive camera, pre-correction, FFT filter, AI correction, flexible stages)
+> **Updated:** 2026-05-21 (v1.13 — phases 13-21 implemented, CameraService, chroma-aware accumulation, ROLLING_SUBPIXEL, hot-update)
 >
 > **Concept:** [C_WUS](./webcam_upscale.concept.md)
 > **Specification:** [SP_WUS](./webcam_upscale.sp.md)
@@ -100,15 +100,15 @@ WebcamUpscale/
 - [backlog] Phase 10 — GPU optimization & model management (see [C_PO](./pipeline_optimization.concept.md))
 - [backlog] Phase 11 — Batch processing & export
 - [x] Phase 12 — Shader-compatible backends & modes
-- [ ] Phase 13 — New data models (PreCorrection, FFTFilter, AICorrection, StageFlags, Stream)
-- [ ] Phase 14 — Software Pre-Correction module
-- [ ] Phase 15 — Adaptive Camera Configuration
-- [ ] Phase 16 — Post-upscale FFT Filter module
-- [ ] Phase 17 — AI Correction module
-- [ ] Phase 18 — Flexible pipeline stages & updated orchestration
-- [ ] Phase 19 — Video Stream Mode
-- [ ] Phase 20 — API updates (new stages, stream endpoints)
-- [ ] Phase 21 — Frontend: pipeline-ordered UI panels
+- [x] Phase 13 — New data models (PreCorrection, FFTFilter, AICorrection, StageFlags, Stream)
+- [x] Phase 14 — Software Pre-Correction module
+- [x] Phase 15 — Adaptive Camera Configuration
+- [x] Phase 16 — Post-upscale FFT Filter module
+- [x] Phase 17 — AI Correction module
+- [x] Phase 18 — Flexible pipeline stages & updated orchestration
+- [x] Phase 19 — Video Stream Mode
+- [x] Phase 20 — API updates (new stages, stream endpoints)
+- [x] Phase 21 — Frontend: pipeline-ordered UI panels
 
 ## Phases
 
@@ -614,75 +614,74 @@ Notes:
 - New `stages`-based calls route through the same run_pipeline() function
 - Add timing per-stage to result for diagnostics
 
-### Phase 19 — Video Stream Mode (`streaming.py`) [TODO]
+### Phase 19 — Video Stream Mode (`streaming.py`, `camera_service.py`) [DONE]
 
 **Depends on:** Phase 18
 **Implements:** [SP_WUS_02_16](./webcam_upscale.sp.md#SP_WUS_02_16) StartStream, [SP_WUS_02_17](./webcam_upscale.sp.md#SP_WUS_02_17) StopStream, [SP_WUS_02_18](./webcam_upscale.sp.md#SP_WUS_02_18) GetStreamFrame
 
-What to implement:
+What was implemented:
 | Entity | Module | Purpose |
 |--------|--------|---------|
-| CaptureThread | streaming.py | Producer: continuous frame capture into bounded queue |
-| ProcessingThread | streaming.py | Consumer: per-frame pipeline processing |
-| RollingAccumulator | streaming.py | Incremental accumulation (EMA / rolling mean / rolling weighted) |
+| CameraService | camera_service.py | Dedicated capture thread per camera, single owner of cv2.VideoCapture, thread-safe frame/JPEG distribution |
+| CameraPool | camera_service.py | Manages CameraService instances per camera index, auto-start with warmup |
+| CaptureThread | streaming.py | Producer: reads from CameraService (local) or own VideoCapture (IP camera) into bounded queue |
+| ProcessingThread | streaming.py | Consumer: per-frame stage processing with hot-updatable config |
+| RollingAccumulator | streaming.py | Chroma-aware incremental accumulation (EMA / rolling mean / rolling weighted / rolling subpixel) |
 | OutputDoubleBuffer | streaming.py | Front/back buffer with atomic swap |
-| StreamManager | streaming.py | Start/stop/get_frame API, stats collection |
+| StreamManager | streaming.py | Start/stop/update_config/get_frame API, stats collection |
 
 Notes:
-- `threading.Thread` for capture and processing (daemon threads)
-- `queue.Queue(maxsize=K)` for bounded input queue; drop-oldest on overflow
-- EMA: `result = alpha * new + (1 - alpha) * result` — no window storage needed
-- Rolling mean: maintain running sum + oldest frame reference
-- Double buffer: `threading.Lock` for swap, lock-free read of front buffer
-- Stats: actual_fps (moving average over 30 frames), frame_number, drop count
-- CaptureThread: reuse existing `capture_frames()` logic in a loop
-- ProcessingThread: call `run_pipeline()` stages per frame (using PipelineStageFlags)
-- Adaptive camera re-adaptation: timer in capture thread calls ConfigureCamera periodically
+- CameraService owns the camera: all endpoints (MJPEG preview, capabilities, configure, auto-tune, pipeline capture, streaming) read frames from it — no V4L2 device contention
+- RollingAccumulator uses chroma-aware denoising: RGB → YCrCb, luma α, chroma α×0.25 (4× stronger smoothing)
+- ROLLING_SUBPIXEL: maintains deque of N frames, per-frame phaseCorrelate + Lanczos4 HR grid fusion → 2× output resolution
+- Hot-updatable config: `StreamManager.update_config()` changes stages/params mid-stream without restart
+- V4L2 real control ranges and frame sizes queried via `v4l2-ctl`
 
-### Phase 20 — API updates (`api.py`) [TODO]
+### Phase 20 — API updates (`api.py`) [DONE]
 
 **Depends on:** Phase 18, Phase 19
 **Implements:** API endpoints for new stages and video stream
 
-What to implement:
-- `POST /stream/start` — StartStream, returns stream_id
-- `POST /stream/stop` — StopStream, returns final stats
-- `GET /stream/frame` — GetStreamFrame, returns JPEG frame + stats header
-- `GET /stream/stats` — Current stream diagnostics (fps, tier, drops)
-- Update `POST /run` — accept `stages` field alongside legacy `mode`
-- Update `POST /run` — return fft_result, ai_result in response
-- New config endpoints for pre-correction, FFT filter, AI correction parameters
-- SSE events for stream status changes
+What was implemented:
+- `POST /api/stream/start` — StartStream via CameraService, returns stream_id
+- `POST /api/stream/update` — Hot-update stream config (stages, params) without restart
+- `POST /api/stream/stop` — StopStream, returns final stats
+- `GET /api/stream/frame` — GetStreamFrame, returns JPEG frame + stats headers
+- `GET /api/stream/mjpeg` — Continuous MJPEG of processed frames
+- `GET /api/stream/stats` — Current stream diagnostics (fps, frame_number, active)
+- `GET /api/camera/mjpeg` — Continuous MJPEG raw camera preview via CameraService
+- `POST /api/camera/auto-tune` — Adaptive brightness/gain from frame analysis
+- `GET /api/camera/capabilities` — Real V4L2 control ranges and frame sizes
+- Update `POST /api/pipeline/run` — pre_captured_frames from CameraService for camera sources
+- Update result payload — pre_correction, fft_filter, ai_correction fields
 
 Notes:
-- Stream frame endpoint: MJPEG-style streaming response or polling with base64
-- Stream stats: JSON with actual_fps, frame_number, drop_count, active stages
-- Config endpoints follow existing patterns (GET/POST per stage)
+- Camera resolution change restarts CameraService capture thread (set_resolution)
+- Pipeline run for camera: frames captured via CameraService, no device contention
 
-### Phase 21 — Frontend: pipeline-ordered UI panels (`static/`) [TODO]
+### Phase 21 — Frontend: pipeline-ordered UI panels (`static/`) [DONE]
 
 **Depends on:** Phase 20
 **Implements:** UI layout matching pipeline stage order
 
-What to implement:
-- Reorganize settings panels in pipeline stage order [1]→[8]
-- Each panel: collapsible, with enable/disable toggle
-- [1] Camera Config panel: existing + adaptive mode toggle, target brightness slider
-- [2] Pre-Correction panel: gamma, WB, auto-levels toggles; exposure comp slider
-- [3] Motion Analysis panel: existing (threshold, method)
-- [4] Accumulation panel: existing (strategy, frame count)
-- [5] DeBlur panel: existing (method, PSF, iterations)
-- [6] Upscale panel: existing (method, scale, shader options)
-- [7] FFT Filter panel: method selector, frequency params
-- [8] AI Correction panel: model type, strength slider
-- Stream controls: Start/Stop button, live preview area, fps indicator
-- Preset selector: Quick enhance, Temporal, Full pipeline, AI-focused, Custom
-
-Notes:
-- Reuse existing panel components, reorganize order
-- Stream preview: `<img>` tag polling /stream/frame or MJPEG stream
-- localStorage persistence for stage enable/disable state
-- Mode selector: "Batch" / "Stream" toggle, shows/hides relevant controls
+What was implemented:
+- Two-column layout: left = settings (320px), right = processed output + metrics
+- Pipeline type toggle: "Flexible Stages" (default) / "Legacy Mode"
+- Pipeline-ordered panels [1]→[8], each with enable/disable checkbox:
+  - [1] Camera Settings: resolution selector (real V4L2 framesizes), control sliders (real V4L2 ranges), Reset Defaults, Auto Tune
+  - [2] Pre-Correction: gamma, WB, auto-levels toggles; exposure EV slider
+  - [3] Motion Analysis: method, threshold (with enable toggle)
+  - [4] Accumulation: stream strategy selector (EMA/Rolling Mean/Weighted/Subpixel), EMA α slider, window size; batch options collapsed
+  - [5] DeBlur: method, FFT legacy, model path
+  - [6] Upscale: method (MFSR filtered out in flexible mode), scale, shader runtime
+  - [7] FFT Filter: method, boost factor
+  - [8] AI Correction: model type, strength slider
+- Stream panel: target FPS, start/stop buttons
+- Live MJPEG preview from CameraService (no polling)
+- "Run Pipeline" for camera: starts processed MJPEG stream in right column; toggles to "Stop"
+- Reconnects to active server stream on page reload
+- All settings hot-update the active stream via /api/stream/update (200ms debounce)
+- localStorage persistence for all settings and checkboxes
 
 ## Backlog
 
@@ -696,6 +695,8 @@ Items deferred from the current implementation cycle:
 - **Custom PSF calibration UI:** Інтерактивне визначення PSF через тестовий паттерн
 - **Docker packaging:** Containerization для відтворюваного розгортання
 - **Broader shader runtime support:** richer diagnostics, shader pack loading/versioning, and runtime/provider metadata beyond the current built-in OpenGL/Vulkan passes
+- **GPU texture buffer accumulation:** При GPU-обробці зберігати rolling window кадрів як GPU текстури замість CPU numpy arrays. Subpixel fusion, phaseCorrelate, warpAffine виконувати як compute shader dispatches без readback на CPU. Потребує Level 2 GPU optimization (shader_runtime з Texture Pool)
+- **Dark frame noise calibration:** Зйомка серії кадрів при закритому об'єктиві (dark frames) для побудови карти фіксованого шуму матриці (hot/dead pixels, fixed-pattern noise). Віднімання dark frame від кожного вхідного кадру як перший етап перед Pre-Correction. Калібрування через UI: кнопка «Calibrate Dark Frame» → захоплення N кадрів → усереднення → збереження як профіль камери. Автозастосування при наступних сесіях
 
 ## Changelog
 
@@ -713,3 +714,4 @@ Items deferred from the current implementation cycle:
 | 2026-05-20 | v1.10 — Security hardening (path traversal, XSS, unbounded state, async SSE), luma-chroma separation for restoration and shader upscalers, compact two-column UI with live camera preview, dynamic camera settings sliders, mode-aware parameter filtering, localStorage persistence, diagnostic logging API, Wiener FFT padding fix |
 | 2026-05-20 | v1.11 — 5 subpixel fusion strategies (Mean/Median/Geometric/Max-of-min/IBP), Lanczos4 interpolation, pre-clip per frame, SubpixelFusion enum + UI selector |
 | 2026-05-21 | v1.12 — Added phases 13-21 for C_WUS v1.9 / SP_WUS v1.12: new data models (PreCorrection, FFTFilter, AICorrection, StageFlags, Stream), 4 new processing modules, flexible stage orchestration, video stream mode with rolling accumulation, API stream endpoints, pipeline-ordered UI. Removed "Real-time preview" from backlog (now Phase 19). Linked GPU optimization backlog to C_PO concept |
+| 2026-05-21 | v1.13 — Implemented phases 13-21. CameraService architecture (camera_service.py): dedicated capture thread per camera, all consumers read from shared service. Streaming: chroma-aware RollingAccumulator (YCrCb, chroma 4× stronger smoothing), ROLLING_SUBPIXEL strategy (2× SR), hot-updatable config. API: /stream/update, /stream/mjpeg, /camera/mjpeg, /camera/auto-tune, V4L2 real ranges/framesizes. Frontend: live MJPEG preview, processed video output, pipeline-ordered stage panels with enable/disable toggles, per-stage hot-update. Backlog: GPU texture buffer accumulation, dark frame noise calibration |

@@ -132,6 +132,29 @@ class BlurType(str, Enum):
     UNKNOWN = "UNKNOWN"
 
 
+# [SP_WUS_01_28] StreamAccumulationStrategy
+class StreamAccumulationStrategy(str, Enum):
+    EMA = "EMA"
+    ROLLING_MEAN = "ROLLING_MEAN"
+    ROLLING_WEIGHTED = "ROLLING_WEIGHTED"
+    ROLLING_SUBPIXEL = "ROLLING_SUBPIXEL"
+
+
+# [SP_WUS_01_25] AICorrectionModelType
+class AICorrectionModelType(str, Enum):
+    GENERAL_ENHANCE = "GENERAL_ENHANCE"
+    DENOISE = "DENOISE"
+    FACE_RESTORE = "FACE_RESTORE"
+    ARTIFACT_REMOVE = "ARTIFACT_REMOVE"
+
+
+# [SP_WUS_01_23] FFTFilterMethod — without NONE (enabled flag controls skip)
+class FFTFilterMethod(str, Enum):
+    HIGH_BOOST = "HIGH_BOOST"
+    HOMOMORPHIC = "HOMOMORPHIC"
+    BANDPASS = "BANDPASS"
+
+
 class PipelineMode(str, Enum):
     BASELINE = "BASELINE"
     SHADER_ONLY = "SHADER_ONLY"
@@ -591,7 +614,12 @@ class FrameSourceConfig(ModelBase):
 
 
 class CameraConfig(ModelBase):
+    # [SP_WUS_01_16] Camera configuration with fixed and adaptive modes
     enabled: bool = True
+    adaptive: bool = False
+    target_brightness: int = 120
+    adaptation_interval_sec: float = 5.0
+    brightness_change_threshold: float = 0.15
     sharpness: int | None = 1
     contrast: int | None = None
     brightness: int | None = None
@@ -609,6 +637,12 @@ class CameraConfig(ModelBase):
             raise ValueError("resolution_width must be > 0")
         if self.resolution_height is not None and self.resolution_height <= 0:
             raise ValueError("resolution_height must be > 0")
+        if not 40 <= self.target_brightness <= 220:
+            raise ValueError("target_brightness must be between 40 and 220")
+        if self.adaptation_interval_sec < 1.0:
+            raise ValueError("adaptation_interval_sec must be >= 1.0")
+        if not 0.0 < self.brightness_change_threshold < 1.0:
+            raise ValueError("brightness_change_threshold must be in (0.0, 1.0)")
         return self
 
 
@@ -687,17 +721,184 @@ class ComparisonReport(ModelBase):
         return self
 
 
+# [SP_WUS_01_21] PreCorrectionConfig — software pre-correction stage [2]
+class PreCorrectionConfig(ModelBase):
+    enabled: bool = False
+    gamma_correction: bool = True
+    gamma_target: float = 1.0
+    white_balance: bool = True
+    auto_levels: bool = False
+    levels_clip_percent: float = 0.5
+    exposure_compensation: float = 0.0
+
+    @model_validator(mode="after")
+    def validate_pre_correction(self) -> "PreCorrectionConfig":
+        if not 0.1 <= self.gamma_target <= 5.0:
+            raise ValueError("gamma_target must be in [0.1, 5.0]")
+        if not 0.0 < self.levels_clip_percent < 5.0:
+            raise ValueError("levels_clip_percent must be in (0.0, 5.0)")
+        if not -2.0 <= self.exposure_compensation <= 2.0:
+            raise ValueError("exposure_compensation must be in [-2.0, 2.0]")
+        return self
+
+
+# [SP_WUS_01_22] PreCorrectionResult
+class PreCorrectionResult(ModelBase):
+    image: np.ndarray
+    applied_gamma: float | None = None
+    white_balance_gains: tuple[float, float, float] | None = None
+    processing_time_sec: float
+
+    @field_validator("image", mode="before")
+    @classmethod
+    def validate_image(cls, value: Any) -> np.ndarray:
+        return np.clip(np.asarray(value).astype(np.float32), 0.0, 1.0)
+
+    @model_validator(mode="after")
+    def validate_result(self) -> "PreCorrectionResult":
+        if self.processing_time_sec < 0:
+            raise ValueError("processing_time_sec must be >= 0")
+        if self.applied_gamma is not None and self.applied_gamma <= 0:
+            raise ValueError("applied_gamma must be > 0")
+        return self
+
+
+# [SP_WUS_01_23] FFTFilterConfig — post-upscale FFT filtering stage [7]
+class FFTFilterConfig(ModelBase):
+    enabled: bool = False
+    method: FFTFilterMethod = FFTFilterMethod.HIGH_BOOST
+    high_boost_factor: float = 1.5
+    homomorphic_gamma_l: float = 0.5
+    homomorphic_gamma_h: float = 2.0
+    bandpass_low_cutoff: float = 0.05
+    bandpass_high_cutoff: float = 0.8
+
+    @model_validator(mode="after")
+    def validate_fft_filter(self) -> "FFTFilterConfig":
+        if self.high_boost_factor <= 1.0:
+            raise ValueError("high_boost_factor must be > 1.0")
+        if not 0.0 < self.homomorphic_gamma_l < self.homomorphic_gamma_h:
+            raise ValueError("homomorphic gamma values must satisfy 0 < gamma_l < gamma_h")
+        if not 0.0 < self.bandpass_low_cutoff < self.bandpass_high_cutoff < 1.0:
+            raise ValueError("bandpass cutoffs must satisfy 0 < low < high < 1")
+        return self
+
+
+# [SP_WUS_01_24] FFTFilterResult
+class FFTFilterResult(ModelBase):
+    image: np.ndarray
+    method: FFTFilterMethod
+    processing_time_sec: float
+
+    @field_validator("image", mode="before")
+    @classmethod
+    def validate_image(cls, value: Any) -> np.ndarray:
+        return np.clip(np.asarray(value).astype(np.float32), 0.0, 1.0)
+
+    @model_validator(mode="after")
+    def validate_result(self) -> "FFTFilterResult":
+        if self.processing_time_sec < 0:
+            raise ValueError("processing_time_sec must be >= 0")
+        return self
+
+
+# [SP_WUS_01_25] AICorrectionConfig — neural post-correction stage [8]
+class AICorrectionConfig(ModelBase):
+    enabled: bool = False
+    model_type: AICorrectionModelType = AICorrectionModelType.GENERAL_ENHANCE
+    model_path: str | None = None
+    strength: float = 0.8
+    device: DeviceType = DeviceType.CPU
+
+    @model_validator(mode="after")
+    def validate_ai_correction(self) -> "AICorrectionConfig":
+        if not 0.0 <= self.strength <= 1.0:
+            raise ValueError("strength must be in [0.0, 1.0]")
+        if self.enabled and not self.model_path:
+            raise ValueError("model_path is required when enabled")
+        if self.enabled and self.model_path and not Path(self.model_path).exists():
+            raise ValueError("model_path must exist")
+        return self
+
+
+# [SP_WUS_01_26] AICorrectionResult
+class AICorrectionResult(ModelBase):
+    image: np.ndarray
+    model_type: AICorrectionModelType
+    strength: float
+    processing_time_sec: float
+
+    @field_validator("image", mode="before")
+    @classmethod
+    def validate_image(cls, value: Any) -> np.ndarray:
+        return np.clip(np.asarray(value).astype(np.float32), 0.0, 1.0)
+
+    @model_validator(mode="after")
+    def validate_result(self) -> "AICorrectionResult":
+        if not 0.0 <= self.strength <= 1.0:
+            raise ValueError("strength must be in [0.0, 1.0]")
+        if self.processing_time_sec < 0:
+            raise ValueError("processing_time_sec must be >= 0")
+        return self
+
+
+# [SP_WUS_01_27] PipelineStageFlags — flexible pipeline stage enable/disable
+class PipelineStageFlags(ModelBase):
+    camera_config: bool = False
+    pre_correction: bool = False
+    motion_analysis: bool = True
+    accumulation: bool = True
+    deblur: bool = False
+    upscale: bool = True
+    fft_filter: bool = False
+    ai_correction: bool = False
+
+    @model_validator(mode="after")
+    def validate_stage_flags(self) -> "PipelineStageFlags":
+        if self.accumulation and not self.motion_analysis:
+            self.motion_analysis = True
+        return self
+
+
+# [SP_WUS_01_28] StreamConfig — video stream mode configuration
+class StreamConfig(ModelBase):
+    enabled: bool = False
+    accumulation_window: int = 6
+    accumulation_strategy: StreamAccumulationStrategy = StreamAccumulationStrategy.EMA
+    ema_alpha: float = 0.3
+    input_queue_capacity: int = 3
+    target_fps: float = 15.0
+
+    @model_validator(mode="after")
+    def validate_stream_config(self) -> "StreamConfig":
+        if not 2 <= self.accumulation_window <= 30:
+            raise ValueError("accumulation_window must be between 2 and 30")
+        if not 0.0 < self.ema_alpha < 1.0:
+            raise ValueError("ema_alpha must be in (0.0, 1.0)")
+        if not 1 <= self.input_queue_capacity <= 10:
+            raise ValueError("input_queue_capacity must be between 1 and 10")
+        if self.target_fps < 5.0:
+            raise ValueError("target_fps must be >= 5.0")
+        return self
+
+
 class PipelineConfig(ModelBase):
-    mode: PipelineMode
+    # [SP_WUS_01_14] Dual mechanism: legacy mode XOR flexible stages
+    mode: PipelineMode | None = None
+    stages: PipelineStageFlags | None = None
     source: FrameSourceConfig
+    stream: StreamConfig | None = None
     camera: CameraConfig | None = None
+    pre_correction: PreCorrectionConfig | None = None
     motion_threshold: float | None = None
     motion_method: MotionMethod = MotionMethod.MAE
     min_overlap_ratio: float = 0.5
     static_pixel_threshold: float = 0.05
     accumulation: AccumulationConfig | None = None
     restoration: RestorationConfig | None = None
-    upscale: UpscaleConfig
+    upscale: UpscaleConfig | None = None
+    fft_filter: FFTFilterConfig | None = None
+    ai_correction: AICorrectionConfig | None = None
     reference_image_path: str | None = None
 
     @model_validator(mode="after")
@@ -713,13 +914,32 @@ class PipelineConfig(ModelBase):
         if self.reference_image_path is not None and not Path(self.reference_image_path).exists():
             raise ValueError("reference_image_path must exist")
 
+        has_mode = self.mode is not None
+        has_stages = self.stages is not None
+        if has_mode == has_stages:
+            raise ValueError("exactly one of mode or stages must be set (XOR)")
+
+        if has_mode:
+            self._validate_legacy_mode()
+        else:
+            self._validate_flexible_stages()
+
+        if self.stream is not None and self.stream.enabled:
+            if self.source.type not in (FrameSourceType.CAMERA, FrameSourceType.IP_CAMERA):
+                raise ValueError("stream mode requires CAMERA or IP_CAMERA source")
+
+        return self
+
+    def _validate_legacy_mode(self) -> None:
+        assert self.mode is not None
+        if self.upscale is None:
+            raise ValueError("upscale config is required for legacy mode")
+
         needs_accumulation = self.mode in ACCUMULATION_PIPELINE_MODES
         needs_restoration = self.mode in RESTORATION_PIPELINE_MODES
 
         if needs_accumulation and self.accumulation is None:
             raise ValueError("accumulation config is required for this mode")
-        if self.mode in SINGLE_FRAME_PIPELINE_MODES and self.accumulation is not None:
-            pass
         if self.mode in {PipelineMode.MFSR, PipelineMode.MFSR_NEURAL} and self.accumulation is not None:
             if self.accumulation.strategy != AccumulationStrategy.SUBPIXEL:
                 raise ValueError("MFSR modes require SUBPIXEL accumulation")
@@ -747,4 +967,43 @@ class PipelineConfig(ModelBase):
                 raise ValueError("selected mode requires a neural upscale method")
         if self.mode == PipelineMode.MFSR and self.upscale.method != UpscaleMethod.MFSR:
             raise ValueError("MFSR mode requires UpscaleMethod.MFSR")
-        return self
+
+    def _validate_flexible_stages(self) -> None:
+        assert self.stages is not None
+        if self.stages.accumulation:
+            if self.accumulation is None:
+                raise ValueError("accumulation config required when stages.accumulation is enabled")
+        if self.stages.deblur:
+            if self.restoration is None or not self.restoration.enabled or self.restoration.deblur_method == DeblurMethod.NONE:
+                raise ValueError("restoration config with deblur_method != NONE required when stages.deblur is enabled")
+        if self.stages.upscale:
+            if self.upscale is None:
+                raise ValueError("upscale config required when stages.upscale is enabled")
+        if self.stages.fft_filter:
+            if self.fft_filter is None or not self.fft_filter.enabled:
+                raise ValueError("fft_filter config with enabled=true required when stages.fft_filter is enabled")
+        if self.stages.ai_correction:
+            if self.ai_correction is None or not self.ai_correction.enabled:
+                raise ValueError("ai_correction config with enabled=true required when stages.ai_correction is enabled")
+        if self.stages.pre_correction:
+            if self.pre_correction is None or not self.pre_correction.enabled:
+                raise ValueError("pre_correction config with enabled=true required when stages.pre_correction is enabled")
+        if self.stages.camera_config:
+            if self.source.type != FrameSourceType.CAMERA:
+                pass  # camera_config ignored for non-CAMERA sources
+
+
+def resolve_mode_to_stages(mode: PipelineMode) -> PipelineStageFlags:
+    """Convert legacy PipelineMode to equivalent PipelineStageFlags."""
+    needs_accumulation = mode in ACCUMULATION_PIPELINE_MODES
+    needs_restoration = mode in RESTORATION_PIPELINE_MODES
+    return PipelineStageFlags(
+        camera_config=False,
+        pre_correction=False,
+        motion_analysis=needs_accumulation,
+        accumulation=needs_accumulation,
+        deblur=needs_restoration,
+        upscale=mode != PipelineMode.MFSR,
+        fft_filter=False,
+        ai_correction=False,
+    )

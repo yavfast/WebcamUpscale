@@ -24,13 +24,6 @@
       <section class="panel">
         <h3>Live Preview</h3>
         <img id="livePreview" alt="Camera preview" />
-        <div class="preview-controls">
-          <label class="inline">
-            <input id="liveEnabled" type="checkbox" checked />
-            <span>Auto (1s)</span>
-          </label>
-          <button class="secondary small" id="refreshPreviewBtn" type="button">Refresh</button>
-        </div>
       </section>
 
       <details class="panel" open>
@@ -47,70 +40,163 @@
         <label class="source-field" data-source="IP_CAMERA"><span>URL</span><input id="streamUrl" type="text" placeholder="rtsp://user:pass@host/stream" /></label>
         <label class="source-field" data-source="FILE"><span>File</span><select id="filePath"></select></label>
         <label class="source-field" data-source="DIRECTORY"><span>Dir</span><select id="directoryPath"></select></label>
-        <div class="row3">
-          <label><span>Frames</span><input id="maxFrames" type="number" min="1" max="1000" value="8" /></label>
+        <div class="row2">
           <label><span>FPS</span><input id="fpsLimit" type="number" min="0" step="0.1" placeholder="auto" /></label>
           <label><span>Timeout</span><input id="timeoutSec" type="number" min="1" step="0.5" value="10" /></label>
         </div>
       </details>
 
       <details class="panel" id="cameraSettingsPanel">
-        <summary><h3>Camera Settings</h3></summary>
+        <summary><h3>[1] Camera Settings</h3></summary>
+        <label><span>Resolution</span><select id="cameraResolution"></select></label>
         <div id="cameraControls"><span class="muted">Select a camera to load controls</span></div>
-        <button class="secondary small" id="resetCameraBtn" type="button">Reset to Defaults</button>
+        <div class="row2">
+          <button class="secondary small" id="resetCameraBtn" type="button">Reset Defaults</button>
+          <button class="secondary small" id="autoCameraBtn" type="button">Auto Tune</button>
+        </div>
       </details>
 
       <details class="panel" open>
         <summary><h3>Pipeline</h3></summary>
-        <label><span>Mode</span><select id="mode"></select></label>
+        <label><span>Config</span>
+          <select id="pipelineType">
+            <option value="stages">Flexible Stages</option>
+            <option value="mode">Legacy Mode</option>
+          </select>
+        </label>
+        <label id="modeLabel"><span>Mode</span><select id="mode"></select></label>
+      </details>
+
+      <details class="panel stage-panel" data-stage="2" open>
+        <summary><h3>[2] Pre-Correction</h3></summary>
+        <label class="inline"><input id="preCorrectEnabled" type="checkbox" /><span>Enable</span></label>
+        <label class="inline"><input id="preCorrectGamma" type="checkbox" checked /><span>Auto Gamma</span></label>
+        <label class="inline"><input id="preCorrectWB" type="checkbox" checked /><span>White Balance</span></label>
+        <label class="inline"><input id="preCorrectLevels" type="checkbox" /><span>Auto Levels</span></label>
+        <label><span>Exposure EV</span><input id="exposureComp" type="range" min="-2" max="2" step="0.1" value="0" /><output id="exposureVal">0</output></label>
+      </details>
+
+      <details class="panel stage-panel" data-stage="3">
+        <summary><h3>[3] Motion Analysis</h3></summary>
+        <label class="inline"><input id="motionEnabled" type="checkbox" checked /><span>Enable</span></label>
         <div class="row2">
-          <label><span>Scale</span>
-            <select id="scaleFactor"><option value="2">2x</option><option value="4" selected>4x</option></select>
-          </label>
-          <label><span>Upscale</span><select id="upscaleMethod"></select></label>
-        </div>
-        <label><span>Shader Runtime</span><select id="shaderRuntime"></select></label>
-        <label class="inline"><input id="allowShaderFallback" type="checkbox" checked /><span>Allow Shader Fallback</span></label>
-        <div class="row2">
-          <label><span>Motion</span><select id="motionMethod"><option value="MAE">MAE</option><option value="SSIM">SSIM</option></select></label>
+          <label><span>Method</span><select id="motionMethod"><option value="MAE">MAE</option><option value="SSIM">SSIM</option></select></label>
           <label><span>Threshold</span><input id="motionThreshold" type="number" step="0.01" value="0.02" /></label>
         </div>
         <div class="row2">
           <label><span>Static px</span><input id="staticPixelThreshold" type="number" step="0.01" value="0.05" /></label>
           <label><span>Overlap</span><input id="minOverlapRatio" type="number" min="0.1" max="1" step="0.05" value="0.5" /></label>
         </div>
-        <div class="row2">
-          <label><span>Accumulation</span>
-            <select id="accumulationStrategy"><option>MEAN</option><option>MEDIAN</option><option>WEIGHTED</option><option>SUBPIXEL</option></select>
-          </label>
-          <label><span>Noise Est.</span>
-            <select id="noiseEstimation"><option>NONE</option><option>MAD</option><option>STD</option></select>
-          </label>
-        </div>
-        <label><span>Subpixel Fusion</span>
-          <select id="subpixelFusion"><option>MEAN</option><option>MEDIAN</option><option>GEOMETRIC</option><option>MAX_OF_MIN</option><option>IBP</option></select>
+      </details>
+
+      <details class="panel stage-panel" data-stage="4">
+        <summary><h3>[4] Accumulation</h3></summary>
+        <label class="inline"><input id="accumulationEnabled" type="checkbox" checked /><span>Enable</span></label>
+        <label><span>Strategy</span>
+          <select id="streamStrategy">
+            <option value="EMA">EMA (exponential moving average)</option>
+            <option value="ROLLING_MEAN">Rolling Mean (window average)</option>
+            <option value="ROLLING_WEIGHTED">Rolling Weighted (newer = heavier)</option>
+            <option value="ROLLING_SUBPIXEL">Rolling Subpixel (SR fusion, 2x output)</option>
+          </select>
         </label>
-        <label><span>DeBlur</span>
+        <div class="row2">
+          <label><span>EMA &alpha;</span><input id="streamAlpha" type="range" min="0.01" max="0.99" step="0.01" value="0.1" /><output id="streamAlphaVal">0.1</output></label>
+          <label><span>Window</span><input id="streamWindow" type="number" min="2" max="30" value="6" /></label>
+        </div>
+        <details class="batch-accum-opts">
+          <summary><span class="muted">Batch mode options</span></summary>
+          <div class="row2">
+            <label><span>Batch Strategy</span>
+              <select id="accumulationStrategy"><option>MEAN</option><option>MEDIAN</option><option>WEIGHTED</option><option>SUBPIXEL</option></select>
+            </label>
+            <label><span>Noise Est.</span>
+              <select id="noiseEstimation"><option>NONE</option><option>MAD</option><option>STD</option></select>
+            </label>
+          </div>
+          <label><span>Subpixel Fusion</span>
+            <select id="subpixelFusion"><option>MEAN</option><option>MEDIAN</option><option>GEOMETRIC</option><option>MAX_OF_MIN</option><option>IBP</option></select>
+          </label>
+          <label><span>Frames</span><input id="maxFrames" type="number" min="1" max="1000" value="8" /></label>
+        </details>
+      </details>
+
+      <details class="panel stage-panel" data-stage="5">
+        <summary><h3>[5] DeBlur</h3></summary>
+        <label><span>Method</span>
           <select id="deblurMethod"><option>NONE</option><option>WIENER</option><option>RICHARDSON_LUCY</option><option>BLIND</option><option>NAFNET</option><option>RESTORMER</option></select>
         </label>
-        <label><span>FFT</span>
+        <label><span>FFT Legacy</span>
           <select id="fftEnhance"><option>NONE</option><option>HIGH_BOOST</option><option>HOMOMORPHIC</option><option>BANDPASS</option></select>
         </label>
+        <label><span>DeBlur Model</span><select id="deblurModelPath"></select></label>
+      </details>
+
+      <details class="panel stage-panel" data-stage="6" open>
+        <summary><h3>[6] Upscale</h3></summary>
+        <label class="inline"><input id="upscaleEnabled" type="checkbox" checked /><span>Enable</span></label>
         <div class="row2">
-          <label><span>Upscale Model</span><select id="upscaleModelPath"></select></label>
-          <label><span>DeBlur Model</span><select id="deblurModelPath"></select></label>
+          <label><span>Scale</span>
+            <select id="scaleFactor"><option value="2">2x</option><option value="4" selected>4x</option></select>
+          </label>
+          <label><span>Method</span><select id="upscaleMethod"></select></label>
+        </div>
+        <label><span>Shader Runtime</span><select id="shaderRuntime"></select></label>
+        <label class="inline"><input id="allowShaderFallback" type="checkbox" checked /><span>Allow Shader Fallback</span></label>
+        <label><span>Upscale Model</span><select id="upscaleModelPath"></select></label>
+      </details>
+
+      <details class="panel stage-panel" data-stage="7">
+        <summary><h3>[7] FFT Filter</h3></summary>
+        <label class="inline"><input id="fftFilterEnabled" type="checkbox" /><span>Enable</span></label>
+        <label><span>Method</span>
+          <select id="fftFilterMethod"><option>HIGH_BOOST</option><option>HOMOMORPHIC</option><option>BANDPASS</option></select>
+        </label>
+        <label><span>Boost Factor</span><input id="fftBoostFactor" type="number" step="0.1" min="1.1" value="1.5" /></label>
+      </details>
+
+      <details class="panel stage-panel" data-stage="8">
+        <summary><h3>[8] AI Correction</h3></summary>
+        <label class="inline"><input id="aiCorrectionEnabled" type="checkbox" /><span>Enable</span></label>
+        <label><span>Model Type</span>
+          <select id="aiModelType"><option>GENERAL_ENHANCE</option><option>DENOISE</option><option>FACE_RESTORE</option><option>ARTIFACT_REMOVE</option></select>
+        </label>
+        <label><span>Strength</span><input id="aiStrength" type="range" min="0" max="1" step="0.05" value="0.8" /><output id="aiStrengthVal">0.8</output></label>
+      </details>
+
+      <details class="panel" id="streamPanel">
+        <summary><h3>Stream</h3></summary>
+        <label class="inline"><input id="streamEnabled" type="checkbox" /><span>Video Stream Mode</span></label>
+        <label><span>Target FPS</span><input id="streamTargetFps" type="number" min="5" step="1" value="15" /></label>
+        <div class="row2">
+          <button id="streamStartBtn" type="button">Start Stream</button>
+          <button class="secondary" id="streamStopBtn" type="button" disabled>Stop</button>
+        </div>
+        <div id="streamPreview" class="stream-preview" style="display:none">
+          <img id="streamFrame" alt="Stream frame" />
+          <span id="streamFps" class="muted">-- fps</span>
         </div>
       </details>
     </aside>
 
     <section class="right-col">
       <div class="panel results-panel">
-        <h3>Results <span class="muted" id="resultSummary"></span></h3>
-        <div class="stage-grid">
+        <h3>Processed Output <span class="muted" id="resultSummary"></span></h3>
+        <div id="processedVideoContainer" class="processed-video" style="display:none">
+          <img id="processedVideo" alt="Processed video stream" />
+          <div class="processed-overlay">
+            <span id="processedFps" class="fps-badge">-- fps</span>
+            <button class="secondary small" id="stopProcessingBtn" type="button">Stop</button>
+          </div>
+        </div>
+        <div class="stage-grid" id="stageGrid">
           <figure><img id="imageOriginal" alt="Original" /><figcaption>Original</figcaption></figure>
+          <figure><img id="imagePreCorrected" alt="Pre-Corrected" /><figcaption>Pre-Corrected</figcaption></figure>
           <figure><img id="imageAccumulated" alt="Accumulated" /><figcaption>Accumulated</figcaption></figure>
           <figure><img id="imageRestored" alt="Restored" /><figcaption>Restored</figcaption></figure>
           <figure><img id="imageUpscaled" alt="Upscaled" /><figcaption>Upscaled</figcaption></figure>
+          <figure><img id="imageFftFiltered" alt="FFT Filtered" /><figcaption>FFT Filtered</figcaption></figure>
+          <figure><img id="imageAiCorrected" alt="AI Corrected" /><figcaption>AI Corrected</figcaption></figure>
         </div>
       </div>
 
