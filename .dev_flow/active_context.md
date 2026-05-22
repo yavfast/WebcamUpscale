@@ -8,6 +8,7 @@ only lists what is active and what has recently completed.
 
 | Task | Phase | Status | Contributors | Updated |
 |------|-------|--------|--------------|---------|
+| [task_C_SND](tasks/task_C_SND.md) — Sensor Noise Detection & Removal | plan | in-progress | claude-session | 2026-05-22 |
 | [task_C_PO](tasks/task_C_PO.md) — Pipeline Processing Optimization | implement | in-progress | claude-session | 2026-05-21 |
 
 ## Recently Completed
