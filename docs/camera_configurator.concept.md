@@ -3,7 +3,7 @@
 > **Code:** C_CAM
 > **Status:** active
 > **Created:** 2026-05-22
-> **Updated:** 2026-05-22 (v1.2 — added SceneAnalysis as pipeline artifact for downstream stages)
+> **Updated:** 2026-05-22 (v1.3 — histogram-adaptive algorithms, real-time histogram UI, command queue architecture)
 > **Author:** Claude (concept phase)
 > **Owner:** yavfast
 > **Complexity:** medium
@@ -111,37 +111,40 @@ V4L2 saturation = chroma gain. Значення залежить від діап
 
 ## 4. Mechanisms  {#C_CAM_04}
 
-### 4.1. Core Algorithm — Exposure/Gain/Contrast  {#C_CAM_04_01}
+### 4.1. Histogram-Adaptive Brightness/Gain/Contrast  {#C_CAM_04_01}
 
-**Адаптивні параметри (змінюються під умови):**
+Замість фіксованого target brightness, алгоритм використовує **гістограму
+яскравості** для визначення оптимальних параметрів. Це працює коректно
+незалежно від конкретної камери та її defaults.
+
+**Пропорційний контролер з histogram feedback:**
 
 ```
-Capture initial frames (5-10)
+Capture frame → compute histogram percentiles (p5, p50, p95)
         │
         ▼
-Analyze histogram + mean brightness
+Compute errors from histogram targets:
+  shadow_err  = (15 - p5) / 255    ← тіні не повинні бути обрізані
+  highlight_err = (240 - p95) / 255  ← світлі не повинні кліпнути
+  median_err  = (128 - p50) / 255   ← медіана по центру діапазону
+  brightness_error = 0.4 * shadow_err + 0.4 * highlight_err + 0.2 * median_err
         │
-  ┌─────┴──────────────┐──────────────────────┐
-  │ Dark scene         │ Normal scene          │ Bright / overexposed
-  │ (mean < 40)        │ (40 ≤ mean ≤ 200)    │ (mean > 200)
-  ▼                    ▼                       ▼
-Increase exposure    Neutral exposure        Decrease exposure
-Moderate gain        Minimal gain (→ 0)      Minimal gain
-Lower contrast       Neutral contrast        Lower contrast
-  │                    │                       │
-  └────────────────────┴───────────────────────┘
-                       │
-                       ▼
-              Apply via V4L2/OpenCV API
+        ▼
+Apply proportional step to current hw value:
+  max_step = range / 5 (обмеження кроку — не більше 20% діапазону)
+  step = clamp(0.5 * error * range, -max_step, +max_step)
+  new_value = clamp(current + step, min, max)
 ```
 
-- **Exposure** — підбирається для цільової середньої яскравості (target: ~120 для 8-bit).
-  Якщо камера підтримує auto-exposure — може використовуватись як відправна точка
-  з подальшою fine-tune корекцією.
-- **Gain** — мінімальний за можливості. Підвищується лише коли exposure на максимумі,
-  а сцена залишається темною.
-- **Contrast** — знижений для збереження динамічного діапазону.
-  Підвищення контрасту виконується програмно на етапі FFT або Pre-Correction.
+- **Brightness (black level)** — пропорційний контролер від `brightness_error`.
+  Коригує hw brightness щоб досягти p5≈15, p95≈240, p50≈128.
+- **Gain** — мінімальний за можливості. Підвищується пропорційно лише коли
+  p95 < 100 (зображення дійсно темне). Зменшується до мінімуму при нормальній
+  яскравості. Не залежить від camera defaults.
+- **Contrast** — пропорційний контролер від `dynamic_range`. Target DR ≈ 0.6
+  (гістограма покриває ~60% діапазону 0..255). При DR < 0.6 — підвищити
+  контраст, при DR > 0.6 — знизити.
+- **Sharpness** — завжди мінімум (фіксований, не адаптивний) [C_CAM_01_02].
 
 ### 4.2. Adaptive Gamma Correction  {#C_CAM_04_02}
 
@@ -180,32 +183,16 @@ of Brightness" (Babakhani & Zaeri, 2015).
 Saturation (chroma gain) визначає інтенсивність кольорів. Надмірна насиченість
 створює кольорові артефакти при SR; недостатня — втрачає кольорову інформацію.
 
-**Алгоритм аналізу колориметрії:**
+**Алгоритм:** пропорційний контролер до target colorfulness ≈ 40 (Hasler-Süsstrunk).
+Не залежить від camera defaults (дешеві камери часто мають некоректні defaults).
 
 ```
-Convert sample frames to Lab color space
-Compute colorfulness metric:
-    C = sqrt(σ²_a + σ²_b) + 0.3 * sqrt(μ²_a + μ²_b)
-    де σ_a, σ_b — стандартні відхилення каналів a, b
-       μ_a, μ_b — середні значення каналів a, b
-        │
-  ┌─────┴──────────────────┐──────────────────────┐
-  │ Low colorfulness       │ Normal colorfulness   │ High colorfulness
-  │ (C < 15)               │ (15 ≤ C ≤ 60)        │ (C > 60)
-  ▼                        ▼                       ▼
-Keep default saturation    Keep default saturation  Reduce saturation to
-(або +5..10% від default — (без змін)              85..95% від default
- розкрити кольори у                                 (уникнути oversaturation
- тьмяних сценах)                                    артефактів у SR)
-```
+Compute colorfulness: C = sqrt(σ²_a + σ²_b) + 0.3 * sqrt(μ²_a + μ²_b)
+Target: C_target ≈ 40 (перцептуально природний рівень)
 
-**Формула:**
-```
-sat_default = camera default saturation
-IF C > 60:   sat = round(sat_default * 0.90)
-ELIF C < 15: sat = round(sat_default * 1.05)
-ELSE:        sat = sat_default
-sat = clamp(sat, camera.min, camera.max)
+color_error = (C_target - C) / C_target
+saturation_step = clamp(0.5 * color_error * range, -max_step, +max_step)
+new_saturation = clamp(current + step, min, max)
 ```
 
 Метрика Colorfulness базується на Hasler & Süsstrunk (2003) "Measuring
@@ -315,36 +302,71 @@ SceneAnalysis виконується на 5–10 sample frames (не на кож
 
 ### 4.8. Adaptive Pipeline — Summary  {#C_CAM_04_08}
 
-Повний цикл Camera Configurator:
+Повний цикл Camera Configurator (виконується в capture loop thread CameraService):
 
 ```
-1. Capture 5-10 sample frames
-2. Analyze scene (ALWAYS — regardless of adaptive mode):
-   a) Mean brightness → L_mean
-   b) Colorfulness metric → C
-   c) Center/border brightness ratio → R
-   d) Histogram percentiles → p1, p5, p50, p95, p99
-   e) Dynamic range → DR
-   f) Estimated noise level → σ_noise
-   g) Color cast → (a_mean, b_mean)
-   → Package into SceneAnalysis
-3. IF adaptive mode:
-   Compute adjusted parameters:
-   - exposure/gain/brightness  ← L_mean vs target  [4.1]
-   - contrast                  ← L_mean zones      [4.1]
-   - gamma                    ← adaptive formula   [4.2]
-   - saturation               ← colorfulness C     [4.3]
-   - white_balance             ← AWB або estimate  [4.4]
-   - backlight_compensation   ← ratio R            [4.5]
-   Apply all via V4L2/OpenCV API (clamp to camera ranges)
-4. RETURN SceneAnalysis + applied parameters
-5. In video stream mode: re-evaluate every N seconds or on >15% brightness change
+Capture loop thread (кожен кадр):
+  1. Process command queue (manual parameter changes from UI)
+  2. cap.read() → frame
+  3. Compute histograms (brightness + saturation) for UI visualization
+  4. IF auto-tune enabled AND interval elapsed (≥300ms):
+     a) Analyze scene → SceneAnalysis (brightness, colorfulness, DR, percentiles, noise, color_cast)
+     b) Compute proportional corrections:
+        - brightness  ← histogram: p5→15, p95→240, p50→128   [4.1]
+        - gain        ← p95 < 100 → raise; else → lower      [4.1]
+        - gamma       ← adaptive formula від p50              [4.2]
+        - saturation  ← colorfulness → target C≈40            [4.3]
+        - contrast    ← dynamic_range → target DR≈0.6         [4.1]
+        - backlight   ← center/border ratio                   [4.5]
+        - sharpness   ← always minimum                        [C_CAM_01_02]
+     c) Apply all via cap.set() (in same thread — thread-safe)
+     d) Update cached state for API
 ```
 
-**Порядок застосування (adaptive mode):** sharpness (фіксований) → gamma →
-white_balance → exposure/gain/brightness → contrast → saturation →
-backlight_compensation. Gamma і WB застосовуються першими, бо вони впливають
-на результат аналізу інших параметрів.
+**Thread-safety:** всі `cap.set()` і `cap.read()` відбуваються в одному потоці
+(capture loop CameraService). Manual changes з UI йдуть через command queue.
+Жодних блокуючих операцій в API handlers.
+
+**Convergence:** пропорційний контролер з обмеженням кроку (max 20% діапазону
+за ітерацію). Типова конвергенція: 3–5 ітерацій (1–2 секунди).
+
+### 4.9. Real-Time Histogram Visualization  {#C_CAM_04_09}
+
+UI відображає гістограми яскравості та насиченості в реальному часі для
+візуального контролю якості зображення з камери.
+
+**Layout:**
+
+```
+┌─────────── Original ───────────┐  ┌────────── Corrected ──────────┐
+│ [Brightness hist] [Saturation] │  │ [Brightness hist] [Saturation]│
+└────────────────────────────────┘  └────────────────────────────────┘
+```
+
+**Гістограма яскравості** (brightness, 256 bins):
+- Горизонтальна вісь: значення пікселів 0 (чорний) → 255 (білий)
+- Вертикальна вісь: кількість пікселів з цим значенням
+- Gradient fill: яскравий зверху → темний знизу
+- Горизонтальна сітка для оцінки амплітуди
+
+**Percentile маркери** (пунктирні вертикальні лінії):
+- **p5 (синя)** — 5-й перцентиль. Показує нижню межу тіней.
+  Target: p5 ≈ 15. Якщо p5 < 15 → тіні обрізані (shadow clipping).
+- **p50 (зелена)** — медіана. Показує "центр мас" зображення.
+  Target: p50 ≈ 128. Якщо зміщена вліво → зображення темне, вправо → світле.
+- **p95 (червона)** — 95-й перцентиль. Показує верхню межу світлих ділянок.
+  Target: p95 ≈ 240. Якщо p95 > 240 → highlights кліпнуті (overexposure).
+
+**Гістограма насиченості** (saturation, HSV S channel, 256 bins):
+- Горизонтальна вісь: насиченість 0 (сірий) → 255 (максимально насичений)
+- Показує розподіл кольорової інтенсивності
+- Перші ж percentile маркери — для швидкої оцінки colorfulness
+
+**Оновлення:** кожні ~600ms з `/api/camera/histograms` (server обчислює в
+capture loop через `cv2.calcHist`, non-blocking). Corrected histograms
+обчислюються client-side з pipeline result image.
+
+**HiDPI:** canvas масштабується через `devicePixelRatio` для чіткості на Retina.
 
 ## 5. Integration Points  {#C_CAM_05}
 
@@ -397,6 +419,7 @@ Camera Configurator [1]                    Pre-Correction [2]
 
 | Date | Change |
 |------|--------|
+| 2026-05-22 | v1.3 — Updated: 4.1 rewritten to histogram-adaptive proportional controller (p5/p50/p95 targets instead of fixed brightness=120); 4.3 rewritten to colorfulness-target (C≈40) instead of default-relative; 4.8 updated to command-queue architecture in CameraService capture loop; Added: 4.9 Real-Time Histogram Visualization — UI layout, percentile markers (p5 blue, p50 green, p95 red), gradient fill, HiDPI, saturation histogram |
 | 2026-05-22 | v1.2 — Added: SceneAnalysis as pipeline artifact (4.7) — always-collected metrics forwarded to downstream stages (Pre-Correction, SND); Added histogram_percentiles, dynamic_range, estimated_noise_level, color_cast to analysis; Added AnalyzeScene contract; Updated data flow diagram |
 | 2026-05-22 | v1.1 — Added: Parameter Reference table (Section 2) with V4L2 semantics, UVC ranges, defaults; Adaptive algorithms for gamma (4.2), saturation (4.3), white balance (4.4), backlight compensation (4.5); Adaptive pipeline summary (4.8); Updated Design Constraints for gamma/saturation/hue |
 | 2026-05-22 | v1.0 — Extracted from [C_WUS](./webcam_upscale.concept.md) as standalone stage document |

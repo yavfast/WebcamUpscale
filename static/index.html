@@ -52,7 +52,7 @@
         <div id="cameraControls"><span class="muted">Select a camera to load controls</span></div>
         <div class="row2">
           <button class="secondary small" id="resetCameraBtn" type="button">Reset Defaults</button>
-          <button class="secondary small" id="autoCameraBtn" type="button">Auto Tune</button>
+          <label class="inline"><input type="checkbox" id="autoTuneCheckbox" /><span>Auto Tune</span></label>
         </div>
       </details>
 
@@ -180,6 +180,25 @@
     </aside>
 
     <section class="right-col">
+      <div class="panel histogram-panel">
+        <h3>Histograms</h3>
+        <div class="histogram-grid">
+          <div class="histogram-group">
+            <span class="histogram-label">Original</span>
+            <div class="histogram-pair">
+              <div class="histogram-cell"><canvas id="histBrightnessOrig" width="128" height="160"></canvas><span class="histogram-sub">Brightness</span></div>
+              <div class="histogram-cell"><canvas id="histSaturationOrig" width="128" height="160"></canvas><span class="histogram-sub">Saturation</span></div>
+            </div>
+          </div>
+          <div class="histogram-group">
+            <span class="histogram-label">Corrected</span>
+            <div class="histogram-pair">
+              <div class="histogram-cell"><canvas id="histBrightnessCorrected" width="128" height="160"></canvas><span class="histogram-sub">Brightness</span></div>
+              <div class="histogram-cell"><canvas id="histSaturationCorrected" width="128" height="160"></canvas><span class="histogram-sub">Saturation</span></div>
+            </div>
+          </div>
+        </div>
+      </div>
       <div class="panel results-panel">
         <h3>Processed Output <span class="muted" id="resultSummary"></span></h3>
         <div id="processedVideoContainer" class="processed-video" style="display:none">

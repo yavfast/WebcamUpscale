@@ -1,7 +1,7 @@
 # Implementation Plan: Adaptive Camera Configuration  {#PL_CAM}
 
 > **Code:** PL_CAM
-> **Status:** in-progress
+> **Status:** completed
 > **Created:** 2026-05-22
 > **Updated:** 2026-05-22 (v1.2 — added SceneAnalysis phase, reordered phases)
 >
@@ -34,10 +34,10 @@
 ## Progress
 
 - [x] Phase 1 — Basic Adaptive Camera (exposure/gain/brightness)
-- [ ] Phase 2 — SceneAnalysis Model + AnalyzeScene Contract
-- [ ] Phase 3 — Frame Analysis Helpers (colorfulness, backlight ratio, histogram, noise, color cast)
-- [ ] Phase 4 — Adaptive Parameter Algorithms (gamma, saturation, WB, backlight)
-- [ ] Phase 5 — Unified Adaptive Pipeline Integration
+- [x] Phase 2 — SceneAnalysis Model + AnalyzeScene Contract
+- [x] Phase 3 — Frame Analysis Helpers (colorfulness, backlight ratio, histogram, noise, color cast)
+- [x] Phase 4 — Adaptive Parameter Algorithms (gamma, saturation, WB, backlight)
+- [x] Phase 5 — Unified Adaptive Pipeline Integration
 
 ## Phases
 
@@ -55,7 +55,7 @@ Existing code location: `src/webcam_upscale/capture.py:201-248`
 
 ---
 
-### Phase 2 — SceneAnalysis Model (`models.py`) [TODO]
+### Phase 2 — SceneAnalysis Model (`models.py`) [DONE]
 
 **Depends on:** Phase 1 (existing CameraConfig, CameraControlInfo models)
 **Implements:** [SP_CAM_01_04](./camera_configurator.sp.md#SP_CAM_01_04) SceneAnalysis data structure
@@ -80,7 +80,7 @@ Notes:
 
 ---
 
-### Phase 3 — Frame Analysis Helpers (`capture.py`) [TODO]
+### Phase 3 — Frame Analysis Helpers (`capture.py`) [DONE]
 
 **Depends on:** Phase 2
 **Implements:** [SP_CAM_02_03](./camera_configurator.sp.md#SP_CAM_02_03) AnalyzeScene contract, [C_CAM_04_07](./camera_configurator.concept.md#C_CAM_04_07) scene analysis
@@ -155,7 +155,7 @@ C_PO compliance:
 
 ---
 
-### Phase 4 — Adaptive Parameter Algorithms (`capture.py`) [TODO]
+### Phase 4 — Adaptive Parameter Algorithms (`capture.py`) [DONE]
 
 **Depends on:** Phase 3
 **Implements:** [C_CAM_04_02](./camera_configurator.concept.md#C_CAM_04_02) adaptive gamma, [C_CAM_04_03](./camera_configurator.concept.md#C_CAM_04_03) adaptive saturation, [C_CAM_04_04](./camera_configurator.concept.md#C_CAM_04_04) white balance, [C_CAM_04_05](./camera_configurator.concept.md#C_CAM_04_05) adaptive backlight
@@ -211,7 +211,7 @@ Notes:
 
 ---
 
-### Phase 5 — Unified Adaptive Pipeline (`capture.py`) [TODO]
+### Phase 5 — Unified Adaptive Pipeline (`capture.py`) [DONE]
 
 **Depends on:** Phases 3, 4
 **Implements:** [C_CAM_04_08](./camera_configurator.concept.md#C_CAM_04_08) full adaptive pipeline, [SP_CAM_02_02](./camera_configurator.sp.md#SP_CAM_02_02) ConfigureCamera (complete adaptive mode)
@@ -318,6 +318,7 @@ Changes to existing code:
 
 | Date | Change |
 |------|--------|
+| 2026-05-22 | v1.3 — All 5 phases DONE. Implementation: histogram-adaptive algorithms (not fixed targets), command queue in CameraService, real-time histogram UI with p5/p50/p95 percentile markers, camera discovery via v4l2-ctl, atexit camera cleanup |
 | 2026-05-22 | v1.2 — Added Phase 2 (SceneAnalysis model); Renumbered phases 2→3, 3→4, 4→5; Phase 3 now includes full scene analysis (histogram, noise, color cast) beyond just colorfulness/backlight; Phase 5 always collects SceneAnalysis, returns it to callers for downstream use |
 | 2026-05-22 | v1.1 — Added phases for frame analysis helpers, adaptive parameter algorithms, unified pipeline integration. Concept ref: [C_CAM_04_02]–[C_CAM_04_08] |
 | 2026-05-22 | v1.0 — Extracted from [PL_WUS](./webcam_upscale.plan.md) as standalone stage plan |

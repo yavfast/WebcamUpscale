@@ -147,9 +147,10 @@ def run_pipeline(
 
     # [1] Camera config
     _emit(progress_callback, "CONFIGURING_CAMERA", "Configuring live camera if requested", source=source_description)
+    scene_analysis = None
     if config.source.type == FrameSourceType.CAMERA and stages.camera_config and config.camera is not None and config.camera.enabled:
         if config.camera.adaptive:
-            adaptive_configure_camera(config.source.camera_index, config.camera)
+            _, _, _, scene_analysis = adaptive_configure_camera(config.source.camera_index, config.camera)
         else:
             configure_camera(config.source.camera_index, config.camera)
     elif config.source.type == FrameSourceType.CAMERA and config.camera is not None and config.camera.enabled:

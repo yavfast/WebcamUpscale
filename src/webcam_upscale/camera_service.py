@@ -7,9 +7,11 @@ read frames from this service instead of opening the device directly.
 from __future__ import annotations
 
 import logging
+import queue
 import threading
 import time
 from collections.abc import Generator
+from typing import Any
 
 import cv2
 import numpy as np
@@ -20,7 +22,12 @@ _JPEG_QUALITY = [cv2.IMWRITE_JPEG_QUALITY, 75]
 
 
 class CameraService:
-    """Thread-safe camera frame provider. One instance per camera index."""
+    """Thread-safe camera frame provider. One instance per camera index.
+
+    All property changes go through a command queue processed in the capture
+    loop thread — this avoids race conditions with cv2.VideoCapture which
+    is not thread-safe.
+    """
 
     def __init__(self, camera_index: int) -> None:
         self.camera_index = camera_index
@@ -35,6 +42,14 @@ class CameraService:
         self._timestamps: list[float] = []
         self._requested_width: int | None = None
         self._requested_height: int | None = None
+        self._cmd_queue: queue.Queue[tuple[int, float]] = queue.Queue()
+        self._autotune_enabled = False
+        self._autotune_state: dict[str, Any] = {"scene": None, "applied": {}, "adjusted": False}
+        self._autotune_last_tick = 0.0
+        self._autotune_interval = 0.3
+        self._histograms: dict[str, Any] = {}
+        self._histogram_last_tick = 0.0
+        self._histogram_interval = 0.5
 
     @property
     def is_running(self) -> bool:
@@ -55,6 +70,130 @@ class CameraService:
             self._thread.join(timeout=5)
             self._thread = None
 
+    def _process_cmd_queue(self, cap: cv2.VideoCapture) -> None:
+        while not self._cmd_queue.empty():
+            try:
+                prop_id, value = self._cmd_queue.get_nowait()
+                cap.set(prop_id, value)
+            except queue.Empty:
+                break
+
+    def _run_autotune_tick(self, cap: cv2.VideoCapture, frame_bgr: np.ndarray) -> None:
+        from .capture import (
+            CAMERA_CONTROL_MAP, _query_v4l2_controls, COMMON_CONTROL_RANGES,
+            analyze_scene, _compute_adaptive_gamma, _compute_adaptive_backlight,
+        )
+        from .models import CameraControlInfo, Frame
+
+        frame_rgb = cv2.cvtColor(frame_bgr, cv2.COLOR_BGR2RGB)
+        sample = [Frame.from_array(frame_rgb, 0.0, f"camera:{self.camera_index}")]
+        scene = analyze_scene(sample)
+        if scene is None:
+            return
+
+        v4l2 = _query_v4l2_controls(f"/dev/video{self.camera_index}")
+        applied: dict[str, int] = {}
+
+        def _ctrl(name: str) -> CameraControlInfo | None:
+            prop_id = CAMERA_CONTROL_MAP.get(name)
+            if prop_id is None:
+                return None
+            value = cap.get(prop_id)
+            if value == -1:
+                return None
+            cur = int(round(value))
+            if name in v4l2:
+                mn, mx, step, default = v4l2[name]
+            elif name in COMMON_CONTROL_RANGES:
+                mn, mx, step = COMMON_CONTROL_RANGES[name]
+                default = cur
+            else:
+                return None
+            return CameraControlInfo(
+                name=name, min_value=mn, max_value=mx, step=step,
+                default_value=max(mn, min(mx, default)),
+                current_value=max(mn, min(mx, cur)))
+
+        def _set(name: str, value: int) -> None:
+            prop_id = CAMERA_CONTROL_MAP.get(name)
+            ctrl = _ctrl(name)
+            if prop_id is not None and ctrl is not None:
+                value = max(ctrl.min_value, min(ctrl.max_value, value))
+                cap.set(prop_id, value)
+                applied[name] = value
+
+        def _pstep(ctrl: CameraControlInfo, error: float) -> int:
+            rng = ctrl.max_value - ctrl.min_value
+            if rng <= 0:
+                return ctrl.current_value
+            max_step = max(1, rng // 5)
+            raw = round(0.5 * error * rng)
+            step = max(-max_step, min(max_step, raw))
+            return max(ctrl.min_value, min(ctrl.max_value, ctrl.current_value + step))
+
+        _, p5, p50, p95, _ = scene.histogram_percentiles
+
+        # Brightness: histogram-adaptive — target well-exposed image
+        # Goal: p5 ≈ 15 (shadows not crushed), p95 ≈ 240 (highlights not clipped)
+        brc = _ctrl("brightness")
+        if brc:
+            shadow_err = (15.0 - p5) / 255.0
+            highlight_err = (240.0 - p95) / 255.0
+            median_err = (128.0 - p50) / 255.0
+            br_error = 0.4 * shadow_err + 0.4 * highlight_err + 0.2 * median_err
+            _set("brightness", _pstep(brc, br_error))
+
+        # Gain: raise only when image genuinely dark (p95 < 100), lower when not needed
+        gnc = _ctrl("gain")
+        if gnc:
+            if p95 < 100:
+                gain_err = (100.0 - p95) / 255.0
+                _set("gain", _pstep(gnc, gain_err))
+            elif gnc.current_value > gnc.min_value:
+                _set("gain", _pstep(gnc, -0.3))
+
+        # Gamma: adaptive from median brightness — target p50 ≈ 128
+        gc = _ctrl("gamma")
+        if gc:
+            _set("gamma", _compute_adaptive_gamma(p50, 128.0))
+
+        # Saturation: target natural colorfulness ≈ 40 (Hasler-Süsstrunk scale)
+        # Cheap cameras often over/under-saturate regardless of default
+        sc = _ctrl("saturation")
+        if sc:
+            target_c = 40.0
+            c_error = (target_c - scene.colorfulness) / max(target_c, 1.0)
+            _set("saturation", _pstep(sc, c_error))
+
+        # Contrast: target well-spread histogram — dynamic range ≈ 0.6
+        # (p99-p1 should cover ~60% of 0..255, leaving headroom for both ends)
+        cc = _ctrl("contrast")
+        if cc:
+            target_dr = 0.6
+            _set("contrast", _pstep(cc, target_dr - scene.dynamic_range))
+
+        # Backlight compensation: from center/border ratio
+        bc = _ctrl("backlight_compensation")
+        if bc:
+            _set("backlight_compensation", _compute_adaptive_backlight(scene.backlight_ratio, bc))
+
+        # Sharpness: always minimal for SR post-processing
+        shc = _ctrl("sharpness")
+        if shc and shc.current_value != shc.min_value:
+            _set("sharpness", shc.min_value)
+
+        self._autotune_state = {
+            "scene": {
+                "mean_brightness": round(scene.mean_brightness, 1),
+                "colorfulness": round(scene.colorfulness, 1),
+                "backlight_ratio": round(scene.backlight_ratio, 2),
+                "dynamic_range": round(scene.dynamic_range, 3),
+                "estimated_noise_level": round(scene.estimated_noise_level, 3),
+            },
+            "applied": applied,
+            "adjusted": bool(applied),
+        }
+
     def _capture_loop(self) -> None:
         cap = cv2.VideoCapture(self.camera_index)
         if not cap.isOpened():
@@ -69,6 +208,7 @@ class CameraService:
         logger.info("CameraService: camera %d started", self.camera_index)
         try:
             while self._running:
+                self._process_cmd_queue(cap)
                 ok, frame = cap.read()
                 if not ok or frame is None:
                     time.sleep(0.01)
@@ -83,6 +223,23 @@ class CameraService:
                     if len(self._timestamps) >= 2:
                         elapsed = self._timestamps[-1] - self._timestamps[0]
                         self._fps = (len(self._timestamps) - 1) / elapsed if elapsed > 0 else 0.0
+                if now - self._histogram_last_tick >= self._histogram_interval:
+                    self._histogram_last_tick = now
+                    try:
+                        gray = cv2.cvtColor(frame, cv2.COLOR_BGR2GRAY)
+                        hsv = cv2.cvtColor(frame, cv2.COLOR_BGR2HSV)
+                        self._histograms = {
+                            "brightness": cv2.calcHist([gray], [0], None, [256], [0, 256]).ravel().tolist(),
+                            "saturation": cv2.calcHist([hsv], [1], None, [256], [0, 256]).ravel().tolist(),
+                        }
+                    except Exception:
+                        pass
+                if self._autotune_enabled and now - self._autotune_last_tick >= self._autotune_interval:
+                    self._autotune_last_tick = now
+                    try:
+                        self._run_autotune_tick(cap, frame)
+                    except Exception:
+                        logger.warning("autotune tick error", exc_info=True)
         finally:
             cap.release()
             self._cap = None
@@ -142,9 +299,8 @@ class CameraService:
         return frames
 
     def set_property(self, prop_id: int, value: float) -> bool:
-        if self._cap is not None:
-            return self._cap.set(prop_id, value)
-        return False
+        self._cmd_queue.put((prop_id, value))
+        return True
 
     def set_resolution(self, width: int, height: int) -> None:
         """Restart capture loop with new resolution."""
@@ -165,6 +321,23 @@ class CameraService:
         if self._cap is not None:
             return self._cap.get(prop_id)
         return -1.0
+
+    def set_autotune(self, enabled: bool) -> None:
+        self._autotune_enabled = enabled
+        if enabled:
+            self._autotune_last_tick = 0.0
+
+    @property
+    def autotune_enabled(self) -> bool:
+        return self._autotune_enabled
+
+    @property
+    def autotune_state(self) -> dict[str, Any]:
+        return dict(self._autotune_state)
+
+    @property
+    def histograms(self) -> dict[str, Any]:
+        return dict(self._histograms)
 
     def mjpeg_generator(self, fps: float = 15) -> Generator[bytes, None, None]:
         """Yield MJPEG multipart frames."""
@@ -196,17 +369,19 @@ class CameraPool:
         self._services: dict[int, CameraService] = {}
         self._lock = threading.Lock()
 
-    def get(self, index: int, auto_start: bool = True) -> CameraService:
+    def get(self, index: int, auto_start: bool = True) -> CameraService | None:
         with self._lock:
             svc = self._services.get(index)
-            if svc is None or not svc.is_running:
-                svc = CameraService(index)
-                self._services[index] = svc
-                if auto_start:
-                    svc.start()
-                    timeout = time.monotonic() + 3.0
-                    while svc.get_frame_bgr() is None and time.monotonic() < timeout:
-                        time.sleep(0.05)
+            if svc is not None and svc.is_running:
+                return svc
+            if not auto_start:
+                return None
+            svc = CameraService(index)
+            self._services[index] = svc
+            svc.start()
+            timeout = time.monotonic() + 3.0
+            while svc.get_frame_bgr() is None and time.monotonic() < timeout:
+                time.sleep(0.05)
             return svc
 
     def stop(self, index: int) -> None:

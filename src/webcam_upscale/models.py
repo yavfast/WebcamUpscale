@@ -686,6 +686,37 @@ class CameraCapabilities(ModelBase):
         return self
 
 
+# [SP_CAM_01_04] SceneAnalysis — metrics collected from sample frames for downstream stages
+class SceneAnalysis(ModelBase):
+    mean_brightness: float
+    colorfulness: float
+    backlight_ratio: float
+    histogram_percentiles: tuple[float, float, float, float, float]
+    dynamic_range: float
+    estimated_noise_level: float
+    color_cast: tuple[float, float]
+    num_frames_analyzed: int
+
+    @model_validator(mode="after")
+    def validate_scene_analysis(self) -> "SceneAnalysis":
+        if not 0.0 <= self.mean_brightness <= 255.0:
+            raise ValueError("mean_brightness must be in [0, 255]")
+        if self.colorfulness < 0.0:
+            raise ValueError("colorfulness must be >= 0")
+        if self.backlight_ratio <= 0.0:
+            raise ValueError("backlight_ratio must be > 0")
+        p1, p5, p50, p95, p99 = self.histogram_percentiles
+        if not (p1 <= p5 <= p50 <= p95 <= p99):
+            raise ValueError("histogram_percentiles must be monotonically non-decreasing")
+        if not 0.0 <= self.dynamic_range <= 1.0:
+            raise ValueError("dynamic_range must be in [0, 1]")
+        if not 0.0 <= self.estimated_noise_level <= 1.0:
+            raise ValueError("estimated_noise_level must be in [0, 1]")
+        if self.num_frames_analyzed < 1:
+            raise ValueError("num_frames_analyzed must be >= 1")
+        return self
+
+
 class ComparisonEntry(ModelBase):
     mode: PipelineMode
     metrics: QualityMetrics

@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import asyncio
+import atexit
 import collections
 import json
 import logging
@@ -75,6 +76,11 @@ class CameraConfigureRequest(BaseModel):
     settings: dict[str, int] = Field(default_factory=dict)
 
 
+class AutoTuneRequest(BaseModel):
+    camera_index: int = 0
+    enabled: bool = True
+
+
 def _project_root_from_api() -> Path:
     return Path(__file__).resolve().parents[2]
 
@@ -99,12 +105,34 @@ def _discover_sources(project_root: Path) -> dict[str, Any]:
         files.extend(str(path) for path in sorted(data_root.iterdir()) if path.is_file())
 
     cameras: list[dict[str, Any]] = []
-    for index in range(3):
-        cap = cv2.VideoCapture(index)
-        available = bool(cap.isOpened())
-        if available:
-            cap.release()
-        cameras.append({"index": index, "label": f"Camera {index}", "available": available})
+    import glob, subprocess
+    video_devices = sorted(glob.glob("/dev/video*"))
+    seen: set[int] = set()
+    for dev in video_devices:
+        try:
+            index = int(dev.replace("/dev/video", ""))
+        except ValueError:
+            continue
+        if index in seen:
+            continue
+        try:
+            out = subprocess.run(
+                ["v4l2-ctl", "-d", dev, "--info"],
+                capture_output=True, text=True, timeout=1,
+            )
+            sections = out.stdout.split("Device Caps")
+            device_caps = sections[1] if len(sections) > 1 else out.stdout
+            if "Video Capture" not in device_caps:
+                continue
+            name = "Camera"
+            for line in out.stdout.splitlines():
+                if "Card type" in line:
+                    name = line.split(":", 1)[1].strip()
+                    break
+            seen.add(index)
+            cameras.append({"index": index, "label": f"{name} ({dev})", "available": True})
+        except (FileNotFoundError, subprocess.TimeoutExpired, OSError):
+            continue
 
     return {"cameras": cameras, "files": files, "directories": directories}
 
@@ -257,6 +285,12 @@ def create_app(project_root: Path | None = None, output_root: Path | None = None
         }
 
     cam_pool = CameraPool()
+    atexit.register(cam_pool.stop_all)
+
+    @app.on_event("shutdown")
+    def _shutdown_cameras() -> None:
+        _logger.info("Shutting down — releasing all cameras")
+        cam_pool.stop_all()
 
     @app.get("/api/camera/frame")
     async def camera_frame(camera_index: int = 0) -> StreamingResponse:
@@ -337,49 +371,31 @@ def create_app(project_root: Path | None = None, output_root: Path | None = None
         _logger.info("Camera %d configured: %s", request.camera_index, applied)
         return {"applied": applied, "skipped": [], "clamped": {}}
 
+    # --- Auto-tune: delegated to CameraService capture loop ---
+
     @app.post("/api/camera/auto-tune")
-    async def camera_auto_tune(request: CameraConfigureRequest) -> dict[str, Any]:
-        from .capture import CAMERA_CONTROL_MAP, _query_v4l2_controls
-        loop = asyncio.get_running_loop()
+    async def camera_auto_tune_toggle(request: AutoTuneRequest) -> dict[str, Any]:
+        svc = cam_pool.get(request.camera_index)
+        svc.set_autotune(request.enabled)
+        return {"enabled": request.enabled, "camera_index": request.camera_index}
 
-        def _tune() -> dict[str, Any]:
-            svc = cam_pool.get(request.camera_index)
-            frames_bgr = []
-            for _ in range(5):
-                result = svc.get_frame_bgr()
-                if result:
-                    frames_bgr.append(result[0])
-                time.sleep(0.05)
-            if not frames_bgr:
-                raise WebcamUpscaleError("CAPTURE_FAILED", "Could not grab frames for analysis")
-            mean_brightness = float(np.mean([np.mean(cv2.cvtColor(f, cv2.COLOR_BGR2GRAY)) for f in frames_bgr]))
-            target = 120.0
-            applied = {}
-            v4l2 = _query_v4l2_controls(f"/dev/video{request.camera_index}")
-            bright_prop = CAMERA_CONTROL_MAP.get("brightness")
-            gain_prop = CAMERA_CONTROL_MAP.get("gain")
-            if bright_prop is not None:
-                info = v4l2.get("brightness")
-                mn, mx = (info[0], info[1]) if info else (0, 255)
-                current = int(svc.get_property(bright_prop))
-                if mean_brightness < target * 0.75:
-                    new_val = min(current + int((target - mean_brightness) * 0.5), mx)
-                elif mean_brightness > target * 1.25:
-                    new_val = max(current - int((mean_brightness - target) * 0.5), mn)
-                else:
-                    new_val = current
-                svc.set_property(bright_prop, new_val)
-                applied["brightness"] = new_val
-            if gain_prop is not None:
-                info = v4l2.get("gain")
-                mn, mx = (info[0], info[1]) if info else (0, 255)
-                if mean_brightness < target * 0.6:
-                    new_val = min(int(svc.get_property(gain_prop)) + 10, mx)
-                    svc.set_property(gain_prop, new_val)
-                    applied["gain"] = new_val
-            return {"applied": applied, "skipped": [], "clamped": {}}
+    @app.get("/api/camera/auto-tune/state")
+    async def camera_auto_tune_state(camera_index: int = 0) -> dict[str, Any]:
+        svc = cam_pool.get(camera_index)
+        state = svc.autotune_state
+        return {
+            "enabled": svc.autotune_enabled,
+            "scene": state.get("scene"),
+            "applied": state.get("applied", {}),
+            "adjusted": state.get("adjusted", False),
+        }
 
-        return await loop.run_in_executor(None, _tune)
+    @app.get("/api/camera/histograms")
+    async def camera_histograms(camera_index: int = 0) -> dict[str, Any]:
+        svc = cam_pool.get(camera_index, auto_start=False)
+        if svc is None or not svc.is_running:
+            return {}
+        return svc.histograms
 
     def _capture_via_service(config: FrameSourceConfig) -> list:
         """Capture frames: from CameraService for cameras, from capture_frames otherwise."""

@@ -3,7 +3,7 @@
 > **Code:** SP_CAM
 > **Status:** active
 > **Created:** 2026-05-22
-> **Updated:** 2026-05-22 (v1.2 — added SceneAnalysis structure and AnalyzeScene contract)
+> **Updated:** 2026-05-22 (v1.3 — added GetHistograms contract)
 >
 > **Concept:** [C_CAM](./camera_configurator.concept.md)
 > **Depends on specs:** [SP_WUS](./webcam_upscale.sp.md) (shared types: Frame, PipelineConfig)
@@ -280,6 +280,27 @@ Processing logic (pseudocode):
             (p1, p5, p50, p95, p99), dynamic_range,
             estimated_noise, color_cast, len(frames))
 
+### 02_04. GetHistograms  {#SP_CAM_02_04}
+
+Purpose: Отримання поточних гістограм яскравості та насиченості з камери для real-time UI.
+Non-blocking — повертає останні закешовані значення з capture loop.
+
+Input:
+| Parameter | Type | Required | Constraints |
+|-----------|------|----------|-------------|
+| camera_index | int | yes | ≥ 0 |
+
+Output:
+| Field | Type | Description |
+|-------|------|-------------|
+| brightness | list[float] (256) | Гістограма яскравості (grayscale), 256 bins |
+| saturation | list[float] (256) | Гістограма насиченості (HSV S channel), 256 bins |
+
+Errors: немає — повертає порожній dict `{}` якщо камера не підключена.
+
+Processing: обчислюється в CameraService capture loop кожні ~500ms через
+`cv2.calcHist`. API handler лише читає кешовані значення (instant return).
+
 ## 03. Validation Rules  {#SP_CAM_03}
 
 | Rule | Scope | Severity |
@@ -323,6 +344,7 @@ Processing logic (pseudocode):
 
 | Date | Change |
 |------|--------|
+| 2026-05-22 | v1.3 — Added GetHistograms contract (02_04) — non-blocking cached histograms for real-time UI |
 | 2026-05-22 | v1.2 — Added SceneAnalysis data structure (01_04) with 8 metrics; Added AnalyzeScene contract (02_03) with pseudocode; Added 5 verification scenarios for AnalyzeScene |
 | 2026-05-22 | v1.1 — Expanded adaptive mode invariants to include gamma/saturation/backlight_compensation; Added typical UVC ranges to field constraints; Updated test scenario for adaptive mode |
 | 2026-05-22 | v1.0 — Extracted from [SP_WUS](./webcam_upscale.sp.md) as standalone stage specification |

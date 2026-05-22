@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import logging
+import math
 import time
 from pathlib import Path
 
@@ -8,7 +9,7 @@ import cv2
 import numpy as np
 
 from .exceptions import WebcamUpscaleError
-from .models import CameraCapabilities, CameraConfig, CameraControlInfo, Frame, FrameSourceConfig, FrameSourceType
+from .models import CameraCapabilities, CameraConfig, CameraControlInfo, Frame, FrameSourceConfig, FrameSourceType, SceneAnalysis
 from .utils import bgr_to_rgb, describe_source, is_image_path, load_image, redact_stream_url
 
 logger = logging.getLogger(__name__)
@@ -47,7 +48,8 @@ def _query_v4l2_controls(device_path: str) -> dict[str, tuple[int, int, int, int
             line = line.strip()
             if not line or ":" not in line:
                 continue
-            name_part = line.split("(")[0].strip().lower().replace(" ", "_")
+            raw_name = line.split("(")[0].strip().lower()
+            name_part = raw_name.split()[0] if raw_name else ""
             attrs: dict[str, int] = {}
             for token in line.split(":")[1].split():
                 if "=" in token:
@@ -213,24 +215,167 @@ def _analyze_brightness(frames: list[Frame]) -> float:
     return total / len(frames)
 
 
+def _frame_to_uint8(frame: Frame) -> np.ndarray:
+    pixels = frame.pixels
+    if pixels.dtype == np.float32 or pixels.dtype == np.float64:
+        return np.clip(pixels * 255.0, 0, 255).astype(np.uint8)
+    return pixels.astype(np.uint8) if pixels.dtype != np.uint8 else pixels
+
+
+def _frame_to_gray_uint8(frame: Frame) -> np.ndarray:
+    uint8 = _frame_to_uint8(frame)
+    if uint8.ndim == 2:
+        return uint8
+    return cv2.cvtColor(uint8, cv2.COLOR_RGB2GRAY)
+
+
+# [SP_CAM_02_03] Phase 3 — Frame analysis helpers
+
+def _analyze_colorfulness(frames: list[Frame]) -> float:
+    if not frames:
+        return 30.0
+    total = 0.0
+    for frame in frames:
+        lab = cv2.cvtColor(_frame_to_uint8(frame), cv2.COLOR_RGB2LAB)
+        a = lab[:, :, 1].astype(np.float32) - 128.0
+        b = lab[:, :, 2].astype(np.float32) - 128.0
+        sigma_a, sigma_b = float(np.std(a)), float(np.std(b))
+        mu_a, mu_b = float(np.mean(a)), float(np.mean(b))
+        total += math.sqrt(sigma_a ** 2 + sigma_b ** 2) + 0.3 * math.sqrt(mu_a ** 2 + mu_b ** 2)
+    return total / len(frames)
+
+
+def _analyze_backlight_ratio(frames: list[Frame]) -> float:
+    if not frames:
+        return 1.0
+    total = 0.0
+    for frame in frames:
+        gray = _frame_to_gray_uint8(frame)
+        h, w = gray.shape
+        h3, w3 = h // 3, w // 3
+        center = gray[h3:2 * h3, w3:2 * w3]
+        center_mean = float(np.mean(center)) if center.size > 0 else 1.0
+        total_sum = float(np.sum(gray.astype(np.float64)))
+        center_sum = float(np.sum(center.astype(np.float64)))
+        border_pixels = h * w - center.shape[0] * center.shape[1]
+        border_mean = (total_sum - center_sum) / max(border_pixels, 1)
+        total += border_mean / max(center_mean, 1.0)
+    return total / len(frames)
+
+
+def _analyze_histogram_percentiles(frames: list[Frame]) -> tuple[float, float, float, float, float]:
+    if not frames:
+        return (0.0, 0.0, 128.0, 255.0, 255.0)
+    all_pixels = np.concatenate([_frame_to_gray_uint8(f).ravel() for f in frames])
+    p1, p5, p50, p95, p99 = np.percentile(all_pixels, [1, 5, 50, 95, 99])
+    return (float(p1), float(p5), float(p50), float(p95), float(p99))
+
+
+def _estimate_noise_level(frames: list[Frame]) -> float:
+    if not frames:
+        return 0.0
+    total = 0.0
+    for frame in frames:
+        gray = _frame_to_gray_uint8(frame)
+        laplacian = cv2.Laplacian(gray, cv2.CV_32F)
+        total += float(np.std(laplacian)) / 255.0
+    return max(0.0, min(1.0, total / len(frames)))
+
+
+def _analyze_color_cast(frames: list[Frame]) -> tuple[float, float]:
+    if not frames:
+        return (0.0, 0.0)
+    total_a, total_b = 0.0, 0.0
+    for frame in frames:
+        lab = cv2.cvtColor(_frame_to_uint8(frame), cv2.COLOR_RGB2LAB)
+        total_a += float(np.mean(lab[:, :, 1].astype(np.float32))) - 128.0
+        total_b += float(np.mean(lab[:, :, 2].astype(np.float32))) - 128.0
+    return (total_a / len(frames), total_b / len(frames))
+
+
+def analyze_scene(frames: list[Frame]) -> SceneAnalysis | None:
+    """[SP_CAM_02_03] Analyze sample frames — collect scene metrics for downstream stages."""
+    if not frames:
+        return None
+    percentiles = _analyze_histogram_percentiles(frames)
+    p1, _, _, _, p99 = percentiles
+    return SceneAnalysis(
+        mean_brightness=_analyze_brightness(frames),
+        colorfulness=_analyze_colorfulness(frames),
+        backlight_ratio=_analyze_backlight_ratio(frames),
+        histogram_percentiles=percentiles,
+        dynamic_range=(p99 - p1) / 255.0,
+        estimated_noise_level=_estimate_noise_level(frames),
+        color_cast=_analyze_color_cast(frames),
+        num_frames_analyzed=len(frames),
+    )
+
+
+# [C_CAM_04_02]–[C_CAM_04_05] Phase 4 — Adaptive parameter algorithms
+
+def _compute_adaptive_gamma(brightness: float, target_brightness: float) -> int:
+    if brightness <= 1.0 or brightness >= 254.0:
+        return 100
+    gamma_value = round(100 * (math.log(target_brightness / 255.0) / math.log(brightness / 255.0)))
+    return max(72, min(200, gamma_value))
+
+
+def _compute_adaptive_saturation(colorfulness: float, ctrl: CameraControlInfo) -> int:
+    if colorfulness > 60:
+        sat = round(ctrl.default_value * 0.90)
+    elif colorfulness < 15:
+        sat = round(ctrl.default_value * 1.05)
+    else:
+        sat = ctrl.default_value
+    return max(ctrl.min_value, min(ctrl.max_value, sat))
+
+
+def _compute_adaptive_backlight(ratio: float, ctrl: CameraControlInfo) -> int:
+    if ratio > 1.8:
+        return ctrl.max_value
+    elif ratio < 1.0:
+        return ctrl.min_value
+    return ctrl.default_value
+
+
+# [C_CAM_04_08] Phase 5 — Unified adaptive pipeline
+
 def adaptive_configure_camera(
     camera_index: int,
     config: CameraConfig,
     sample_frames: list[Frame] | None = None,
-) -> tuple[dict[str, int | tuple[int, int]], list[str], dict[str, tuple[int, int]]]:
-    """[SP_WUS_02_02] Adaptive camera configuration based on scene brightness."""
-    if not config.enabled or not config.adaptive:
-        return configure_camera(camera_index, config)
+) -> tuple[dict[str, int | tuple[int, int]], list[str], dict[str, tuple[int, int]], SceneAnalysis | None]:
+    """[SP_CAM_02_02] Adaptive camera configuration with full scene analysis."""
+    scene = analyze_scene(sample_frames or [])
 
-    brightness = _analyze_brightness(sample_frames or [])
+    if not config.enabled or not config.adaptive:
+        applied, skipped, clamped = configure_camera(camera_index, config)
+        return applied, skipped, clamped, scene
+
+    brightness = scene.mean_brightness if scene else 128.0
     target = float(config.target_brightness)
     delta = abs(brightness - target) / max(target, 1.0)
 
     if delta < config.brightness_change_threshold:
         logger.debug("Adaptive camera: brightness %.1f within threshold of target %d", brightness, config.target_brightness)
-        return configure_camera(camera_index, config)
+        applied, skipped, clamped = configure_camera(camera_index, config)
+        return applied, skipped, clamped, scene
 
+    capabilities = query_camera_capabilities(camera_index)
+    supported = {c.name: c for c in capabilities.controls}
     adjusted = CameraConfig(**config.model_dump())
+
+    if "gamma" in supported:
+        adjusted.gamma = _compute_adaptive_gamma(brightness, target)
+        logger.info("Adaptive camera: gamma → %d (brightness=%.0f, target=%d)", adjusted.gamma, brightness, config.target_brightness)
+
+    if "saturation" in supported and scene is not None:
+        adjusted.saturation = _compute_adaptive_saturation(scene.colorfulness, supported["saturation"])
+        logger.info("Adaptive camera: saturation → %d (colorfulness=%.1f)", adjusted.saturation, scene.colorfulness)
+
+    if "backlight_compensation" in supported and scene is not None:
+        adjusted.backlight_compensation = _compute_adaptive_backlight(scene.backlight_ratio, supported["backlight_compensation"])
+        logger.info("Adaptive camera: backlight_compensation → %d (ratio=%.2f)", adjusted.backlight_compensation, scene.backlight_ratio)
 
     if brightness < target * 0.7:
         if adjusted.gain is not None:
@@ -245,7 +390,8 @@ def adaptive_configure_camera(
             adjusted.brightness = max((adjusted.brightness or 128) - 15, 0)
         logger.info("Adaptive camera: scene bright (%.0f), decreasing gain/brightness", brightness)
 
-    return configure_camera(camera_index, adjusted)
+    applied, skipped, clamped = configure_camera(camera_index, adjusted)
+    return applied, skipped, clamped, scene
 
 
 def _capture_from_directory(config: FrameSourceConfig) -> list[Frame]:

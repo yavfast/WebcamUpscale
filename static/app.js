@@ -219,6 +219,8 @@ sourceType.addEventListener('change', () => {
 
 let _cameraControls = [];
 let _applyDebounce = null;
+let _syncInterval = null;
+let _syncPaused = false;
 
 async function applySingleSetting(name, value) {
   const idx = Number(cameraIndex.value || 0);
@@ -237,6 +239,7 @@ async function loadCameraCapabilities() {
   if (sourceType.value !== 'CAMERA') {
     container.innerHTML = '<span class="muted">Camera controls available only for local cameras</span>';
     _cameraControls = [];
+    _stopControlSync();
     return;
   }
   const idx = Number(cameraIndex.value || 0);
@@ -278,8 +281,12 @@ async function loadCameraCapabilities() {
       val.textContent = ctrl.current_value;
       range.addEventListener('input', () => {
         val.textContent = range.value;
+        _syncPaused = true;
         clearTimeout(_applyDebounce);
-        _applyDebounce = setTimeout(() => applySingleSetting(ctrl.name, Number(range.value)), 150);
+        _applyDebounce = setTimeout(() => {
+          applySingleSetting(ctrl.name, Number(range.value));
+          _syncPaused = false;
+        }, 150);
       });
       row.append(lbl, range, val);
       container.appendChild(row);
@@ -295,10 +302,57 @@ async function loadCameraCapabilities() {
     } catch (e2) {
       appendLog(`Auto-reset warning: ${e2.message}`);
     }
+    _startControlSync(idx);
   } catch (e) {
     container.innerHTML = `<span class="muted">Failed: ${escapeHtml(e.message)}</span>`;
     _cameraControls = [];
+    _stopControlSync();
   }
+}
+
+function _stopControlSync() {
+  if (_syncInterval) { clearInterval(_syncInterval); _syncInterval = null; }
+}
+
+function _updateSlidersFromControls(controls) {
+  controls.forEach((ctrl) => {
+    const slider = $('cameraControls')?.querySelector(`input[data-control-name="${ctrl.name}"]`);
+    if (!slider || document.activeElement === slider) return;
+    const val = ctrl.current_value ?? ctrl.value;
+    if (Number(slider.value) !== val) {
+      slider.value = val;
+      slider.nextElementSibling.textContent = val;
+    }
+  });
+}
+
+async function _pollAutoTuneState(cameraIdx) {
+  try {
+    const r = await fetchJson(`/api/camera/auto-tune/state?camera_index=${cameraIdx}`);
+    if (r.applied) {
+      const entries = Object.entries(r.applied).map(([name, value]) => ({ name, current_value: value }));
+      _updateSlidersFromControls(entries);
+    }
+    return r;
+  } catch { return null; }
+}
+
+function _startControlSync(cameraIdx) {
+  _stopControlSync();
+  const SYNC_MS = 500;
+  _syncInterval = setInterval(async () => {
+    if (_syncPaused || sourceType.value !== 'CAMERA') { _stopControlSync(); return; }
+    try {
+      const caps = await fetchJson(`/api/camera/capabilities?camera_index=${cameraIdx}`);
+      if (caps.controls) _updateSlidersFromControls(caps.controls);
+      if ($('autoTuneCheckbox')?.checked) {
+        const r = await _pollAutoTuneState(cameraIdx);
+        if (r && r.scene) {
+          setStatus('Auto Tune', `brightness=${r.scene.mean_brightness}`);
+        }
+      }
+    } catch { /* ignore transient errors */ }
+  }, SYNC_MS);
 }
 
 $('resetCameraBtn').addEventListener('click', async () => {
@@ -322,25 +376,31 @@ $('resetCameraBtn').addEventListener('click', async () => {
   }
 });
 
-$('autoCameraBtn')?.addEventListener('click', async () => {
+$('autoTuneCheckbox')?.addEventListener('change', async () => {
+  const on = $('autoTuneCheckbox').checked;
   const idx = Number(cameraIndex.value || 0);
-  setStatus('Auto-tuning...', '');
-  appendLog('Auto-tuning camera...');
   try {
-    const r = await fetchJson('/api/camera/auto-tune', {
+    await fetchJson('/api/camera/auto-tune', {
       method: 'POST',
-      body: JSON.stringify({ camera_index: idx }),
+      body: JSON.stringify({ camera_index: idx, enabled: on }),
     });
-    if (r.applied) {
-      Object.entries(r.applied).forEach(([name, value]) => {
-        const slider = $('cameraControls')?.querySelector(`input[data-control-name="${name}"]`);
-        if (slider) { slider.value = value; slider.nextElementSibling.textContent = value; }
-      });
-    }
-    setStatus('Auto-tune done', `Applied ${Object.keys(r.applied || {}).length} settings`);
-    appendLog(`Auto-tune: ${JSON.stringify(r.applied)}`);
+    appendLog(`Auto Tune ${on ? 'enabled' : 'disabled'}`);
+    setStatus('Auto Tune', on ? 'on' : 'off');
   } catch (e) {
+    $('autoTuneCheckbox').checked = false;
     setStatus('Auto-tune error', e.message);
+  }
+});
+$('cameraControls')?.addEventListener('input', (e) => {
+  if (e.target.matches('input[type="range"]') && $('autoTuneCheckbox')?.checked) {
+    $('autoTuneCheckbox').checked = false;
+    const idx = Number(cameraIndex.value || 0);
+    fetchJson('/api/camera/auto-tune', {
+      method: 'POST',
+      body: JSON.stringify({ camera_index: idx, enabled: false }),
+    }).catch(() => {});
+    appendLog('Auto Tune disabled (manual override)');
+    setStatus('Auto Tune', 'off (manual)');
   }
 });
 
@@ -383,7 +443,7 @@ function buildSourceConfig() {
 }
 
 function buildCameraConfig() {
-  const config = { enabled: true };
+  const config = { enabled: true, adaptive: $('autoTuneCheckbox')?.checked || false };
   $('cameraControls').querySelectorAll('input[type="range"]').forEach((range) => {
     config[range.dataset.controlName] = Number(range.value);
   });
@@ -572,6 +632,27 @@ function renderMetrics(metrics) {
     .join('');
 }
 
+function _computeHistogramFromImage(img) {
+  const canvas = document.createElement('canvas');
+  canvas.width = img.naturalWidth || img.width;
+  canvas.height = img.naturalHeight || img.height;
+  if (!canvas.width || !canvas.height) return null;
+  const ctx = canvas.getContext('2d');
+  ctx.drawImage(img, 0, 0);
+  const data = ctx.getImageData(0, 0, canvas.width, canvas.height).data;
+  const brightness = new Array(256).fill(0);
+  const saturation = new Array(256).fill(0);
+  for (let i = 0; i < data.length; i += 4) {
+    const r = data[i], g = data[i+1], b = data[i+2];
+    const gray = Math.round(0.299 * r + 0.587 * g + 0.114 * b);
+    brightness[gray]++;
+    const mx = Math.max(r, g, b), mn = Math.min(r, g, b);
+    const sat = mx === 0 ? 0 : Math.round(((mx - mn) / mx) * 255);
+    saturation[sat]++;
+  }
+  return { brightness, saturation };
+}
+
 function renderStageImages(stageImages) {
   const stageMap = {
     imageOriginal: 'original',
@@ -589,6 +670,12 @@ function renderStageImages(stageImages) {
     if (url) {
       img.src = url;
       img.closest('figure').style.display = '';
+      if (key === 'pre_corrected' || (key === 'original' && !stageImages.pre_corrected)) {
+        img.onload = () => {
+          const h = _computeHistogramFromImage(img);
+          if (h) setCorrectedHistograms(h.brightness, h.saturation);
+        };
+      }
     } else {
       img.removeAttribute('src');
       img.closest('figure').style.display = 'none';
@@ -983,4 +1070,108 @@ loadSources().then(async () => {
   if (sourceType.value === 'CAMERA') {
     loadCameraCapabilities().then(() => startLivePreview());
   }
+  _startHistogramPolling();
 }).catch((e) => setStatus('Init failed', e.message));
+
+// --- Histogram rendering ---
+
+function _drawHistogram(canvasId, data, hue) {
+  const canvas = $(canvasId);
+  if (!canvas || !data || !data.length) return;
+  const dpr = window.devicePixelRatio || 1;
+  const rect = canvas.getBoundingClientRect();
+  canvas.width = rect.width * dpr;
+  canvas.height = rect.height * dpr;
+  const ctx = canvas.getContext('2d');
+  ctx.scale(dpr, dpr);
+  const w = rect.width;
+  const h = rect.height;
+  ctx.clearRect(0, 0, w, h);
+
+  const pad = { top: 4, bottom: 14, left: 2, right: 2 };
+  const pw = w - pad.left - pad.right;
+  const ph = h - pad.top - pad.bottom;
+
+  const max = Math.max(...data);
+  if (max === 0) return;
+
+  // Percentiles
+  const total = data.reduce((a, b) => a + b, 0);
+  let cum = 0;
+  let p5 = 0, p50 = 0, p95 = 0;
+  for (let i = 0; i < data.length; i++) {
+    cum += data[i];
+    const pct = cum / total;
+    if (!p5 && pct >= 0.05) p5 = i;
+    if (!p50 && pct >= 0.50) p50 = i;
+    if (!p95 && pct >= 0.95) { p95 = i; break; }
+  }
+
+  // Grid lines
+  ctx.strokeStyle = 'rgba(255,255,255,0.06)';
+  ctx.lineWidth = 0.5;
+  for (let y = 0; y < 4; y++) {
+    const gy = pad.top + ph * (y / 4);
+    ctx.beginPath(); ctx.moveTo(pad.left, gy); ctx.lineTo(pad.left + pw, gy); ctx.stroke();
+  }
+
+  // Bars with gradient
+  const grad = ctx.createLinearGradient(0, pad.top, 0, pad.top + ph);
+  grad.addColorStop(0, `hsla(${hue}, 80%, 70%, 0.95)`);
+  grad.addColorStop(1, `hsla(${hue}, 60%, 40%, 0.7)`);
+  ctx.fillStyle = grad;
+
+  const binW = pw / data.length;
+  for (let i = 0; i < data.length; i++) {
+    const barH = (data[i] / max) * ph;
+    if (barH < 0.5) continue;
+    ctx.fillRect(pad.left + i * binW, pad.top + ph - barH, Math.max(binW, 0.5), barH);
+  }
+
+  // Percentile lines
+  function drawPLine(val, color, label) {
+    const x = pad.left + (val / 255) * pw;
+    ctx.strokeStyle = color;
+    ctx.lineWidth = 1.5;
+    ctx.setLineDash([3, 2]);
+    ctx.beginPath(); ctx.moveTo(x, pad.top); ctx.lineTo(x, pad.top + ph); ctx.stroke();
+    ctx.setLineDash([]);
+    ctx.fillStyle = color;
+    ctx.font = '9px system-ui';
+    ctx.fillText(label, Math.min(x + 2, w - 28), pad.top + 10);
+  }
+  drawPLine(p5, '#5599ff', `p5=${p5}`);
+  drawPLine(p50, '#44dd66', `p50=${p50}`);
+  drawPLine(p95, '#ff5566', `p95=${p95}`);
+
+  // Axis labels
+  ctx.fillStyle = 'rgba(255,255,255,0.3)';
+  ctx.font = '8px system-ui';
+  ctx.fillText('0', pad.left, h - 2);
+  ctx.fillText('128', pad.left + pw / 2 - 8, h - 2);
+  ctx.fillText('255', pad.left + pw - 16, h - 2);
+}
+
+let _histInterval = null;
+let _correctedHistograms = null;
+
+function _startHistogramPolling() {
+  if (_histInterval) clearInterval(_histInterval);
+  _histInterval = setInterval(async () => {
+    if (sourceType.value !== 'CAMERA') return;
+    const idx = Number(cameraIndex.value || 0);
+    try {
+      const h = await fetchJson(`/api/camera/histograms?camera_index=${idx}`);
+      if (h.brightness) _drawHistogram('histBrightnessOrig', h.brightness, 0);
+      if (h.saturation) _drawHistogram('histSaturationOrig', h.saturation, 280);
+    } catch { /* ignore */ }
+    if (_correctedHistograms) {
+      if (_correctedHistograms.brightness) _drawHistogram('histBrightnessCorrected', _correctedHistograms.brightness, 140);
+      if (_correctedHistograms.saturation) _drawHistogram('histSaturationCorrected', _correctedHistograms.saturation, 200);
+    }
+  }, 600);
+}
+
+function setCorrectedHistograms(brightness, saturation) {
+  _correctedHistograms = { brightness, saturation };
+}
