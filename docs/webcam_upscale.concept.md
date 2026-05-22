@@ -3,13 +3,13 @@
 > **Code:** C_WUS
 > **Status:** draft
 > **Created:** 2026-05-20
-> **Updated:** 2026-05-21 (v1.9 — video stream mode, adaptive camera, software pre-correction, AI correction, optional pipeline stages)
+> **Updated:** 2026-05-22 (v2.0 — stage descriptions extracted to separate concept documents)
 > **Author:** Claude (concept phase)
 > **Owner:** yavfast
 > **Complexity:** high
 >
 > **Depends on:** none
-> **Used by:** [C_PO](./pipeline_optimization.concept.md)
+> **Used by:** [C_PO](./pipeline_optimization.concept.md), [C_CAM](./camera_configurator.concept.md), [C_PCR](./pre_correction.concept.md), [C_MOT](./motion_analysis.concept.md), [C_TAC](./temporal_accumulation.concept.md), [C_DBL](./deblur.concept.md), [C_SUP](./spatial_upscale.concept.md), [C_FFT](./fft_filter.concept.md), [C_AIC](./ai_correction.concept.md)
 > **Spike:** —
 > **Specification:** [SP_WUS](./webcam_upscale.sp.md)
 > **Plan:** [webcam_upscale.plan.md](./webcam_upscale.plan.md)
@@ -224,235 +224,22 @@ Camera ──[frame]──▶ Display (raw passthrough)
 
 ### 3.1. Core Algorithm  {#C_WUS_03_01}
 
-**3.1.0. Адаптивне налаштування камери (Adaptive Camera Configuration)**  {#C_WUS_03_01_00}
+Піпелайн складається з 8 послідовних, опціональних етапів обробки.
+Детальний опис кожного етапу винесений в окремі концептуальні документи:
 
-Піпелайн автоматично налаштовує параметри камери, адаптуючись до поточних
-умов освітлення. Мета — отримати оптимальний вхідний сигнал для подальшої
-обробки.
+| Етап | Код | Назва | Документ |
+|------|-----|-------|----------|
+| [1] | C_CAM | Адаптивне налаштування камери | [camera_configurator.concept.md](./camera_configurator.concept.md) |
+| [2] | C_PCR | Програмна попередня корекція | [pre_correction.concept.md](./pre_correction.concept.md) |
+| [3] | C_MOT | Аналіз руху та виділення спільного регіону | [motion_analysis.concept.md](./motion_analysis.concept.md) |
+| [4] | C_TAC | Часове накопичення | [temporal_accumulation.concept.md](./temporal_accumulation.concept.md) |
+| [5] | C_DBL | Відновлення зображення — DeBlur | [deblur.concept.md](./deblur.concept.md) |
+| [6] | C_SUP | Просторовий апскейл | [spatial_upscale.concept.md](./spatial_upscale.concept.md) |
+| [7] | C_FFT | FFT-фільтри (пост-апскейл) | [fft_filter.concept.md](./fft_filter.concept.md) |
+| [8] | C_AIC | Нейромережева пост-корекція | [ai_correction.concept.md](./ai_correction.concept.md) |
 
-**Фіксовані принципи (не залежать від умов):**
-- **Мінімальний hardware sharpening** — камера не повинна додавати штучну різкість,
-  бо це створює артефакти, які заважають DeBlur та SR. Sharpness → мінімум.
-- **Збереження оригінальних кольорів** — saturation та hue залишаються за замовчуванням.
-
-**Адаптивні параметри (змінюються під умови):**
-
-```
-Capture initial frames (5-10)
-        │
-        ▼
-Analyze histogram + mean brightness
-        │
-  ┌─────┴──────────────┐──────────────────────┐
-  │ Dark scene         │ Normal scene          │ Bright / overexposed
-  │ (mean < 40)        │ (40 ≤ mean ≤ 200)    │ (mean > 200)
-  ▼                    ▼                       ▼
-Increase exposure    Neutral exposure        Decrease exposure
-Moderate gain        Minimal gain (→ 0)      Minimal gain
-Lower contrast       Neutral contrast        Lower contrast
-  │                    │                       │
-  └────────────────────┴───────────────────────┘
-                       │
-                       ▼
-              Apply via V4L2/OpenCV API
-```
-
-- **Exposure** — підбирається для цільової середньої яскравості (target: ~120 для 8-bit).
-  Якщо камера підтримує auto-exposure — може використовуватись як відправна точка
-  з подальшою fine-tune корекцією.
-- **Gain** — мінімальний за можливості. Підвищується лише коли exposure на максимумі,
-  а сцена залишається темною.
-- **Contrast** — знижений для збереження динамічного діапазону.
-  Підвищення контрасту виконується програмно на етапі FFT або Pre-Correction.
-
-**Режими роботи:**
-- **Batch:** одноразовий аналіз перших кадрів, фіксація параметрів.
-- **Video stream:** періодична ре-оцінка (кожні N секунд або при детекції
-  зміни освітлення >15% по гістограмі). Зміна параметрів — плавна (step-by-step),
-  щоб уникнути різких стрибків яскравості.
-
-Налаштування є опціональним (етап [1]) і застосовується лише для live-камери.
-Для файлового або директорного джерела — пропускається.
-
-Підтримка параметрів залежить від конкретної камери — конфігуратор опитує
-доступні контроли і застосовує лише ті, які підтримуються.
-
-**3.1.0a. Програмна попередня корекція (Software Pre-Correction)**  {#C_WUS_03_01_00a}
-
-Після захоплення кадру (та опціональної hardware auto-config) — програмна
-нормалізація зображення для оптимальної роботи наступних етапів. Це окремий
-етап [2], незалежний від Camera Configurator.
-
-**Методи корекції:**
-
-| Method | Purpose | Adaptive behavior |
-|--------|---------|-------------------|
-| **Gamma correction** | Нормалізація тонального розподілу. Компенсація нелінійності сенсора | Автоматичний підбір γ за формою гістограми (target: рівномірний розподіл) |
-| **White balance** | Усунення колірного відтінку від джерела освітлення | Оцінка по gray world assumption або по найяскравішій ділянці кадру |
-| **Levels / Curves** | Розтягування динамічного діапазону на повний 0-255 | Auto-levels: clip 0.5% з кожного краю гістограми |
-| **Exposure compensation** | Програмна компенсація, коли hardware exposure недостатня | На основі відхилення mean brightness від цільового значення |
-
-**Порядок застосування:**
-1. White balance (колірна корекція)
-2. Exposure compensation (яскравість)
-3. Gamma correction (тональний розподіл)
-4. Levels (динамічний діапазон)
-
-Кожен метод вмикається/вимикається незалежно.
-
-**Зв'язок з наступними етапами:**
-- Pre-correction полегшує роботу Accumulator (менше варіації між кадрами)
-- Нормалізований вхід покращує точність Motion Analyzer (менше хибних детекцій через зміну освітлення)
-- DeBlur та FFT працюють ефективніше на кадрі з правильним тональним розподілом
-
-**3.1.1. Аналіз руху та виділення спільного регіону (Motion-Aware ROI)**
-
-Замість бінарного рішення «статична / нестатична сцена» Motion Analyzer
-класифікує тип руху і адаптує поведінку піпелайну:
-
-```
-Frame A, Frame B
-       │
-       ▼
-  Compute global metric (MAE / SSIM)
-       │
-  ┌────┴──────────────┐
-  │ score < threshold  │ score ≥ threshold
-  │ (static)           │ (motion detected)
-  ▼                    ▼
-  STATIC          Estimate displacement
-  (use full       (phase correlation /
-   frame)          feature matching)
-                       │
-                  ┌────┴─────────────┐
-                  │ displacement      │ displacement
-                  │ is global shift   │ is complex/local
-                  ▼                   ▼
-             SHIFTED              LOCAL_MOTION
-             Crop overlap ROI     Build static pixel mask
-             Align & accumulate   Accumulate only masked pixels
-```
-
-**Три класи результату:**
-- **STATIC** — різниця в межах порогу. Кадри використовуються повністю.
-- **SHIFTED** — глобальний зсув камери (вібрація, легкий нахил). Вектор
-  зміщення (dx, dy) оцінюється через phase correlation або feature matching.
-  Спільний регіон (overlap ROI) вирізається з обох кадрів, вирівнюється
-  та передається в Temporal Accumulator.
-- **LOCAL_MOTION** — локальний рух об'єктів у сцені (людина пройшла, щось
-  впало). Статичні пікселі визначаються порогуванням абсолютної різниці
-  кадрів. Маска статичних пікселів передається в Accumulator, який
-  накопичує лише замасковану область.
-
-Градація SHIFTED дозволяє використовувати кадри з мікро-зміщеннями, які
-раніше відкидались, збільшуючи ефективну кількість кадрів для накопичення.
-Для MFSR-режиму ці зміщення є не артефактом, а корисною інформацією —
-різниця в субпіксельній позиції дає додаткову просторову інформацію.
-
-Поріг калібрується з урахуванням рівня шуму камери.
-
-**3.1.2. Часове накопичення (Temporal Accumulation)**
-
-Стратегії:
-- **Просте усереднення:** pixel-wise mean по N кадрам. Зменшує гаусів шум у √N разів.
-- **Медіана:** pixel-wise median. Стійкий до одиничних викидів (hot pixels, рідкісні артефакти).
-- **Зважене усереднення:** вага кожного кадру обернено пропорційна його оцінці шуму.
-- **Субпіксельна реєстрація:** оцінка зміщення кадрів з субпіксельною точністю
-  (phase-correlation) з подальшим розміщенням пікселів на сітці вищої роздільної
-  здатності (Lanczos4 інтерполяція). Етап fusion підтримує 5 стратегій злиття
-  вирівняних HR кадрів:
-  - **Mean** — просте усереднення, добре для шуму, але втрачає темні деталі на світлому фоні через asymmetric clipping
-  - **Median** — стійкий до викидів, краще зберігає екстремальні значення
-  - **Geometric mean** — логарифмічна шкала, краще зберігає темні деталі
-  - **Max-of-min** — максимум з попарних мінімумів, зберігає і темні, і світлі деталі одночасно
-  - **IBP (Iterative Back-Projection)** — ітеративно мінімізує помилку реконструкції, найвища якість
-
-**3.1.3. Відновлення зображення — DeBlur (Deconvolution)**
-
-Дешеві камери часто мають неідеальну оптику: невірний фокус, хроматичні аберації,
-дифракційне розмиття. Навіть при статичній сцені кадр вже деградований оптичним blur.
-Деконволюція дозволяє частково відновити різкість, якщо відомо або оцінено
-Point Spread Function (PSF) оптичної системи.
-
-Методи для дослідження:
-- **Wiener Filter** — класичний підхід у частотній області. Потребує оцінку PSF
-  та відношення сигнал/шум (SNR). Ефективний при відомій PSF, чутливий до шуму.
-- **Richardson-Lucy Deconvolution** — ітеративний метод на основі Байєсівського
-  підходу. Добре працює з Пуасонівським шумом, потребує PSF та кількість ітерацій.
-- **Blind Deconvolution** — одночасна оцінка PSF та відновлення зображення.
-  Не потребує апріорної PSF, але обчислювально дорожчий та менш стабільний.
-- **Neural Deblur** — pretrained нейромережі (NAFNet, Restormer, DeblurGAN-v2).
-  Не потребують явної PSF, навчені на парах blur/sharp зображень.
-
-Важливо: DeBlur найефективніший після часового накопичення — на зображенні
-зі зменшеним шумом, бо деконволюція посилює високочастотні компоненти
-(включаючи шум).
-
-**Luma-Chroma Separation (v1.7):** Деконволюція та FFT-обробка виконуються
-виключно на каналі яскравості (Y) в просторі YCrCb. Хроматичні канали (Cr, Cb)
-залишаються незмінними та об'єднуються з відновленим Y назад у RGB. Це усуває
-хроматичні артефакти (кольоровий fringing), які виникають при поканальній RGB
-деконволюції через різний характер blur у кожному каналі. Аналогічний підхід
-застосовується для shader-compatible upscalers (FSR_COMPAT, FSRCNNX_COMPAT,
-VSR_COMPAT) — detail boost виконується лише по luma каналу.
-
-**3.1.4. FFT-фільтри — пост-апскейл обробка у частотній області (етап [7])**  {#C_WUS_03_01_04}
-
-FFT-обробка виконується після апскейлу (етап [7]) як окремий опціональний
-етап підвищення контрасту та деталізації на HR-зображенні.
-
-Методи фільтрації:
-- **High-boost filtering** — підсилення частот вище порогу. Ефективно підкреслює
-  краї та дрібні деталі на апскейленому зображенні.
-- **Homomorphic filtering** — нормалізація освітлення та підвищення контрасту.
-  Розділяє зображення на illumination (НЧ) та reflectance (ВЧ) компоненти.
-- **Band-pass filtering** — вибіркове підсилення частотного діапазону деталей.
-  Дозволяє точніше контролювати, які масштаби деталей підсилюються.
-
-**Допоміжні FFT-функції для інших етапів:**
-- **Оцінка PSF через FFT** — аналіз спектру зображення для визначення характеру
-  розмиття. Використовується як вхід для DeBlur (етап [5]), але не є частиною
-  етапу [7].
-- **Оцінка фокусу (Focus Measure)** — відношення енергії високих частот до
-  загальної. Використовується для вибору найкращого кадру або оцінки DeBlur.
-
-**Зв'язок з іншими етапами:**
-- PSF estimation та focus measure — сервісні функції для DeBlur [5]
-- Частотна фільтрація [7] — самостійний пост-апскейл етап для підвищення
-  контрасту та деталізації HR-зображення
-- Працює на luma-каналі (Y) для уникнення хроматичних артефактів (v1.7)
-
-**3.1.5. Просторовий апскейл (Spatial Upscaling)**
-
-Методи для порівняння:
-- **Bicubic interpolation** — baseline, без навчання
-- **FSR-class shader** — швидкий single-frame edge-adaptive upscaler з вбудованим sharpening. Корисний як дешевий GPU baseline або post-accumulation enhancer, але не додає нової часової інформації
-- **FSRCNNX / Anime4K-like shader** — важчі single-frame shader pipelines з вищою суб'єктивною якістю, часто орієнтовані на luma plane та фіксований scale factor
-- **Real-ESRGAN** — нейромережа, тренована на реальних деградаціях (шум, стиснення, blur)
-- **SwinIR / HAT** — transformer-based SR моделі з високою якістю
-- **Multi-frame SR (MFSR)** — класичний підхід: shift-and-add або iterative
-  back-projection на основі субпіксельних зміщень
-
-Shader-based path є допоміжним, а не альтернативою motion-aware temporal частині.
-Він може працювати:
-- як single-frame baseline на одному вибраному кадрі
-- як fast post-processing поверх accumulated/restored LR зображення
-- як optional vendor-specific benchmark path (RTX Video Super Resolution-class)
-
-Практичне трактування:
-- **FSR.glsl-подібні шейдери** належать до просторового класу. Вони можуть
-  замінити bicubic у single-frame або post-accumulation режимі, але не
-  замінюють Motion Analyzer / Temporal Accumulator.
-- **FSRCNNX-подібні шейдери** розглядаються як shader-embedded neural upscale:
-  якісніші за FSR-class, але жорсткіше прив'язані до render backend, scale band
-  і порядку проходів.
-- **RTX VSR аналоги** моделюються як opaque optional backend того самого
-  Spatial Upscaler stage. Вони корисні для benchmark comparison на підтримуваних
-  GPU, але не входять до обов'язкових інваріантів core pipeline.
-- **FSR2/FSR3/DLSS-class temporal game upscalers** не вважаються plain-shader
-  рішенням для webcam streams, бо покладаються на motion vectors / depth buffers,
-  яких камера не надає. Часовий виграш у цьому проєкті має походити з власної
-  multi-frame registration, а не з зовнішнього game-style temporal upscaler.
+> Також: [C_SND](./sensor_noise_detection.concept.md) — розширення етапу [2]
+> для детекції та видалення сенсорного шуму.
 
 **3.1.6. Метрики якості**
 
@@ -465,33 +252,6 @@ Shader-based path є допоміжним, а не альтернативою mo
 
 Для отримання ground truth: знімок високоякісною камерою з тієї ж позиції,
 або синтетична деградація (downscale + noise + compression) відомого HR зображення.
-
-**3.1.7. Нейромережева пост-корекція (AI Correction, етап [8])**  {#C_WUS_03_01_07}
-
-Фінальний опціональний етап обробки — нейромережева корекція результату.
-Працює на повністю обробленому HR-зображенні (після усіх попередніх етапів).
-
-**Задачі AI Correction:**
-- **Усунення артефактів обробки** — артефакти від accumulation (ghosting),
-  DeBlur (ringing), upscale (aliasing, hallucinated details)
-- **Підвищення перцептуальної якості** — покращення деталей, текстур,
-  натуральності зображення
-- **Деноіз залишкового шуму** — шум, що залишився після accumulation
-  або був підсилений DeBlur
-- **Спеціалізована корекція** — наприклад, покращення облич (GFPGAN-class),
-  текстур, тексту
-
-**Типи моделей:**
-| Type | Models | Use case |
-|------|--------|----------|
-| **General enhancement** | Real-ESRGAN (без апскейлу, scale=1), BSRGAN | Загальне покращення якості |
-| **Denoising** | NAFNet, Restormer | Видалення залишкового шуму |
-| **Face restoration** | GFPGAN, CodeFormer | Покращення облич на зображенні |
-| **Artifact removal** | Pretrained on compression/processing artifacts | Видалення специфічних артефактів |
-
-**Важливо:** AI Correction використовує pretrained моделі, не тренує нових.
-Strength parameter (0.0-1.0) контролює ступінь корекції через blending
-з оригіналом: `result = (1 - strength) * input + strength * ai_output`.
 
 **3.1.8. Режим обробки відео потоку (Video Stream Mode)**  {#C_WUS_03_01_08}
 
@@ -605,3 +365,4 @@ Strength parameter (0.0-1.0) контролює ступінь корекції 
 | 2026-05-20 | v1.7 — Luma-chroma separation: restoration (DeBlur, FFT) and shader-compat upscalers (FSR/FSRCNNX/VSR) now operate on Y channel only, preserving chroma intact to eliminate chromatic artifacts |
 | 2026-05-20 | v1.8 — Subpixel fusion variants: 5 strategies (Mean, Median, Geometric, Max-of-min, IBP) for HR grid fusion. Lanczos4 interpolation, pre-clip per frame, BORDER_REPLICATE |
 | 2026-05-21 | v1.9 — Video stream mode: two execution modes (batch + video stream). Adaptive Camera Configuration: auto-adjust exposure/gain/contrast per lighting conditions. Software Pre-Correction stage [2]: gamma, white balance, levels, exposure compensation. AI Correction stage [8]: neural post-processing (GFPGAN, NAFNet, etc.). FFT Filters [7] separated as post-upscale stage. All 8 pipeline stages optional and independently configurable. UI layout mirrors pipeline stage order. Pipeline modes table replaced with flexible preset system |
+| 2026-05-22 | v2.0 — Detailed stage descriptions [1]-[8] extracted into separate concept documents (C_CAM, C_PCR, C_MOT, C_TAC, C_DBL, C_SUP, C_FFT, C_AIC). Original sections replaced with reference table. Metrics (3.1.6) and Video Stream Mode (3.1.8) remain inline |

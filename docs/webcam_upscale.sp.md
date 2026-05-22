@@ -3,11 +3,11 @@
 > **Code:** SP_WUS
 > **Status:** draft
 > **Created:** 2026-05-20
-> **Updated:** 2026-05-21 (v1.13 — ROLLING_SUBPIXEL, chroma-aware denoising, CameraService, hot-updatable stream config)
+> **Updated:** 2026-05-22 (v2.0 — stage-specific data structures and contracts extracted to separate spec documents)
 >
 > **Concept:** [C_WUS](./webcam_upscale.concept.md)
 > **Depends on specs:** none
-> **Used by specs:** —
+> **Used by specs:** [SP_CAM](./camera_configurator.sp.md), [SP_PCR](./pre_correction.sp.md), [SP_MOT](./motion_analysis.sp.md), [SP_TAC](./temporal_accumulation.sp.md), [SP_DBL](./deblur.sp.md), [SP_SUP](./spatial_upscale.sp.md), [SP_FFT](./fft_filter.sp.md), [SP_AIC](./ai_correction.sp.md)
 > **Plan:** [webcam_upscale.plan.md](./webcam_upscale.plan.md)
 >
 > Специфікація структур даних, контрактів та правил валідації для піпелайну
@@ -38,213 +38,45 @@ Invariants:
 - Якщо `dtype == float32`: значення пікселів ∈ [0.0, 1.0]
 - `width` та `height` відповідають фактичним розмірам `pixels`
 
-### 01_02. FrameBuffer  {#SP_WUS_01_02}
+### 01_02. FrameBuffer    {#SP_WUS_01_02}
 
-Буфер кадрів для часового накопичення. Зберігає послідовність кадрів статичної сцени.
+> Див. [SP_TAC](./temporal_accumulation.sp.md) — FrameBuffer
 
-Fields:
-| Field | Type | Required | Default | Constraints | Description |
-|-------|------|----------|---------|-------------|-------------|
-| frames | list[Frame] | yes | [] | 0..max_size elements; всі Frame однакового розміру | Упорядкована послідовність кадрів |
-| max_size | int | yes | 30 | 1..1000 | Максимальна кількість кадрів у буфері |
-| reference_frame | Frame or null | no | null | Якщо не null — має ті ж розміри, що й frames | Якірний кадр для реєстрації |
+### 01_03. MotionResult    {#SP_WUS_01_03}
 
-Invariants:
-- `len(frames) ≤ max_size`
-- Усі кадри в `frames` мають однакові `width`, `height`, `channels`
-- При додаванні кадру зверх `max_size` — найстаріший кадр видаляється (FIFO)
-- `reference_frame`, якщо задано, має ті ж розміри, що й кадри в `frames`
+> Див. [SP_MOT](./motion_analysis.sp.md) — MotionResult
 
-### 01_03. MotionResult  {#SP_WUS_01_03}
+### 01_04. AccumulationConfig    {#SP_WUS_01_04}
 
-Результат аналізу руху між двома кадрами. Підтримує три класи: повна статичність,
-глобальний зсув з overlap ROI, та локальний рух з маскою статичних пікселів.
+> Див. [SP_TAC](./temporal_accumulation.sp.md) — AccumulationConfig
 
-Fields:
-| Field | Type | Required | Default | Constraints | Description |
-|-------|------|----------|---------|-------------|-------------|
-| motion_class | enum(STATIC, SHIFTED, LOCAL_MOTION) | yes | — | — | Класифікація типу руху |
-| score | float | yes | — | ≥ 0.0 | Числова оцінка руху (MAE: менше = статичніше; SSIM: більше = статичніше) |
-| threshold | float | yes | — | > 0.0 | Використаний поріг |
-| method | enum(MAE, SSIM) | yes | — | — | Метрика, якою оцінювався рух |
-| displacement | tuple[float, float] or null | no | null | Заповнюється при SHIFTED | Вектор зміщення (dx, dy) в пікселях |
-| overlap_roi | tuple[int, int, int, int] or null | no | null | (x, y, w, h); w > 0, h > 0. Заповнюється при SHIFTED | Спільний регіон у координатах reference frame |
-| overlap_ratio | float or null | no | null | ∈ (0.0, 1.0]. Заповнюється при SHIFTED | Частка площі overlap ROI від повного кадру |
-| static_mask | ndarray[H, W] or null | no | null | dtype: bool; shape == frame shape. Заповнюється при LOCAL_MOTION | Маска статичних пікселів (true = статичний, false = рух) |
-| static_ratio | float or null | no | null | ∈ [0.0, 1.0]. Заповнюється при LOCAL_MOTION | Частка статичних пікселів |
+### 01_05. AccumulationResult    {#SP_WUS_01_05}
 
-Invariants:
-- `motion_class == STATIC` → `displacement == null`, `overlap_roi == null`, `overlap_ratio == null`, `static_mask == null`, `static_ratio == null`
-- `motion_class == SHIFTED` → `displacement ≠ null`, `overlap_roi ≠ null`, `overlap_ratio ≠ null`, `static_mask == null`, `static_ratio == null`
-- `motion_class == LOCAL_MOTION` → `static_mask ≠ null`, `static_ratio ≠ null`, `displacement == null`, `overlap_roi == null`, `overlap_ratio == null`
-- Для MAE: `STATIC` коли `score < threshold`; `SHIFTED`/`LOCAL_MOTION` коли `score ≥ threshold`
-- Для SSIM: `STATIC` коли `score > threshold`; `SHIFTED`/`LOCAL_MOTION` коли `score ≤ threshold`
-- `overlap_ratio > min_overlap_ratio` (інакше кадр відкидається, не класифікується як SHIFTED)
+> Див. [SP_TAC](./temporal_accumulation.sp.md) — AccumulationResult
 
-### 01_04. AccumulationConfig  {#SP_WUS_01_04}
+### 01_06. UpscaleConfig    {#SP_WUS_01_06}
 
-Конфігурація стратегії часового накопичення.
+> Див. [SP_SUP](./spatial_upscale.sp.md) — UpscaleConfig
 
-Fields:
-| Field | Type | Required | Default | Constraints | Description |
-|-------|------|----------|---------|-------------|-------------|
-| strategy | enum(MEAN, MEDIAN, WEIGHTED, SUBPIXEL) | yes | MEAN | — | Метод накопичення |
-| frame_count | int | yes | 16 | 2..1000 | Цільова кількість кадрів для накопичення |
-| noise_estimation | enum(MAD, STD, NONE) | no | NONE | Тільки для WEIGHTED | Метод оцінки шуму кадру |
-| subpixel_fusion | enum(MEAN, MEDIAN, GEOMETRIC, MAX_OF_MIN, IBP) | no | MEAN | Тільки для SUBPIXEL | Стратегія злиття вирівняних HR кадрів |
+### 01_07. UpscaleResult    {#SP_WUS_01_07}
 
-Invariants:
-- Якщо `strategy == WEIGHTED`, `noise_estimation` не може бути NONE
-- `frame_count ≥ 2` (при 1 кадрі накопичення не має сенсу — fallback до single-frame)
-- `subpixel_fusion` використовується лише при `strategy == SUBPIXEL`, інакше ігнорується
+> Див. [SP_SUP](./spatial_upscale.sp.md) — UpscaleResult
 
-### 01_05. AccumulationResult  {#SP_WUS_01_05}
+### 01_08. RestorationConfig    {#SP_WUS_01_08}
 
-Результат часового накопичення.
+> Див. [SP_DBL](./deblur.sp.md) — RestorationConfig
 
-Fields:
-| Field | Type | Required | Default | Constraints | Description |
-|-------|------|----------|---------|-------------|-------------|
-| image | ndarray[H, W, C] | yes | — | float32; значення ∈ [0.0, 1.0] | Накопичене зображення |
-| frame_count | int | yes | — | ≥ 1 | Кількість використаних кадрів |
-| strategy | enum(MEAN, MEDIAN, WEIGHTED, SUBPIXEL) | yes | — | — | Використана стратегія |
-| offsets | list[tuple[float, float]] or null | no | null | Тільки для SUBPIXEL; len == frame_count | Субпіксельні зміщення (dx, dy) для кожного кадру |
+### 01_09. FocusMeasure    {#SP_WUS_01_09}
 
-Invariants:
-- `image.dtype == float32`
-- `image` має ті ж просторові розміри (H, W), що й вхідні кадри (для MEAN, MEDIAN, WEIGHTED)
-- Для SUBPIXEL: `image` може мати розміри (H×scale, W×scale) якщо виконано SR-fusion
-- `offsets` заповнений тільки при `strategy == SUBPIXEL`
+> Див. [SP_DBL](./deblur.sp.md) — FocusMeasure
 
-### 01_06. UpscaleConfig  {#SP_WUS_01_06}
+### 01_10. PSFEstimate    {#SP_WUS_01_10}
 
-Конфігурація просторового апскейлу.
+> Див. [SP_DBL](./deblur.sp.md) — PSFEstimate
 
-Fields:
-| Field | Type | Required | Default | Constraints | Description |
-|-------|------|----------|---------|-------------|-------------|
-| method | enum(BICUBIC, REAL_ESRGAN, SWINIR, HAT, MFSR, FSR_COMPAT, FSRCNNX_COMPAT, VSR_COMPAT) | yes | BICUBIC | — | Метод апскейлу |
-| scale_factor | int | yes | 4 | 2 or 4 | Коефіцієнт збільшення |
-| model_path | string or null | no | null | Обов'язковий для REAL_ESRGAN, SWINIR, HAT | Шлях до файлу ваг моделі |
-| device | enum(CPU, GPU) | no | CPU | — | Пристрій для inference нейромережі |
-| shader_sharpness | float or null | no | null | ∈ [0.0, 2.0], якщо задано | Override для shader-compatible sharpening profile. `null` = backend default |
-| shader_denoise | bool | no | true | — | Чи застосовувати lightweight denoise перед shader-compatible upscale |
-| shader_runtime | enum(AUTO, COMPAT, OPENGL_GLSL, VULKAN_WGPU) | no | AUTO | — | Preferred runtime для shader-compatible methods |
-| allow_shader_fallback | bool | no | true | — | Дозволяє fallback на compatibility runtime при недоступності зовнішнього runtime |
+### 01_11. RestorationResult    {#SP_WUS_01_11}
 
-Invariants:
-- Якщо `method ∈ {REAL_ESRGAN, SWINIR, HAT}`, `model_path` обов'язковий і файл повинен існувати
-- Якщо `method == MFSR`, UpscaleImage не повинен викликатися безпосередньо — SR виконується в AccumulateFrames(strategy=SUBPIXEL). Pipeline маршрутизує MFSR mode в обхід UpscaleImage. MFSR залишений в enum для єдності типізації конфігурації
-- Якщо `method ∈ {FSR_COMPAT, FSRCNNX_COMPAT, VSR_COMPAT}`, `model_path` ігнорується; runtime обирається через `shader_runtime`: `AUTO` намагається використати `OPENGL_GLSL`, потім `VULKAN_WGPU`, і лише потім переходить на `COMPAT`
-- Якщо явно запитано `shader_runtime ∈ {OPENGL_GLSL, VULKAN_WGPU}` і runtime недоступний, UpscaleImage або переходить на `COMPAT` при `allow_shader_fallback == true`, або повертає `SHADER_RUNTIME_UNAVAILABLE`
-- Якщо `method ∉ {FSR_COMPAT, FSRCNNX_COMPAT, VSR_COMPAT}`, `shader_sharpness`, `shader_denoise`, `shader_runtime` та `allow_shader_fallback` ігноруються
-- Якщо `method == BICUBIC`, `model_path`, `shader_sharpness`, `shader_denoise`, `shader_runtime` та `allow_shader_fallback` ігноруються
-
-### 01_07. UpscaleResult  {#SP_WUS_01_07}
-
-Результат просторового апскейлу.
-
-Fields:
-| Field | Type | Required | Default | Constraints | Description |
-|-------|------|----------|---------|-------------|-------------|
-| image | ndarray[H_out, W_out, C] | yes | — | float32; значення ∈ [0.0, 1.0] | HR зображення |
-| scale_factor | int | yes | — | 2 or 4 | Застосований коефіцієнт |
-| method | enum(BICUBIC, REAL_ESRGAN, SWINIR, HAT, MFSR, FSR_COMPAT, FSRCNNX_COMPAT, VSR_COMPAT) | yes | — | — | Використаний метод |
-| processing_time_sec | float | yes | — | ≥ 0.0 | Час обробки в секундах |
-
-Invariants:
-- `H_out == input_H × scale_factor`
-- `W_out == input_W × scale_factor`
-- `image.dtype == float32`
-
-### 01_08. RestorationConfig  {#SP_WUS_01_08}
-
-Конфігурація етапу відновлення зображення (DeBlur + FFT).
-
-Fields:
-| Field | Type | Required | Default | Constraints | Description |
-|-------|------|----------|---------|-------------|-------------|
-| enabled | bool | yes | false | — | Чи увімкнений етап відновлення |
-| deblur_method | enum(NONE, WIENER, RICHARDSON_LUCY, BLIND, NAFNET, RESTORMER) | yes | NONE | — | Метод деконволюції |
-| fft_enhance | enum(NONE, HIGH_BOOST, HOMOMORPHIC, BANDPASS) | yes | NONE | — | Метод FFT-підсилення контрасту |
-| psf_estimation | enum(NONE, FFT_AUTO, GAUSSIAN, DISK) | no | NONE | — | Спосіб оцінки PSF |
-| psf_kernel_size | int | no | 15 | odd; 3..51 | Розмір ядра PSF |
-| psf_sigma | float | no | 2.0 | > 0.0 | Sigma для GAUSSIAN PSF |
-| psf_radius | float | no | 5.0 | > 0.0 | Радіус для DISK PSF |
-| wiener_snr | float | no | 30.0 | > 0.0 | Estimated SNR для Wiener filter (дБ) |
-| rl_iterations | int | no | 30 | 1..500 | Кількість ітерацій Richardson-Lucy |
-| deblur_model_path | string or null | no | null | Файл має існувати для NAFNET, RESTORMER | Шлях до ваг нейромережі DeBlur |
-| high_boost_factor | float | no | 1.5 | > 1.0 | Коефіцієнт підсилення для HIGH_BOOST |
-| homomorphic_gamma_l | float | no | 0.5 | > 0.0; < gamma_h | Low-frequency gain для HOMOMORPHIC |
-| homomorphic_gamma_h | float | no | 2.0 | > gamma_l | High-frequency gain для HOMOMORPHIC |
-| bandpass_low_cutoff | float | no | 0.05 | ∈ (0.0, 1.0); < high_cutoff | Нижня частота (відносно Nyquist) |
-| bandpass_high_cutoff | float | no | 0.8 | ∈ (0.0, 1.0); > low_cutoff | Верхня частота (відносно Nyquist) |
-| device | enum(CPU, GPU) | no | CPU | — | Пристрій для neural deblur |
-
-Invariants:
-- Якщо `deblur_method ∈ {WIENER, RICHARDSON_LUCY}` та `psf_estimation == NONE`: потрібно задати або GAUSSIAN, або DISK як PSF
-- Якщо `deblur_method ∈ {NAFNET, RESTORMER}`: `deblur_model_path` обов'язковий
-- Якщо `deblur_method == BLIND`: `psf_estimation` ігнорується (PSF оцінюється автоматично)
-- `enabled == false` → весь етап пропускається, інші поля ігноруються
-- `deblur_method == NONE AND fft_enhance == NONE AND enabled == true` → warning, фактично no-op
-- **Legacy FFT fields** (`fft_enhance`, `high_boost_factor`, `homomorphic_gamma_*`, `bandpass_*`): збережені для зворотної сумісності з legacy PipelineMode. При використанні flexible stages (PipelineStageFlags) — FFT фільтрація налаштовується через окремий FFTFilterConfig (01_23), а `fft_enhance` в RestorationConfig ігнорується. RunPipeline ніколи не застосовує обидва одночасно: legacy mode використовує RestoreImage з FFT, flexible mode використовує ApplyFFTFilter
-
-### 01_09. FocusMeasure  {#SP_WUS_01_09}
-
-Результат оцінки фокусу зображення через частотний аналіз.
-
-Fields:
-| Field | Type | Required | Default | Constraints | Description |
-|-------|------|----------|---------|-------------|-------------|
-| score | float | yes | — | ∈ [0.0, 1.0] | Нормалізована оцінка різкості (1.0 = ідеально різке) |
-| high_freq_energy | float | yes | — | ≥ 0.0 | Енергія високочастотних компонент |
-| total_energy | float | yes | — | > 0.0 | Загальна спектральна енергія |
-| is_in_focus | bool | yes | — | — | true якщо score > focus_threshold |
-
-Invariants:
-- `score == high_freq_energy / total_energy` (нормалізоване)
-- `high_freq_energy ≤ total_energy` (high_freq — підмножина спектру, тому score ∈ [0.0, 1.0])
-- `total_energy > 0` (ненульове зображення)
-
-### 01_10. PSFEstimate  {#SP_WUS_01_10}
-
-Оцінка Point Spread Function оптичної системи.
-
-Fields:
-| Field | Type | Required | Default | Constraints | Description |
-|-------|------|----------|---------|-------------|-------------|
-| kernel | ndarray[K, K] | yes | — | float32; сума = 1.0; K = psf_kernel_size | Ядро PSF (нормалізоване) |
-| kernel_size | int | yes | — | odd; 3..51 | Розмір ядра |
-| estimation_method | enum(FFT_AUTO, GAUSSIAN, DISK, BLIND) | yes | — | — | Метод оцінки |
-| blur_type | enum(GAUSSIAN, DISK, MOTION, UNKNOWN) | no | UNKNOWN | — | Виявлений тип розмиття |
-| estimated_radius | float | no | null | > 0.0, якщо задано | Оцінений радіус розмиття в пікселях |
-
-Invariants:
-- `kernel.shape == (kernel_size, kernel_size)`
-- `ABS(SUM(kernel) - 1.0) < EPSILON` (нормалізованість)
-- Усі значення `kernel` ≥ 0
-
-### 01_11. RestorationResult  {#SP_WUS_01_11}
-
-Результат етапу відновлення зображення.
-
-Fields:
-| Field | Type | Required | Default | Constraints | Description |
-|-------|------|----------|---------|-------------|-------------|
-| image | ndarray[H, W, C] | yes | — | float32; значення ∈ [0.0, 1.0] | Відновлене зображення |
-| deblur_method | enum(NONE, WIENER, RICHARDSON_LUCY, BLIND, NAFNET, RESTORMER) | yes | — | — | Застосований метод DeBlur |
-| fft_method | enum(NONE, HIGH_BOOST, HOMOMORPHIC, BANDPASS) | yes | — | — | Застосований метод FFT |
-| psf_estimate | PSFEstimate or null | no | null | — | Оцінена PSF (якщо використовувалась) |
-| focus_before | FocusMeasure | yes | — | — | Різкість до відновлення |
-| focus_after | FocusMeasure | yes | — | — | Різкість після відновлення |
-| processing_time_sec | float | yes | — | ≥ 0.0 | Час обробки в секундах |
-
-Invariants:
-- `image` має ті ж просторові розміри (H, W, C), що й вхідне зображення
-- `image.dtype == float32`
-
-Expected outcomes (порушення не є помилкою, але генерує warning у лозі):
-- `focus_after.score ≥ focus_before.score` — restoration має покращувати різкість. Порушується при: невірній PSF, deblur на вже різкому зображенні, over-sharpening. Логувати як WARNING, не зупиняти піпелайн
+> Див. [SP_DBL](./deblur.sp.md) — RestorationResult
 
 ### 01_12. QualityMetrics  {#SP_WUS_01_12}
 
@@ -358,66 +190,17 @@ Invariants:
 - Якщо `type == DIRECTORY`: `directory_path` обов'язковий і директорія має існувати
 - Якщо `type == IP_CAMERA` і `stream_url` містить credentials: зовнішні представлення конфігурації (логи, SSE/status payloads, збережені reports/config snapshots) повинні редагувати пароль у вигляді `user:***@host`
 
-### 01_16. CameraConfig  {#SP_WUS_01_16}
+### 01_16. CameraConfig    {#SP_WUS_01_16}
 
-Конфігурація налаштування параметрів камери. Підтримує фіксований та адаптивний режими.
-Застосовується лише для локальної камери (FrameSourceConfig.type == CAMERA); для IP_CAMERA, FILE, DIRECTORY — ігнорується.
+> Див. [SP_CAM](./camera_configurator.sp.md) — CameraConfig
 
-Fields:
-| Field | Type | Required | Default | Constraints | Description |
-|-------|------|----------|---------|-------------|-------------|
-| enabled | bool | yes | true | — | Чи застосовувати налаштування |
-| adaptive | bool | no | false | — | Адаптивний режим: аналіз гістограми та авто-підбір exposure/gain/contrast |
-| target_brightness | int | no | 120 | 40..220 | Цільова середня яскравість для adaptive mode (8-bit scale) |
-| adaptation_interval_sec | float | no | 5.0 | ≥ 1.0 | Інтервал ре-адаптації у video stream mode (секунди) |
-| brightness_change_threshold | float | no | 0.15 | ∈ (0.0, 1.0) | Мін. зміна яскравості для тригеру ре-адаптації (відносно поточної) |
-| sharpness | int or null | no | 1 | Залежить від камери (типово 1..10) | Мінімальний hardware sharpening — уникаємо подвійної обробки з DeBlur/SR |
-| contrast | int or null | no | null | Залежить від камери | Нейтральний або стандартний contrast. null = залишити default камери. В adaptive mode — авто |
-| brightness_hw | int or null | no | null | Залежить від камери | Hardware brightness. null = залишити default. В adaptive mode — авто |
-| gain | int or null | no | 0 | Залежить від камери (типово 0..100) | Мінімальний gain. В adaptive mode: підвищується лише при недостатній exposure |
-| saturation | int or null | no | null | Залежить від камери | null = залишити default камери |
-| gamma | int or null | no | null | Залежить від камери | null = залишити default камери |
-| resolution_width | int or null | no | null | > 0, якщо задано | Бажана ширина. null = залишити поточну |
-| resolution_height | int or null | no | null | > 0, якщо задано | Бажана висота. null = залишити поточну |
-| backlight_compensation | int or null | no | null | Залежить від камери | null = залишити default камери |
-| power_line_frequency | enum(DISABLED, 50HZ, 60HZ) or null | no | null | — | Антимерехтіння. null = залишити default камери |
+### 01_17. CameraCapabilities    {#SP_WUS_01_17}
 
-Invariants:
-- `enabled == false` → всі інші поля ігноруються, камера використовується з поточними налаштуваннями
-- `adaptive == true` → `contrast`, `brightness_hw`, `gain` можуть автоматично змінюватися; явно задані значення використовуються як initial/fallback
-- `adaptive == false` → фіксовані значення, одноразове застосування
-- Поля зі значенням `null` залишають поточний параметр камери без змін
-- Фактичне значення обмежене діапазоном конкретної камери — якщо задане значення за межами [min, max] камери, застосовується найближче допустиме
+> Див. [SP_CAM](./camera_configurator.sp.md) — CameraCapabilities
 
-### 01_17. CameraCapabilities  {#SP_WUS_01_17}
+### 01_18. CameraControlInfo    {#SP_WUS_01_18}
 
-Перелік підтримуваних параметрів конкретної камери (read-only, заповнюється при опитуванні).
-
-Fields:
-| Field | Type | Required | Default | Constraints | Description |
-|-------|------|----------|---------|-------------|-------------|
-| camera_index | int | yes | — | ≥ 0 | Індекс камери |
-| camera_name | string | yes | — | — | Назва камери (Card type з V4L2) |
-| supported_resolutions | list[tuple[int, int]] | yes | — | non-empty | Доступні роздільності (width, height) |
-| controls | list[CameraControlInfo] | yes | — | — | Список доступних параметрів з їх діапазонами |
-
-### 01_18. CameraControlInfo  {#SP_WUS_01_18}
-
-Інформація про один параметр камери.
-
-Fields:
-| Field | Type | Required | Default | Constraints | Description |
-|-------|------|----------|---------|-------------|-------------|
-| name | string | yes | — | non-empty | Назва параметра (brightness, contrast, ...) |
-| min_value | int | yes | — | — | Мінімальне значення |
-| max_value | int | yes | — | ≥ min_value | Максимальне значення |
-| step | int | yes | 1 | > 0 | Крок зміни |
-| default_value | int | yes | — | ∈ [min_value, max_value] | Значення за замовчуванням |
-| current_value | int | yes | — | ∈ [min_value, max_value] | Поточне значення |
-
-Invariants:
-- `min_value ≤ default_value ≤ max_value`
-- `min_value ≤ current_value ≤ max_value`
+> Див. [SP_CAM](./camera_configurator.sp.md) — CameraControlInfo
 
 ### 01_19. ComparisonReport  {#SP_WUS_01_19}
 
@@ -453,111 +236,29 @@ Invariants:
 - `output_image_path` вказує на фактично збережений файл
 - `mode` унікальний в межах одного ComparisonReport (один режим — один запис)
 
-### 01_21. PreCorrectionConfig  {#SP_WUS_01_21}
+### 01_21. PreCorrectionConfig    {#SP_WUS_01_21}
 
-Конфігурація етапу програмної попередньої корекції зображення (етап [2]).
+> Див. [SP_PCR](./pre_correction.sp.md) — PreCorrectionConfig
 
-Fields:
-| Field | Type | Required | Default | Constraints | Description |
-|-------|------|----------|---------|-------------|-------------|
-| enabled | bool | yes | false | — | Чи увімкнений етап |
-| gamma_correction | bool | no | true | — | Автоматична gamma-корекція за формою гістограми |
-| gamma_target | float | no | 1.0 | ∈ (0.1, 5.0) | Цільове значення gamma (1.0 = без зміни, < 1.0 = яскравіше, > 1.0 = темніше). Ігнорується якщо gamma_correction = false |
-| white_balance | bool | no | true | — | Автоматичний баланс білого (gray world assumption) |
-| auto_levels | bool | no | false | — | Автоматичне розтягування динамічного діапазону |
-| levels_clip_percent | float | no | 0.5 | ∈ (0.0, 5.0) | Відсоток відсікання з кожного краю гістограми для auto_levels |
-| exposure_compensation | float | no | 0.0 | ∈ (-2.0, 2.0) | Програмна компенсація експозиції (EV). 0.0 = без зміни |
+### 01_22. PreCorrectionResult    {#SP_WUS_01_22}
 
-Invariants:
-- `enabled == false` → весь етап пропускається, інші поля ігноруються
-- Порядок застосування: white_balance → exposure_compensation → gamma_correction → auto_levels
-- Кожен підметод незалежний: можна увімкнути лише white_balance без gamma
+> Див. [SP_PCR](./pre_correction.sp.md) — PreCorrectionResult
 
-### 01_22. PreCorrectionResult  {#SP_WUS_01_22}
+### 01_23. FFTFilterConfig    {#SP_WUS_01_23}
 
-Результат програмної попередньої корекції.
+> Див. [SP_FFT](./fft_filter.sp.md) — FFTFilterConfig
 
-Fields:
-| Field | Type | Required | Default | Constraints | Description |
-|-------|------|----------|---------|-------------|-------------|
-| image | ndarray[H, W, C] | yes | — | float32; значення ∈ [0.0, 1.0] | Скориговане зображення |
-| applied_gamma | float | no | null | > 0.0 | Фактично застосоване gamma (null якщо gamma_correction = false) |
-| white_balance_gains | tuple[float, float, float] or null | no | null | — | RGB gains для WB (null якщо white_balance = false) |
-| processing_time_sec | float | yes | — | ≥ 0.0 | Час обробки в секундах |
+### 01_24. FFTFilterResult    {#SP_WUS_01_24}
 
-Invariants:
-- `image` має ті ж просторові розміри (H, W, C), що й вхідне зображення
-- `image.dtype == float32`
+> Див. [SP_FFT](./fft_filter.sp.md) — FFTFilterResult
 
-### 01_23. FFTFilterConfig  {#SP_WUS_01_23}
+### 01_25. AICorrectionConfig    {#SP_WUS_01_25}
 
-Конфігурація пост-апскейл FFT-фільтрації (етап [7]). Окремий від RestorationConfig.
+> Див. [SP_AIC](./ai_correction.sp.md) — AICorrectionConfig
 
-Fields:
-| Field | Type | Required | Default | Constraints | Description |
-|-------|------|----------|---------|-------------|-------------|
-| enabled | bool | yes | false | — | Чи увімкнений етап |
-| method | enum(HIGH_BOOST, HOMOMORPHIC, BANDPASS) | yes | HIGH_BOOST | — | Метод FFT-фільтрації |
-| high_boost_factor | float | no | 1.5 | > 1.0 | Коефіцієнт підсилення для HIGH_BOOST |
-| homomorphic_gamma_l | float | no | 0.5 | > 0.0; < gamma_h | Low-frequency gain для HOMOMORPHIC |
-| homomorphic_gamma_h | float | no | 2.0 | > gamma_l | High-frequency gain для HOMOMORPHIC |
-| bandpass_low_cutoff | float | no | 0.05 | ∈ (0.0, 1.0); < high_cutoff | Нижня частота (відносно Nyquist) |
-| bandpass_high_cutoff | float | no | 0.8 | ∈ (0.0, 1.0); > low_cutoff | Верхня частота (відносно Nyquist) |
+### 01_26. AICorrectionResult    {#SP_WUS_01_26}
 
-Invariants:
-- `enabled == false` → весь етап пропускається
-- Параметри фільтрації відповідають вибраному `method`: `high_boost_factor` для HIGH_BOOST, `gamma_l/h` для HOMOMORPHIC, `cutoff` для BANDPASS
-- Працює на luma-каналі (Y), chroma зберігається незмінною
-
-### 01_24. FFTFilterResult  {#SP_WUS_01_24}
-
-Результат пост-апскейл FFT-фільтрації.
-
-Fields:
-| Field | Type | Required | Default | Constraints | Description |
-|-------|------|----------|---------|-------------|-------------|
-| image | ndarray[H, W, C] | yes | — | float32; значення ∈ [0.0, 1.0] | Відфільтроване зображення |
-| method | enum(HIGH_BOOST, HOMOMORPHIC, BANDPASS) | yes | — | — | Застосований метод |
-| processing_time_sec | float | yes | — | ≥ 0.0 | Час обробки в секундах |
-
-Invariants:
-- `image` має ті ж просторові розміри, що й вхідне
-- `image.dtype == float32`
-
-### 01_25. AICorrectionConfig  {#SP_WUS_01_25}
-
-Конфігурація етапу нейромережевої пост-корекції (етап [8]).
-
-Fields:
-| Field | Type | Required | Default | Constraints | Description |
-|-------|------|----------|---------|-------------|-------------|
-| enabled | bool | yes | false | — | Чи увімкнений етап |
-| model_type | enum(GENERAL_ENHANCE, DENOISE, FACE_RESTORE, ARTIFACT_REMOVE) | yes | GENERAL_ENHANCE | — | Тип моделі |
-| model_path | string | no | null | Файл має існувати, якщо задано | Шлях до ваг моделі |
-| strength | float | no | 0.8 | ∈ [0.0, 1.0] | Ступінь корекції (0.0 = bypass, 1.0 = повна заміна на AI output) |
-| device | enum(CPU, GPU) | no | CPU | — | Пристрій для inference |
-
-Invariants:
-- `enabled == false` → весь етап пропускається
-- `strength == 0.0` → фактично bypass (вхід = вихід), але processing_time рахується
-- `model_path` обов'язковий якщо `enabled == true`
-- Результат: `output = (1 - strength) × input + strength × ai_output`
-
-### 01_26. AICorrectionResult  {#SP_WUS_01_26}
-
-Результат нейромережевої пост-корекції.
-
-Fields:
-| Field | Type | Required | Default | Constraints | Description |
-|-------|------|----------|---------|-------------|-------------|
-| image | ndarray[H, W, C] | yes | — | float32; значення ∈ [0.0, 1.0] | Скориговане зображення |
-| model_type | enum(GENERAL_ENHANCE, DENOISE, FACE_RESTORE, ARTIFACT_REMOVE) | yes | — | — | Використаний тип моделі |
-| strength | float | yes | — | ∈ [0.0, 1.0] | Застосована сила корекції |
-| processing_time_sec | float | yes | — | ≥ 0.0 | Час обробки |
-
-Invariants:
-- `image` має ті ж розміри, що й вхідне
-- `image.dtype == float32`
+> Див. [SP_AIC](./ai_correction.sp.md) — AICorrectionResult
 
 ### 01_27. PipelineStageFlags  {#SP_WUS_01_27}
 
@@ -607,101 +308,13 @@ Invariants:
 
 ## 02. Contracts  {#SP_WUS_02}
 
-### 02_01. QueryCameraCapabilities  {#SP_WUS_02_01}
+### 02_01. QueryCameraCapabilities    {#SP_WUS_02_01}
 
-Purpose: Опитування камери — отримання списку підтримуваних параметрів та їх діапазонів.
+> Див. [SP_CAM](./camera_configurator.sp.md) — QueryCameraCapabilities
 
-Input:
-| Parameter | Type | Required | Constraints |
-|-----------|------|----------|-------------|
-| camera_index | int | yes | ≥ 0 |
+### 02_02. ConfigureCamera    {#SP_WUS_02_02}
 
-Output:
-| Field | Type | Description |
-|-------|------|-------------|
-| capabilities | CameraCapabilities | Інформація про камеру та доступні контроли |
-
-Errors:
-| Code | Condition | Guidance |
-|------|-----------|----------|
-| CAMERA_NOT_FOUND | Камера з вказаним індексом не існує | Перевірити підключення камери |
-| CAMERA_BUSY | Камера зайнята іншим процесом | Закрити інші програми, що використовують камеру |
-
-Processing logic (pseudocode):
-
-    FUNCTION QueryCameraCapabilities(camera_index):
-        device = OPEN_CAMERA(camera_index)
-        IF device IS NULL: RAISE CAMERA_NOT_FOUND
-
-        name = GET_CAMERA_NAME(device)
-        resolutions = LIST_SUPPORTED_RESOLUTIONS(device)
-        controls = []
-        FOR ctrl IN LIST_V4L2_CONTROLS(device):
-            controls.APPEND(CameraControlInfo(
-                name=ctrl.name,
-                min_value=ctrl.min, max_value=ctrl.max,
-                step=ctrl.step, default_value=ctrl.default,
-                current_value=ctrl.current
-            ))
-        CLOSE(device)
-
-        RETURN CameraCapabilities(camera_index, name, resolutions, controls)
-
-### 02_02. ConfigureCamera  {#SP_WUS_02_02}
-
-Purpose: Застосування оптимальних налаштувань камери для постобробки.
-
-Input:
-| Parameter | Type | Required | Constraints |
-|-----------|------|----------|-------------|
-| camera_index | int | yes | ≥ 0 |
-| config | CameraConfig | yes | enabled == true |
-
-Output:
-| Field | Type | Description |
-|-------|------|-------------|
-| applied | dict[string, int] | Фактично застосовані параметри (name → value) |
-| skipped | list[string] | Параметри, які камера не підтримує (пропущені) |
-| clamped | dict[string, tuple[int, int]] | Параметри, значення яких обрізано до діапазону камери (name → (requested, applied)) |
-
-Errors:
-| Code | Condition | Guidance |
-|------|-----------|----------|
-| CAMERA_NOT_FOUND | Камера не існує | Перевірити підключення |
-| CAMERA_BUSY | Камера зайнята | Закрити інші програми |
-
-Processing logic (pseudocode):
-
-    FUNCTION ConfigureCamera(camera_index, config):
-        IF NOT config.enabled: RETURN ({}, [], {})
-
-        capabilities = QueryCameraCapabilities(camera_index)
-        supported = {c.name: c FOR c IN capabilities.controls}
-
-        applied = {}
-        skipped = []
-        clamped = {}
-
-        FOR (param_name, requested_value) IN config.as_dict():
-            IF requested_value IS NULL: CONTINUE
-            IF param_name NOT IN supported:
-                skipped.APPEND(param_name)
-                CONTINUE
-
-            ctrl = supported[param_name]
-            actual = CLAMP(requested_value, ctrl.min_value, ctrl.max_value)
-            IF actual != requested_value:
-                clamped[param_name] = (requested_value, actual)
-
-            SET_CAMERA_CONTROL(camera_index, param_name, actual)
-            applied[param_name] = actual
-
-        // Resolution (окремий механізм)
-        IF config.resolution_width IS NOT NULL AND config.resolution_height IS NOT NULL:
-            SET_RESOLUTION(camera_index, config.resolution_width, config.resolution_height)
-            applied["resolution"] = (config.resolution_width, config.resolution_height)
-
-        RETURN (applied, skipped, clamped)
+> Див. [SP_CAM](./camera_configurator.sp.md) — ConfigureCamera
 
 ### 02_03. CaptureFrames  {#SP_WUS_02_03}
 
@@ -752,439 +365,29 @@ Processing logic (pseudocode):
         IF frames IS EMPTY: RAISE EMPTY_SOURCE
         RETURN frames
 
-### 02_04. AnalyzeMotion  {#SP_WUS_02_04}
+### 02_04. AnalyzeMotion    {#SP_WUS_02_04}
 
-Purpose: Аналіз руху між двома кадрами з класифікацією типу та виділенням спільного регіону.
+> Див. [SP_MOT](./motion_analysis.sp.md) — AnalyzeMotion
 
-Input:
-| Parameter | Type | Required | Constraints |
-|-----------|------|----------|-------------|
-| frame_a | Frame | yes | Reference frame |
-| frame_b | Frame | yes | Ті ж розміри, що й frame_a |
-| threshold | float | yes | > 0.0 |
-| method | enum(MAE, SSIM) | yes | — |
-| min_overlap_ratio | float | no | 0.5 | ∈ (0.0, 1.0); мін. частка overlap для SHIFTED |
-| static_pixel_threshold | float | no | 0.05 | > 0.0; поріг різниці для маски статичних пікселів |
+### 02_05. AccumulateFrames    {#SP_WUS_02_05}
 
-Output:
-| Field | Type | Description |
-|-------|------|-------------|
-| result | MotionResult | Результат аналізу з класифікацією, зміщенням або маскою |
+> Див. [SP_TAC](./temporal_accumulation.sp.md) — AccumulateFrames
 
-Errors:
-| Code | Condition | Guidance |
-|------|-----------|----------|
-| DIMENSION_MISMATCH | Кадри мають різні розміри (width, height, channels) | Передати кадри одного розміру |
+### 02_06. MeasureFocus    {#SP_WUS_02_06}
 
-Processing logic (pseudocode):
+> Див. [SP_DBL](./deblur.sp.md) — MeasureFocus
 
-    FUNCTION AnalyzeMotion(frame_a, frame_b, threshold, method, min_overlap_ratio, static_pixel_threshold):
-        IF frame_a.shape != frame_b.shape: RAISE DIMENSION_MISMATCH
+### 02_07. EstimatePSF    {#SP_WUS_02_07}
 
-        a = TO_FLOAT32(frame_a.pixels)
-        b = TO_FLOAT32(frame_b.pixels)
+> Див. [SP_DBL](./deblur.sp.md) — EstimatePSF
 
-        // 1. Global score
-        IF method == MAE:
-            score = MEAN(ABS(a - b))
-            is_below_threshold = score < threshold
-        ELSE IF method == SSIM:
-            score = COMPUTE_SSIM(a, b)
-            is_below_threshold = score > threshold
+### 02_08. RestoreImage    {#SP_WUS_02_08}
 
-        // 2. STATIC — нижче порогу
-        IF is_below_threshold:
-            RETURN MotionResult(STATIC, score, threshold, method)
+> Див. [SP_DBL](./deblur.sp.md) — RestoreImage
 
-        // 3. Motion detected — classify type
-        // Estimate global displacement via phase correlation
-        (dx, dy), confidence = PHASE_CORRELATE(TO_GRAY(a), TO_GRAY(b))
+### 02_09. UpscaleImage    {#SP_WUS_02_09}
 
-        // Check if displacement explains most of the difference (global shift)
-        IF confidence > 0.5 AND (ABS(dx) > 0.5 OR ABS(dy) > 0.5):
-            // Compute overlap ROI
-            H, W = a.shape[:2]
-            x = MAX(0, ROUND(dx))
-            y = MAX(0, ROUND(dy))
-            w = W - ABS(ROUND(dx))
-            h = H - ABS(ROUND(dy))
-            overlap_ratio = (w × h) / (W × H)
-
-            IF overlap_ratio >= min_overlap_ratio:
-                RETURN MotionResult(SHIFTED, score, threshold, method,
-                    displacement=(dx, dy),
-                    overlap_roi=(x, y, w, h),
-                    overlap_ratio=overlap_ratio)
-
-        // 4. LOCAL_MOTION — build static pixel mask
-        diff = ABS(a - b)
-        IF a.channels == 3:
-            diff_gray = MEAN(diff, axis=2)
-        ELSE:
-            diff_gray = diff
-        static_mask = diff_gray < static_pixel_threshold
-        static_ratio = MEAN(static_mask)
-
-        RETURN MotionResult(LOCAL_MOTION, score, threshold, method,
-            static_mask=static_mask,
-            static_ratio=static_ratio)
-
-### 02_05. AccumulateFrames  {#SP_WUS_02_05}
-
-Purpose: Часове накопичення — об'єднання N кадрів. Підтримує mask-aware accumulation
-для кадрів з масками статичних пікселів (від AnalyzeMotion LOCAL_MOTION).
-
-Input:
-| Parameter | Type | Required | Constraints |
-|-----------|------|----------|-------------|
-| frames | list[Frame] | yes | ≥ 2 кадри; всі однакового розміру (caller відповідає за ROI-нормалізацію) |
-| config | AccumulationConfig | yes | Валідна конфігурація |
-| masks | list[ndarray[H, W] or null] or null | no | null | Якщо задано: len == len(frames); кожна маска — bool ndarray або null (null = всі пікселі валідні). Використовується для LOCAL_MOTION кадрів |
-
-Output:
-| Field | Type | Description |
-|-------|------|-------------|
-| result | AccumulationResult | Накопичене зображення та метадані |
-
-Errors:
-| Code | Condition | Guidance |
-|------|-----------|----------|
-| INSUFFICIENT_FRAMES | len(frames) < 2 | Передати більше кадрів |
-| DIMENSION_MISMATCH | Кадри мають різні розміри | Caller повинен нормалізувати розміри (ROI-crop) перед викликом |
-| REGISTRATION_FAILED | Субпіксельна реєстрація не змогла знайти зміщення (низький контраст) | Спробувати інший метод (MEAN, MEDIAN) |
-| MASK_DIMENSION_MISMATCH | Маска має інші розміри, ніж кадр | Перевірити формування масок |
-
-Processing logic (pseudocode):
-
-    FUNCTION AccumulateFrames(frames, config, masks):
-        IF len(frames) < 2: RAISE INSUFFICIENT_FRAMES
-        VALIDATE_SAME_DIMENSIONS(frames)
-        IF masks IS NOT NULL AND len(masks) != len(frames): RAISE MASK_DIMENSION_MISMATCH
-
-        float_frames = [TO_FLOAT32(f.pixels) FOR f IN frames]
-
-        // Build combined mask: per-pixel count of valid contributions
-        IF masks IS NOT NULL:
-            combined_masks = []
-            FOR i, m IN ENUMERATE(masks):
-                IF m IS NOT NULL:
-                    VALIDATE(m.shape == float_frames[i].shape[:2])
-                    combined_masks.APPEND(m)
-                ELSE:
-                    combined_masks.APPEND(ONES(float_frames[i].shape[:2], dtype=bool))
-            has_masks = true
-        ELSE:
-            has_masks = false
-
-        IF config.strategy == MEAN:
-            IF has_masks:
-                // Masked mean: sum(pixel × mask) / sum(mask) per pixel
-                weighted_sum = ZEROS_LIKE(float_frames[0])
-                count = ZEROS(float_frames[0].shape[:2])
-                FOR i, f IN ENUMERATE(float_frames):
-                    mask_3c = EXPAND_MASK_TO_CHANNELS(combined_masks[i], f.channels)
-                    weighted_sum += f × mask_3c
-                    count += combined_masks[i]
-                result_image = weighted_sum / MAX(count, 1)[..., NEWAXIS]
-            ELSE:
-                result_image = PIXEL_WISE_MEAN(float_frames)
-            offsets = null
-
-        ELSE IF config.strategy == MEDIAN:
-            IF has_masks:
-                // Masked median: per-pixel median only over valid frames
-                result_image = MASKED_PIXEL_WISE_MEDIAN(float_frames, combined_masks)
-            ELSE:
-                result_image = PIXEL_WISE_MEDIAN(float_frames)
-            offsets = null
-
-        ELSE IF config.strategy == WEIGHTED:
-            weights = []
-            FOR f IN float_frames:
-                noise = ESTIMATE_NOISE(f, config.noise_estimation)
-                weights.APPEND(1.0 / MAX(noise, EPSILON))
-            NORMALIZE(weights)
-            IF has_masks:
-                result_image = MASKED_WEIGHTED_MEAN(float_frames, weights, combined_masks)
-            ELSE:
-                result_image = WEIGHTED_MEAN(float_frames, weights)
-            offsets = null
-
-        ELSE IF config.strategy == SUBPIXEL:
-            reference = float_frames[0]
-            offsets = []
-            FOR f IN float_frames:
-                shift = PHASE_CORRELATION(reference, f)
-                IF shift IS NULL: RAISE REGISTRATION_FAILED
-                offsets.APPEND(shift)
-            result_image = FUSE_ON_HR_GRID(float_frames, offsets)
-
-        RETURN AccumulationResult(result_image, len(frames), config.strategy, offsets)
-
-### 02_06. MeasureFocus  {#SP_WUS_02_06}
-
-Purpose: Оцінка різкості зображення через аналіз частотного спектру (FFT).
-
-Input:
-| Parameter | Type | Required | Constraints |
-|-----------|------|----------|-------------|
-| image | ndarray[H, W, C] | yes | float32; значення ∈ [0.0, 1.0] |
-| high_freq_threshold | float | no | 0.3 | ∈ (0.0, 1.0); частка Nyquist-частоти |
-| focus_threshold | float | no | 0.15 | ∈ (0.0, 1.0) | Поріг для класифікації is_in_focus (score > focus_threshold → in focus) |
-
-Output:
-| Field | Type | Description |
-|-------|------|-------------|
-| result | FocusMeasure | Оцінка різкості |
-
-Errors:
-| Code | Condition | Guidance |
-|------|-----------|----------|
-| ZERO_IMAGE | Зображення повністю чорне (всі пікселі = 0) | Перевірити вхідні дані |
-
-Processing logic (pseudocode):
-
-    FUNCTION MeasureFocus(image, high_freq_threshold):
-        IF MAX(image) == 0: RAISE ZERO_IMAGE
-
-        gray = TO_GRAYSCALE(image) IF image.channels == 3 ELSE image
-        spectrum = FFT_2D(gray)
-        magnitude = ABS(spectrum)
-
-        total_energy = SUM(magnitude^2)
-        // Маска високих частот: відстань від центру > threshold × max_radius
-        high_mask = DISTANCE_FROM_CENTER(spectrum.shape) > high_freq_threshold × MAX_RADIUS
-        high_freq_energy = SUM(magnitude[high_mask]^2)
-
-        score = high_freq_energy / total_energy
-        is_in_focus = score > focus_threshold
-
-        RETURN FocusMeasure(score, high_freq_energy, total_energy, is_in_focus)
-
-### 02_07. EstimatePSF  {#SP_WUS_02_07}
-
-Purpose: Оцінка Point Spread Function (PSF) оптичної системи камери.
-
-Input:
-| Parameter | Type | Required | Constraints |
-|-----------|------|----------|-------------|
-| image | ndarray[H, W, C] | yes | float32; значення ∈ [0.0, 1.0] |
-| method | enum(FFT_AUTO, GAUSSIAN, DISK) | yes | — |
-| kernel_size | int | yes | odd; 3..51 |
-| sigma | float | no | > 0.0 | Для GAUSSIAN |
-| radius | float | no | > 0.0 | Для DISK |
-
-Output:
-| Field | Type | Description |
-|-------|------|-------------|
-| psf | PSFEstimate | Оцінене ядро PSF |
-
-Errors:
-| Code | Condition | Guidance |
-|------|-----------|----------|
-| PSF_ESTIMATION_FAILED | FFT_AUTO не зміг виявити характерний паттерн blur | Спробувати GAUSSIAN або DISK з ручними параметрами |
-| INVALID_KERNEL_SIZE | kernel_size < 3 або парне | Задати непарне значення ≥ 3 |
-
-Processing logic (pseudocode):
-
-    FUNCTION EstimatePSF(image, method, kernel_size, sigma, radius):
-        IF kernel_size < 3 OR kernel_size % 2 == 0: RAISE INVALID_KERNEL_SIZE
-
-        IF method == GAUSSIAN:
-            kernel = GAUSSIAN_KERNEL(kernel_size, sigma)
-            blur_type = GAUSSIAN
-            estimated_radius = sigma × 2
-
-        ELSE IF method == DISK:
-            kernel = DISK_KERNEL(kernel_size, radius)
-            blur_type = DISK
-            estimated_radius = radius
-
-        ELSE IF method == FFT_AUTO:
-            gray = TO_GRAYSCALE(image)
-            spectrum = FFT_2D(gray)
-            // Аналіз спаду амплітуди в частотній області
-            // Gaussian blur → spectrum спадає як Gaussian
-            // Disk blur → spectrum має характерні нулі (Airy pattern)
-            (blur_type, estimated_radius) = ANALYZE_SPECTRAL_FALLOFF(spectrum)
-            IF blur_type == UNKNOWN: RAISE PSF_ESTIMATION_FAILED
-            kernel = RECONSTRUCT_PSF(blur_type, estimated_radius, kernel_size)
-
-        kernel = kernel / SUM(kernel)  // Нормалізація
-        RETURN PSFEstimate(kernel, kernel_size, method, blur_type, estimated_radius)
-
-### 02_08. RestoreImage  {#SP_WUS_02_08}
-
-Purpose: Відновлення зображення — DeBlur та/або FFT-підсилення контрасту.
-
-Input:
-| Parameter | Type | Required | Constraints |
-|-----------|------|----------|-------------|
-| image | ndarray[H, W, C] | yes | float32; значення ∈ [0.0, 1.0] |
-| config | RestorationConfig | yes | enabled == true |
-| psf | PSFEstimate or null | no | Обов'язковий для WIENER, RICHARDSON_LUCY |
-
-Output:
-| Field | Type | Description |
-|-------|------|-------------|
-| result | RestorationResult | Відновлене зображення та метадані |
-
-Errors:
-| Code | Condition | Guidance |
-|------|-----------|----------|
-| PSF_REQUIRED | deblur_method ∈ {WIENER, RICHARDSON_LUCY} і psf == null | Спершу запустити EstimatePSF або задати PSF вручну |
-| DEBLUR_MODEL_NOT_FOUND | deblur_model_path вказує на неіснуючий файл | Завантажити модель |
-| DEBLUR_DIVERGED | Richardson-Lucy ітерації не збіглися (значення ростуть) | Зменшити rl_iterations або перевірити PSF |
-| GPU_UNAVAILABLE | device = GPU, але GPU недоступний | Перемкнути на CPU |
-
-Processing logic (pseudocode):
-
-    FUNCTION RestoreImage(image, config, psf):
-        start_time = NOW()
-        focus_before = MeasureFocus(image)
-
-        // Luma-chroma separation: обробка лише Y каналу для уникнення хроматичних артефактів
-        IF image.channels == 3:
-            ycrcb = RGB_TO_YCrCb(image)
-            result = ycrcb[Y_CHANNEL]    // лише яскравість
-            chroma = ycrcb[Cr, Cb]       // зберігаємо незмінними
-        ELSE:
-            result = COPY(image)
-            chroma = NULL
-
-        // Етап 1: DeBlur (якщо задано) — працює лише на luma
-        IF config.deblur_method != NONE:
-            IF config.deblur_method == WIENER:
-                IF psf IS NULL: RAISE PSF_REQUIRED
-                spectrum = FFT_2D(result)
-                psf_spectrum = FFT_2D(PAD_TO(psf.kernel, result.shape))
-                // H_wiener = conj(H) / (|H|^2 + 1/SNR)
-                snr_linear = 10^(config.wiener_snr / 10)
-                result = IFFT_2D(WIENER_FILTER(spectrum, psf_spectrum, snr_linear))
-
-            ELSE IF config.deblur_method == RICHARDSON_LUCY:
-                IF psf IS NULL: RAISE PSF_REQUIRED
-                FOR i IN 1..config.rl_iterations:
-                    estimate = CONVOLVE(result, psf.kernel)
-                    ratio = image / MAX(estimate, EPSILON)
-                    correction = CORRELATE(ratio, psf.kernel)
-                    result = result × correction
-                    IF HAS_DIVERGED(result): RAISE DEBLUR_DIVERGED
-
-            ELSE IF config.deblur_method == BLIND:
-                (result, estimated_psf) = BLIND_DECONVOLUTION(result)
-                psf = estimated_psf
-
-            ELSE IF config.deblur_method IN {NAFNET, RESTORMER}:
-                IF NOT FILE_EXISTS(config.deblur_model_path): RAISE DEBLUR_MODEL_NOT_FOUND
-                model = LOAD_DEBLUR_MODEL(config.deblur_method, config.deblur_model_path, config.device)
-                result = model.INFERENCE(result)
-
-        // Етап 2: FFT enhancement (якщо задано)
-        IF config.fft_enhance != NONE:
-            IF config.fft_enhance == HIGH_BOOST:
-                blurred = GAUSSIAN_BLUR(result, sigma=1.0)
-                high_pass = result - blurred
-                result = result + config.high_boost_factor × high_pass
-
-            ELSE IF config.fft_enhance == HOMOMORPHIC:
-                log_image = LOG(result + EPSILON)
-                spectrum = FFT_2D(log_image)
-                // Фільтр: gamma_l для низьких частот, gamma_h для високих
-                filter = HOMOMORPHIC_FILTER(spectrum.shape, config.homomorphic_gamma_l, config.homomorphic_gamma_h)
-                filtered = IFFT_2D(spectrum × filter)
-                result = EXP(filtered) - EPSILON
-
-            ELSE IF config.fft_enhance == BANDPASS:
-                spectrum = FFT_2D(result)
-                mask = BANDPASS_MASK(spectrum.shape, config.bandpass_low_cutoff, config.bandpass_high_cutoff)
-                enhanced_spectrum = spectrum × (1 + mask)  // підсилення смуги
-                result = IFFT_2D(enhanced_spectrum)
-
-        result = CLIP(result, 0.0, 1.0)
-
-        // Merge luma back with original chroma
-        IF chroma IS NOT NULL:
-            result = YCrCb_TO_RGB(MERGE(result, chroma))
-
-        focus_after = MeasureFocus(result)
-        elapsed = NOW() - start_time
-
-        RETURN RestorationResult(result, config.deblur_method, config.fft_enhance,
-                                 psf, focus_before, focus_after, elapsed)
-
-### 02_09. UpscaleImage  {#SP_WUS_02_09}
-
-Purpose: Просторове підвищення роздільної здатності одного зображення, включно з neural та shader-compatible backend'ами.
-
-Input:
-| Parameter | Type | Required | Constraints |
-|-----------|------|----------|-------------|
-| image | ndarray[H, W, C] | yes | float32; значення ∈ [0.0, 1.0] |
-| config | UpscaleConfig | yes | Валідна конфігурація |
-
-Output:
-| Field | Type | Description |
-|-------|------|-------------|
-| result | UpscaleResult | HR зображення та метадані |
-
-Errors:
-| Code | Condition | Guidance |
-|------|-----------|----------|
-| MODEL_NOT_FOUND | model_path вказує на неіснуючий файл | Завантажити або вказати правильний шлях до моделі |
-| MODEL_LOAD_FAILED | Не вдалося завантажити модель (пошкоджений файл, несумісна архітектура) | Перевірити цілісність моделі |
-| GPU_UNAVAILABLE | device = GPU, але GPU недоступний | Перемкнути на CPU |
-| OUT_OF_MEMORY | Зображення занадто велике для inference на вибраному пристрої | Зменшити розмір або перемкнути на CPU |
-| OFFSETS_REQUIRED | method = MFSR, але offsets не передані | Спершу запустити AccumulateFrames зі стратегією SUBPIXEL |
-| SHADER_RUNTIME_UNAVAILABLE | Явно запитаний зовнішній shader runtime недоступний, а fallback вимкнено | Увімкнути fallback або перемкнутися на COMPAT |
-| SHADER_BACKEND_FAILED | Shader-compatible backend не зміг завершити обробку | Перемкнутися на BICUBIC або neural method |
-
-Processing logic (pseudocode):
-
-    FUNCTION UpscaleImage(image, config):
-        start_time = NOW()
-
-        IF config.method == BICUBIC:
-            result = BICUBIC_RESIZE(image, config.scale_factor)
-
-        ELSE IF config.method IN {REAL_ESRGAN, SWINIR, HAT}:
-            IF NOT FILE_EXISTS(config.model_path): RAISE MODEL_NOT_FOUND
-            model = LOAD_MODEL(config.method, config.model_path, config.device)
-            IF model IS NULL: RAISE MODEL_LOAD_FAILED
-            result = model.INFERENCE(image)
-
-        ELSE IF config.method IN {FSR_COMPAT, FSRCNNX_COMPAT, VSR_COMPAT}:
-            runtime = SELECT_SHADER_RUNTIME(config.shader_runtime,
-                                            config.allow_shader_fallback)
-
-            IF runtime == OPENGL_GLSL:
-                result = DISPATCH_EXTERNAL_GLSL_SHADER_MULTIPASS(image, config.method,
-                                                                 config.scale_factor,
-                                                                 config.shader_sharpness,
-                                                                 config.shader_denoise)
-            ELSE IF runtime == VULKAN_WGPU:
-                result = DISPATCH_EXTERNAL_VULKAN_SHADER(image, config.method,
-                                                         config.scale_factor,
-                                                         config.shader_sharpness,
-                                                         config.shader_denoise)
-            ELSE IF runtime == COMPAT:
-                result = DISPATCH_COMPAT_SHADER_BACKEND(image, config.method,
-                                                        config.scale_factor,
-                                                        config.shader_sharpness,
-                                                        config.shader_denoise)
-            ELSE:
-                RAISE SHADER_RUNTIME_UNAVAILABLE
-
-        ELSE IF config.method == MFSR:
-            // MFSR не є самостійним Spatial Upscaler — SR виконується
-            // всередині AccumulateFrames(strategy=SUBPIXEL) через fusion
-            // на HR-сітці. UpscaleImage не викликається для MFSR mode.
-            // Pipeline (RunPipeline) маршрутизує MFSR в обхід цього контракту.
-            // Якщо UpscaleImage все ж викликано з method=MFSR — це помилка виклику.
-            RAISE OFFSETS_REQUIRED
-
-        elapsed = NOW() - start_time
-        RETURN UpscaleResult(result, config.scale_factor, config.method, elapsed)
+> Див. [SP_SUP](./spatial_upscale.sp.md) — UpscaleImage
 
 ### 02_10. EvaluateQuality  {#SP_WUS_02_10}
 
@@ -1414,184 +617,17 @@ Processing logic (pseudocode):
 
         RETURN ComparisonReport(entries, description, primary_metric, best.mode)
 
-### 02_13. PreCorrectImage  {#SP_WUS_02_13}
+### 02_13. PreCorrectImage    {#SP_WUS_02_13}
 
-Purpose: Програмна попередня корекція зображення (етап [2]).
+> Див. [SP_PCR](./pre_correction.sp.md) — PreCorrectImage
 
-Input:
-| Parameter | Type | Required | Constraints |
-|-----------|------|----------|-------------|
-| image | ndarray[H, W, C] | yes | float32; значення ∈ [0.0, 1.0] |
-| config | PreCorrectionConfig | yes | enabled == true |
+### 02_14. ApplyFFTFilter    {#SP_WUS_02_14}
 
-Output:
-| Field | Type | Description |
-|-------|------|-------------|
-| result | PreCorrectionResult | Скориговане зображення та метадані |
+> Див. [SP_FFT](./fft_filter.sp.md) — ApplyFFTFilter
 
-Errors:
-| Code | Condition | Guidance |
-|------|-----------|----------|
-| (none) | — | PreCorrectImage не генерує помилок, лише попередження |
+### 02_15. AICorrectImage    {#SP_WUS_02_15}
 
-Warnings (non-halting):
-| Code | Condition | Guidance |
-|------|-----------|----------|
-| OVERCORRECTION | Після корекції > 5% пікселів обрізано (clipped) | Зменшити strength або вимкнути окремі методи. Логується як WARNING |
-
-Processing logic (pseudocode):
-
-    FUNCTION PreCorrectImage(image, config):
-        start_time = NOW()
-        result = COPY(image)
-        wb_gains = null
-        applied_gamma = null
-
-        // 1. White balance (gray world assumption)
-        IF config.white_balance:
-            mean_per_channel = MEAN(result, axis=(0,1))  // [mean_R, mean_G, mean_B]
-            gray_mean = MEAN(mean_per_channel)
-            wb_gains = (gray_mean / mean_per_channel[R],
-                        gray_mean / mean_per_channel[G],
-                        gray_mean / mean_per_channel[B])
-            result = result × wb_gains
-
-        // 2. Exposure compensation
-        IF config.exposure_compensation != 0.0:
-            factor = 2.0 ^ config.exposure_compensation
-            result = result × factor
-
-        // 3. Gamma correction
-        IF config.gamma_correction:
-            // Auto-gamma: аналіз гістограми для підбору gamma
-            mean_brightness = MEAN(TO_GRAYSCALE(result))
-            IF mean_brightness < 0.4:
-                applied_gamma = 0.7  // brighten
-            ELSE IF mean_brightness > 0.7:
-                applied_gamma = 1.5  // darken
-            ELSE:
-                applied_gamma = config.gamma_target
-            result = POWER(result, 1.0 / applied_gamma)
-
-        // 4. Auto-levels
-        IF config.auto_levels:
-            low = PERCENTILE(result, config.levels_clip_percent)
-            high = PERCENTILE(result, 100 - config.levels_clip_percent)
-            result = (result - low) / (high - low)
-
-        result = CLIP(result, 0.0, 1.0)
-
-        // Check overcorrection
-        clipped_ratio = MEAN(image != CLIP(result_unclipped, 0, 1))
-        IF clipped_ratio > 0.05: LOG_WARNING("OVERCORRECTION")
-
-        elapsed = NOW() - start_time
-        RETURN PreCorrectionResult(result, applied_gamma, wb_gains, elapsed)
-
-### 02_14. ApplyFFTFilter  {#SP_WUS_02_14}
-
-Purpose: Пост-апскейл FFT-фільтрація (етап [7]). Працює на HR-зображенні після upscale.
-
-Input:
-| Parameter | Type | Required | Constraints |
-|-----------|------|----------|-------------|
-| image | ndarray[H, W, C] | yes | float32; значення ∈ [0.0, 1.0] |
-| config | FFTFilterConfig | yes | enabled == true |
-
-Output:
-| Field | Type | Description |
-|-------|------|-------------|
-| result | FFTFilterResult | Відфільтроване зображення |
-
-Errors:
-| Code | Condition | Guidance |
-|------|-----------|----------|
-| (none specific) | — | FFT-фільтрація є чисельно стабільною операцією |
-
-Processing logic (pseudocode):
-
-    FUNCTION ApplyFFTFilter(image, config):
-        start_time = NOW()
-
-        // Luma-only: працюємо на Y каналі
-        IF image.channels == 3:
-            ycrcb = RGB_TO_YCrCb(image)
-            luma = ycrcb[Y_CHANNEL]
-            chroma = ycrcb[Cr, Cb]
-        ELSE:
-            luma = image
-            chroma = NULL
-
-        IF config.method == HIGH_BOOST:
-            blurred = GAUSSIAN_BLUR(luma, sigma=1.0)
-            high_pass = luma - blurred
-            luma = luma + config.high_boost_factor × high_pass
-
-        ELSE IF config.method == HOMOMORPHIC:
-            log_image = LOG(luma + EPSILON)
-            spectrum = FFT_2D(log_image)
-            filter = HOMOMORPHIC_FILTER(spectrum.shape,
-                config.homomorphic_gamma_l, config.homomorphic_gamma_h)
-            filtered = IFFT_2D(spectrum × filter)
-            luma = EXP(filtered) - EPSILON
-
-        ELSE IF config.method == BANDPASS:
-            spectrum = FFT_2D(luma)
-            mask = BANDPASS_MASK(spectrum.shape,
-                config.bandpass_low_cutoff, config.bandpass_high_cutoff)
-            enhanced = spectrum × (1 + mask)
-            luma = IFFT_2D(enhanced)
-
-        luma = CLIP(luma, 0.0, 1.0)
-
-        IF chroma IS NOT NULL:
-            result = YCrCb_TO_RGB(MERGE(luma, chroma))
-        ELSE:
-            result = luma
-
-        elapsed = NOW() - start_time
-        RETURN FFTFilterResult(result, config.method, elapsed)
-
-### 02_15. AICorrectImage  {#SP_WUS_02_15}
-
-Purpose: Нейромережева пост-корекція зображення (етап [8]).
-
-Input:
-| Parameter | Type | Required | Constraints |
-|-----------|------|----------|-------------|
-| image | ndarray[H, W, C] | yes | float32; значення ∈ [0.0, 1.0] |
-| config | AICorrectionConfig | yes | enabled == true |
-
-Output:
-| Field | Type | Description |
-|-------|------|-------------|
-| result | AICorrectionResult | Скориговане зображення |
-
-Errors:
-| Code | Condition | Guidance |
-|------|-----------|----------|
-| AI_MODEL_NOT_FOUND | model_path не існує | Завантажити модель |
-| AI_MODEL_LOAD_FAILED | Не вдалося завантажити модель | Перевірити цілісність файлу |
-| GPU_UNAVAILABLE | device = GPU, але GPU недоступний | Перемкнути на CPU |
-| OUT_OF_MEMORY | Зображення занадто велике для inference | Зменшити розмір або CPU |
-
-Processing logic (pseudocode):
-
-    FUNCTION AICorrectImage(image, config):
-        IF NOT FILE_EXISTS(config.model_path): RAISE AI_MODEL_NOT_FOUND
-        start_time = NOW()
-
-        model = LOAD_AI_MODEL(config.model_type, config.model_path, config.device)
-        IF model IS NULL: RAISE AI_MODEL_LOAD_FAILED
-
-        ai_output = model.INFERENCE(image)
-        ai_output = CLIP(ai_output, 0.0, 1.0)
-
-        // Blend with original based on strength
-        result = (1.0 - config.strength) × image + config.strength × ai_output
-
-        elapsed = NOW() - start_time
-        RETURN AICorrectionResult(result, config.model_type, config.strength, elapsed)
+> Див. [SP_AIC](./ai_correction.sp.md) — AICorrectImage
 
 ### 02_16. StartStream  {#SP_WUS_02_16}
 
@@ -1916,3 +952,4 @@ State diagram (video stream mode):
 | 2026-05-20 | v1.11 — Added `subpixel_fusion` field to AccumulationConfig with 5 strategies (MEAN, MEDIAN, GEOMETRIC, MAX_OF_MIN, IBP). Lanczos4 interpolation for SUBPIXEL HR grid, pre-clip per frame |
 | 2026-05-21 | v1.12 — Video stream mode + flexible pipeline stages. New data structures: PreCorrectionConfig/Result (01_21-22), FFTFilterConfig/Result (01_23-24), AICorrectionConfig/Result (01_25-26), PipelineStageFlags (01_27), StreamConfig (01_28). New contracts: PreCorrectImage (02_13), ApplyFFTFilter (02_14), AICorrectImage (02_15), StartStream (02_16), StopStream (02_17), GetStreamFrame (02_18). CameraConfig: added adaptive mode with target_brightness, adaptation_interval, brightness_change_threshold. PipelineConfig: dual mechanism (legacy PipelineMode + flexible PipelineStageFlags), added stream/pre_correction/fft_filter/ai_correction configs. RunPipeline: updated with pre-correction [2], FFT filter [7], AI correction [8] stages and flexible routing. Pipeline lifecycle: added PRE_CORRECTING, FFT_FILTERING, AI_CORRECTING states and video stream state machine |
 | 2026-05-21 | v1.13 — StreamConfig: added ROLLING_SUBPIXEL strategy (2× SR output via rolling phaseCorrelate + HR grid fusion), default ema_alpha changed 0.3→0.1. All stream accumulation strategies now use chroma-aware denoising (YCrCb separation, chroma smoothed 4× stronger than luma). CameraService/CameraPool architecture: dedicated capture thread per camera, thread-safe frame distribution to all consumers (MJPEG preview, pipeline, auto-tune, streaming). Hot-updatable stream config via UpdateStream contract. New API endpoints: /stream/update, /stream/mjpeg, /camera/mjpeg, /camera/auto-tune. V4L2 real control ranges and frame sizes via v4l2-ctl |
+| 2026-05-22 | v2.0 — Stage-specific data structures and contracts extracted to separate spec documents (SP_CAM, SP_PCR, SP_MOT, SP_TAC, SP_DBL, SP_SUP, SP_FFT, SP_AIC). Original sections replaced with references. Shared types (Frame, PipelineConfig, QualityMetrics, etc.) and orchestration contracts (RunPipeline, CompareModes, Stream) remain inline |

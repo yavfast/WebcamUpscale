@@ -22,4 +22,4 @@ only lists what is active and what has recently completed.
 
 ## Notes
 
-Prototype, shader-compatible extension, and optional external OpenGL GLSL runtime implemented; no active tasks at the moment.
+2026-05-22: Stage descriptions extracted from monolithic C_WUS/SP_WUS/PL_WUS into 24 separate files (8 stages × concept+spec+plan). Original files updated with references.

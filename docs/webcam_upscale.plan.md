@@ -3,7 +3,7 @@
 > **Code:** PL_WUS
 > **Status:** in-progress
 > **Created:** 2026-05-20
-> **Updated:** 2026-05-21 (v1.13 — phases 13-21 implemented, CameraService, chroma-aware accumulation, ROLLING_SUBPIXEL, hot-update)
+> **Updated:** 2026-05-22 (v2.0 — stage-specific phases extracted to separate plan documents)
 >
 > **Concept:** [C_WUS](./webcam_upscale.concept.md)
 > **Specification:** [SP_WUS](./webcam_upscale.sp.md)
@@ -188,142 +188,17 @@ Notes:
 - Конвертація BGR → RGB при захопленні (OpenCV за замовчуванням BGR)
 - У логах, SSE-статусах і збережених metadata для IP_CAMERA використовувати лише redacted `stream_url`, без відкритого пароля
 
-### Phase 3 — Temporal accumulation (`accumulation.py`) [TODO]
+### Phase 3 — Temporal accumulation [DONE]
 
-**Depends on:** Phase 1
-**Implements:** [SP_WUS_02_05](./webcam_upscale.sp.md#SP_WUS_02_05) AccumulateFrames (with ROI/mask-aware accumulation from AnalyzeMotion)
+> Див. [PL_TAC](./temporal_accumulation.plan.md)
 
-What to implement:
-| Strategy | Approach | Key function |
-|----------|----------|-------------|
-| MEAN | `np.mean(stack, axis=0)` | Pixel-wise average |
-| MEDIAN | `np.median(stack, axis=0)` | Pixel-wise median |
-| WEIGHTED | Noise estimation → weighted mean | MAD/STD noise, `np.average(stack, weights=w, axis=0)` |
-| SUBPIXEL | Phase correlation → HR grid fusion | `cv2.phaseCorrelate`, custom grid placement |
+### Phase 4 — Image restoration (DeBlur + FFT) [DONE]
 
-Pseudocode sketch:
+> Див. [PL_DBL](./deblur.plan.md)
 
-    def accumulate_frames(frames: list[Frame], config: AccumulationConfig) -> AccumulationResult:
-        stack = np.stack([to_float32(f.pixels) for f in frames])
+### Phase 5 — Spatial upscaling [DONE]
 
-        if config.strategy == MEAN:
-            result = np.mean(stack, axis=0)
-        elif config.strategy == MEDIAN:
-            result = np.median(stack, axis=0)
-        elif config.strategy == WEIGHTED:
-            weights = [1.0 / max(estimate_noise(f), eps) for f in stack]
-            result = np.average(stack, axis=0, weights=weights)
-        elif config.strategy == SUBPIXEL:
-            offsets = [cv2.phaseCorrelate(ref_gray, to_gray(f)) for f in stack]
-            result = fuse_on_hr_grid(stack, offsets)
-        ...
-
-Notes:
-- SUBPIXEL: `cv2.phaseCorrelate` повертає (dx, dy) з субпіксельною точністю
-- Noise estimation (MAD): `median(|x - median(x)|) / 0.6745` — robust estimator
-- HR grid fusion: розміщення пікселів на сітці 2× або 4× з інтерполяцією пропусків
-
-### Phase 4 — Image restoration (`restoration.py`) [TODO]
-
-**Depends on:** Phase 1
-**Implements:** [SP_WUS_02_06](./webcam_upscale.sp.md#SP_WUS_02_06) MeasureFocus, [SP_WUS_02_07](./webcam_upscale.sp.md#SP_WUS_02_07) EstimatePSF, [SP_WUS_02_08](./webcam_upscale.sp.md#SP_WUS_02_08) RestoreImage
-
-What to implement:
-| Function | Approach | Key dependency |
-|----------|----------|---------------|
-| measure_focus | FFT spectrum energy ratio | numpy.fft |
-| estimate_psf | Gaussian/Disk kernel or FFT spectral analysis | numpy, scipy |
-| restore_image | Orchestrates deblur + FFT enhance | All below |
-| _wiener_deblur | Frequency-domain Wiener filter | numpy.fft, scipy.signal |
-| _richardson_lucy | Iterative RL deconvolution | skimage.restoration.richardson_lucy |
-| _blind_deconvolution | Joint PSF+image estimation | skimage.restoration.unsupervised_wiener |
-| _neural_deblur | NAFNet / Restormer inference | PyTorch |
-| _high_boost | Spatial high-pass amplification | cv2.GaussianBlur |
-| _homomorphic_filter | Log → FFT → filter → IFFT → exp | numpy.fft |
-| _bandpass_filter | FFT → band mask → IFFT | numpy.fft |
-
-Pseudocode sketch:
-
-    def measure_focus(image: np.ndarray, threshold: float = 0.3) -> FocusMeasure:
-        gray = to_gray(image)
-        spectrum = np.fft.fft2(gray)
-        magnitude = np.abs(np.fft.fftshift(spectrum))
-        # Energy ratio: high freq / total
-        ...
-
-    def estimate_psf(image, method, kernel_size, sigma, radius) -> PSFEstimate:
-        if method == GAUSSIAN:
-            kernel = cv2.getGaussianKernel(kernel_size, sigma)
-            kernel = kernel @ kernel.T
-        elif method == DISK:
-            kernel = disk_kernel(kernel_size, radius)
-        elif method == FFT_AUTO:
-            # Analyze spectral falloff to identify blur type
-            ...
-
-    def restore_image(image, config, psf) -> RestorationResult:
-        focus_before = measure_focus(image)
-        result = image.copy()
-
-        # Step 1: DeBlur
-        if config.deblur_method == WIENER:
-            result = wiener_deblur(result, psf.kernel, config.wiener_snr)
-        elif config.deblur_method == RICHARDSON_LUCY:
-            result = richardson_lucy(result, psf.kernel, config.rl_iterations)
-        ...
-
-        # Step 2: FFT enhancement
-        if config.fft_enhance == HIGH_BOOST:
-            result = high_boost(result, config.high_boost_factor)
-        ...
-
-        focus_after = measure_focus(result)
-        ...
-
-Notes:
-- Wiener filter: реалізація через numpy.fft — `H_conj / (|H|^2 + 1/SNR)`
-- Richardson-Lucy: використати `skimage.restoration.richardson_lucy` (готова реалізація)
-- Blind deconvolution: `skimage.restoration.unsupervised_wiener`
-- Neural deblur (NAFNet/Restormer): завантаження pretrained weights, PyTorch inference
-- Homomorphic filter: log → FFT → Butterworth-like filter → IFFT → exp
-- Всі результати clip до [0.0, 1.0]
-
-### Phase 5 — Spatial upscaling (`upscale.py`) [TODO]
-
-**Depends on:** Phase 1
-**Implements:** [SP_WUS_02_09](./webcam_upscale.sp.md#SP_WUS_02_09) UpscaleImage
-
-What to implement:
-| Method | Approach | Key dependency |
-|--------|----------|---------------|
-| BICUBIC | `cv2.resize(INTER_CUBIC)` | OpenCV |
-| REAL_ESRGAN | RealESRGAN pretrained model inference | basicsr, realesrgan (PyTorch) |
-| SWINIR | SwinIR pretrained model inference | PyTorch |
-| HAT | HAT pretrained model inference | PyTorch |
-| FSR_COMPAT | Edge-aware resize + controlled sharpening compatibility preset | OpenCV + NumPy |
-| FSRCNNX_COMPAT | Luma-first detail reconstruction compatibility preset | OpenCV + NumPy |
-| VSR_COMPAT | Denoise + detail-preserving upscale compatibility preset | OpenCV + NumPy |
-| MFSR | Handled in accumulation (subpixel fusion) | — |
-
-Pseudocode sketch:
-
-    def upscale_image(image: np.ndarray, config: UpscaleConfig) -> UpscaleResult:
-        if config.method == BICUBIC:
-            h, w = image.shape[:2]
-            result = cv2.resize(image, (w * config.scale_factor, h * config.scale_factor),
-                                interpolation=cv2.INTER_CUBIC)
-        elif config.method == REAL_ESRGAN:
-            model = load_realesrgan(config.model_path, config.device)
-            result = model.enhance(image)
-        ...
-
-Notes:
-- Real-ESRGAN: використати пакет `realesrgan` або `basicsr` для завантаження та inference
-- SwinIR/HAT: завантажити pretrained weights, реалізувати inference wrapper
-- Shader-compatible methods: реалізувати через окремий adapter seam (`shader_runtime.py`) так, щоб майбутній зовнішній GLSL/Vulkan runtime міг замінити внутрішню реалізацію без зміни API
-- Model caching: завантажувати модель один раз, кешувати в пам'яті
-- Device handling: автодетект GPU, fallback на CPU
-- Для скачування моделей: скрипт `download_models.py` або lazy download при першому використанні
+> Див. [PL_SUP](./spatial_upscale.plan.md)
 
 ### Phase 6 — Quality metrics (`metrics.py`) [TODO]
 
@@ -481,26 +356,9 @@ Notes:
 - Source selector підтримує `Camera / IP Camera / File / Directory`; для `IP Camera` UI показує `stream_url`, `connection_timeout_sec`, `fps_limit` і кнопку `Test Source`, яка викликає `/api/capture` з `max_frames=1`
 - Після втрати фокусу поля `stream_url` пароль у відображенні маскується, а всі прогрес-повідомлення в UI показують лише redacted URL
 
-### Phase 12 — Shader-compatible backends & modes (`models.py`, `shader_runtime.py`, `upscale.py`, `pipeline.py`, `static/`) [DONE]
+### Phase 12 — Shader-compatible backends & modes [DONE]
 
-**Depends on:** Phases 1, 5, 7, 8, 9
-**Implements:** [SP_WUS_01_06](./webcam_upscale.sp.md#SP_WUS_01_06), [SP_WUS_01_13](./webcam_upscale.sp.md#SP_WUS_01_13), [SP_WUS_01_14](./webcam_upscale.sp.md#SP_WUS_01_14), [SP_WUS_02_09](./webcam_upscale.sp.md#SP_WUS_02_09), [SP_WUS_02_11](./webcam_upscale.sp.md#SP_WUS_02_11), [SP_WUS_02_12](./webcam_upscale.sp.md#SP_WUS_02_12)
-
-What to implement:
-| Area | Change | Purpose |
-|------|--------|---------|
-| Data model | Extend `UpscaleMethod` with `FSR_COMPAT`, `FSRCNNX_COMPAT`, `VSR_COMPAT` and `PipelineMode` with `SHADER_ONLY`, `TEMPORAL_SHADER` | Formal shader-compatible control surface |
-| Validation | Add mode-to-method invariants and shader parameter validation | Prevent invalid mode/backend combinations |
-| Runtime adapter | Introduce `shader_runtime.py` with compatibility backends, multi-pass OpenGL GLSL path, Vulkan/wgpu path, and capability metadata | Keep backend execution isolated from pipeline orchestration |
-| Upscale stage | Route shader-compatible methods through adapter seam | Allow current CPU/OpenCV implementation and future external runtime |
-| Pipeline | Support `SHADER_ONLY` and `TEMPORAL_SHADER` compare/run flows | Expose shader paths as first-class modes |
-| Frontend/API | Add method/mode options and wire compare matrix | Make shader paths reachable from UI |
-| Tests | Add unit + pipeline coverage for shader-compatible methods and modes | Lock expected behavior |
-
-Notes:
-- This phase now implements shader-inspired compatibility presets plus two real external runtimes: multi-pass `OPENGL_GLSL` and `VULKAN_WGPU` via `wgpu`.
-- Temporal accumulation remains project-native; a true external temporal shader runtime would still require additional inputs such as motion vectors, jitter, reset semantics, and richer capability queries.
-- The adapter boundary should remain stable so future shader packs or richer runtime providers can replace internals without changing the outer pipeline contract.
+> Див. [PL_SUP](./spatial_upscale.plan.md)
 
 ### Phase 13 — New data models (`models.py`) [TODO]
 
@@ -527,75 +385,21 @@ Notes:
 - Update PipelineConfig [SP_WUS_01_14]: add `stages`, `stream`, `pre_correction`, `fft_filter`, `ai_correction` fields; `mode` becomes optional (XOR with `stages`)
 - Update RestorationConfig [SP_WUS_01_08]: keep existing FFT fields for legacy mode backward compat; in flexible stages mode FFT uses FFTFilterConfig exclusively (mutual exclusivity enforced by RunPipeline)
 
-### Phase 14 — Software Pre-Correction module (`pre_correction.py`) [TODO]
+### Phase 14 — Software Pre-Correction module [DONE]
 
-**Depends on:** Phase 13
-**Implements:** [SP_WUS_02_13](./webcam_upscale.sp.md#SP_WUS_02_13) PreCorrectImage
+> Див. [PL_PCR](./pre_correction.plan.md)
 
-What to implement:
-| Contract | Module | Key dependencies |
-|----------|--------|-----------------|
-| PreCorrectImage | pre_correction.py | numpy, cv2 (color conversion) |
+### Phase 15 — Adaptive Camera Configuration [DONE]
 
-Notes:
-- Processing order: white_balance → exposure_compensation → gamma_correction → auto_levels
-- White balance: gray world assumption (mean per channel → normalize to gray mean)
-- Gamma: auto-detect from histogram mean brightness (<0.4 → brighten, >0.7 → darken)
-- Auto-levels: percentile-based clip + stretch
-- Overcorrection warning: if >5% pixels clipped after correction
-- All operations in float32 space
+> Див. [PL_CAM](./camera_configurator.plan.md)
 
-### Phase 15 — Adaptive Camera Configuration (`capture.py`) [TODO]
+### Phase 16 — Post-upscale FFT Filter module [DONE]
 
-**Depends on:** Phase 13 (CameraConfig adaptive fields from [SP_WUS_01_16])
-**Implements:** [SP_WUS_02_02](./webcam_upscale.sp.md#SP_WUS_02_02) ConfigureCamera (adaptive mode extension), [SP_WUS_01_16](./webcam_upscale.sp.md#SP_WUS_01_16) CameraConfig adaptive fields
+> Див. [PL_FFT](./fft_filter.plan.md)
 
-What to implement:
-- Extend existing `configure_camera()` with adaptive mode
-- Histogram analysis of initial frames (5-10) for brightness estimation
-- Auto-selection of exposure/gain/contrast based on scene brightness
-- Periodic re-adaptation logic (for video stream mode): timer-based with brightness_change_threshold
-- Step-by-step parameter changes (not abrupt) in video stream mode
+### Phase 17 — AI Correction module [DONE]
 
-Notes:
-- Existing fixed-mode ConfigureCamera continues to work unchanged
-- Adaptive mode: analyze frames → compute target → adjust parameters
-- Re-adaptation: compare current brightness with target, adjust if delta > threshold
-
-### Phase 16 — Post-upscale FFT Filter module (`fft_filter.py`) [TODO]
-
-**Depends on:** Phase 13
-**Implements:** [SP_WUS_02_14](./webcam_upscale.sp.md#SP_WUS_02_14) ApplyFFTFilter
-
-What to implement:
-| Contract | Module | Key dependencies |
-|----------|--------|-----------------|
-| ApplyFFTFilter | fft_filter.py | numpy.fft, cv2 (color conversion) |
-
-Notes:
-- Extract FFT filtering logic from existing `restoration.py` into separate module
-- Luma-only processing (Y channel in YCrCb)
-- Three methods: HIGH_BOOST, HOMOMORPHIC, BANDPASS
-- Works on HR image (after upscale), not LR input
-- Reuse existing FFT functions from restoration.py (import, don't duplicate)
-
-### Phase 17 — AI Correction module (`ai_correction.py`) [TODO]
-
-**Depends on:** Phase 13
-**Implements:** [SP_WUS_02_15](./webcam_upscale.sp.md#SP_WUS_02_15) AICorrectImage
-
-What to implement:
-| Contract | Module | Key dependencies |
-|----------|--------|-----------------|
-| AICorrectImage | ai_correction.py | torch (PyTorch), model-specific loaders |
-
-Notes:
-- Model loading: same pattern as upscale.py neural models
-- Strength blending: `output = (1 - strength) * input + strength * ai_output`
-- Four model types: GENERAL_ENHANCE, DENOISE, FACE_RESTORE, ARTIFACT_REMOVE
-- Initially: implement GENERAL_ENHANCE and DENOISE (Real-ESRGAN scale=1, NAFNet)
-- FACE_RESTORE (GFPGAN) and ARTIFACT_REMOVE: stub with model loading interface
-- GPU/CPU device selection consistent with existing patterns
+> Див. [PL_AIC](./ai_correction.plan.md)
 
 ### Phase 18 — Flexible pipeline stages & orchestration (`pipeline.py`) [TODO]
 
@@ -715,3 +519,4 @@ Items deferred from the current implementation cycle:
 | 2026-05-20 | v1.11 — 5 subpixel fusion strategies (Mean/Median/Geometric/Max-of-min/IBP), Lanczos4 interpolation, pre-clip per frame, SubpixelFusion enum + UI selector |
 | 2026-05-21 | v1.12 — Added phases 13-21 for C_WUS v1.9 / SP_WUS v1.12: new data models (PreCorrection, FFTFilter, AICorrection, StageFlags, Stream), 4 new processing modules, flexible stage orchestration, video stream mode with rolling accumulation, API stream endpoints, pipeline-ordered UI. Removed "Real-time preview" from backlog (now Phase 19). Linked GPU optimization backlog to C_PO concept |
 | 2026-05-21 | v1.13 — Implemented phases 13-21. CameraService architecture (camera_service.py): dedicated capture thread per camera, all consumers read from shared service. Streaming: chroma-aware RollingAccumulator (YCrCb, chroma 4× stronger smoothing), ROLLING_SUBPIXEL strategy (2× SR), hot-updatable config. API: /stream/update, /stream/mjpeg, /camera/mjpeg, /camera/auto-tune, V4L2 real ranges/framesizes. Frontend: live MJPEG preview, processed video output, pipeline-ordered stage panels with enable/disable toggles, per-stage hot-update. Backlog: GPU texture buffer accumulation, dark frame noise calibration |
+| 2026-05-22 | v2.0 — Stage-specific phases extracted to separate plan documents (PL_CAM, PL_PCR, PL_MOT, PL_TAC, PL_DBL, PL_SUP, PL_FFT, PL_AIC). Original phase sections replaced with references. Shared phases (scaffolding, capture, orchestration, API, frontend, streaming) remain inline |
