@@ -1,0 +1,3 @@
+rules:
+  - file: server-singleton.md
+    summary: Only one dev server instance at a time — multiple servers lock the camera device

@@ -181,6 +181,17 @@ def _pipeline_result_payload(run_id: str, result: Any) -> dict[str, Any]:
             "applied_gamma": result.pre_correction_result.applied_gamma,
             "white_balance_gains": result.pre_correction_result.white_balance_gains,
             "processing_time_sec": result.pre_correction_result.processing_time_sec,
+            "noise": None
+            if result.pre_correction_result.noise_result is None
+            else {
+                "defects_found": result.pre_correction_result.noise_result.defects_found,
+                "defects_corrected": result.pre_correction_result.noise_result.defects_corrected,
+                "per_channel": result.pre_correction_result.noise_result.per_channel_defects,
+                "dark_frame_applied": result.pre_correction_result.noise_result.dark_frame_applied,
+                "flat_field_applied": result.pre_correction_result.noise_result.flat_field_applied,
+                "banding_corrected": result.pre_correction_result.noise_result.banding_corrected,
+                "processing_time_sec": result.pre_correction_result.noise_result.processing_time_sec,
+            },
         },
         "fft_filter": None
         if not hasattr(result, "fft_result") or result.fft_result is None
@@ -294,6 +305,15 @@ def create_app(project_root: Path | None = None, output_root: Path | None = None
         _logger.info("Shutting down — releasing all cameras")
         cam_pool.stop_all()
 
+    @app.post("/api/shutdown")
+    async def shutdown_server() -> dict[str, str]:
+        """Graceful server shutdown: release cameras, stop streams, exit."""
+        import os, signal
+        _logger.info("Shutdown requested via API")
+        cam_pool.stop_all()
+        asyncio.get_running_loop().call_later(0.5, os.kill, os.getpid(), signal.SIGINT)
+        return {"status": "shutting_down"}
+
     @app.get("/api/camera/frame")
     async def camera_frame(camera_index: int = 0) -> StreamingResponse:
         import io
@@ -402,6 +422,157 @@ def create_app(project_root: Path | None = None, output_root: Path | None = None
         if svc is None or not svc.is_running:
             return {}
         return svc.histograms
+
+    # --- Noise detection & calibration endpoints [SP_SND_02] ---
+
+    class NoiseCalibrateRequest(BaseModel):
+        camera_index: int = 0
+        frame_count: int = Field(default=32, ge=16, le=256)
+        hot_threshold_dark: float = 0.03
+        gain_threshold: float = 0.15
+        camera_alias: str | None = None
+
+    @app.get("/api/noise/identify")
+    async def noise_identify(camera_index: int = 0) -> dict[str, Any]:
+        from .noise_detection import identify_camera
+        loop = asyncio.get_running_loop()
+
+        def _do():
+            source = FrameSourceConfig(type=FrameSourceType.CAMERA, camera_index=camera_index)
+            identity = identify_camera(source)
+            return identity.model_dump(mode="json")
+
+        return await loop.run_in_executor(None, _do)
+
+    @app.post("/api/noise/calibrate/dark")
+    async def noise_calibrate_dark(request: NoiseCalibrateRequest) -> dict[str, Any]:
+        from .noise_detection import calibrate_dark_frame, identify_camera
+        from .noise_profiles import save_profile, load_profile
+        from .models import CalibrationProfile, CalibrationRequest, Frame
+        loop = asyncio.get_running_loop()
+
+        def _do():
+            source = FrameSourceConfig(type=FrameSourceType.CAMERA, camera_index=request.camera_index)
+            identity = identify_camera(source, request.camera_alias)
+            svc = cam_pool.get(request.camera_index)
+            rgbs = svc.grab_frames_rgb(request.frame_count)
+            if not rgbs or len(rgbs) < request.frame_count:
+                raise WebcamUpscaleError("INSUFFICIENT_FRAMES", f"Captured {len(rgbs) if rgbs else 0} frames, need {request.frame_count}")
+            frames = [Frame.from_array(rgb, i * 0.033, f"camera:{request.camera_index}") for i, rgb in enumerate(rgbs)]
+            cal_req = CalibrationRequest(
+                calibration_type="DARK_FRAME",
+                frame_count=request.frame_count,
+                hot_threshold_dark=request.hot_threshold_dark,
+            )
+            dark_data = calibrate_dark_frame(frames, cal_req)
+            from .utils import utc_now_iso
+            existing = load_profile(identity.camera_id)
+            if existing:
+                existing.dark_frame = dark_data
+                save_profile(existing)
+            else:
+                now = utc_now_iso()
+                profile = CalibrationProfile(camera_id=identity, dark_frame=dark_data, created=now, updated=now)
+                save_profile(profile)
+            return {
+                "camera_id": identity.camera_id,
+                "camera_name": identity.camera_name,
+                "hot_pixels_found": dark_data.hot_pixels.defect_count,
+                "mean_dark_level": dark_data.mean_dark_level,
+                "frame_count": dark_data.frame_count,
+            }
+
+        return await loop.run_in_executor(None, _do)
+
+    @app.post("/api/noise/calibrate/flat")
+    async def noise_calibrate_flat(request: NoiseCalibrateRequest) -> dict[str, Any]:
+        from .noise_detection import calibrate_flat_field, identify_camera
+        from .noise_profiles import save_profile, load_profile
+        from .models import CalibrationProfile, CalibrationRequest, Frame
+        loop = asyncio.get_running_loop()
+
+        def _do():
+            source = FrameSourceConfig(type=FrameSourceType.CAMERA, camera_index=request.camera_index)
+            identity = identify_camera(source, request.camera_alias)
+            svc = cam_pool.get(request.camera_index)
+            rgbs = svc.grab_frames_rgb(request.frame_count)
+            if not rgbs or len(rgbs) < request.frame_count:
+                raise WebcamUpscaleError("INSUFFICIENT_FRAMES", f"Captured {len(rgbs) if rgbs else 0} frames, need {request.frame_count}")
+            frames = [Frame.from_array(rgb, i * 0.033, f"camera:{request.camera_index}") for i, rgb in enumerate(rgbs)]
+            cal_req = CalibrationRequest(
+                calibration_type="FLAT_FIELD",
+                frame_count=request.frame_count,
+                gain_threshold=request.gain_threshold,
+            )
+            flat_data = calibrate_flat_field(frames, cal_req)
+            from .utils import utc_now_iso
+            existing = load_profile(identity.camera_id)
+            if existing:
+                existing.flat_field = flat_data
+                save_profile(existing)
+            else:
+                now = utc_now_iso()
+                profile = CalibrationProfile(camera_id=identity, flat_field=flat_data, created=now, updated=now)
+                save_profile(profile)
+            return {
+                "camera_id": identity.camera_id,
+                "camera_name": identity.camera_name,
+                "gain_defects_found": flat_data.gain_defects.defect_count,
+                "coefficient_of_variation": flat_data.coefficient_of_variation,
+                "frame_count": flat_data.frame_count,
+            }
+
+        return await loop.run_in_executor(None, _do)
+
+    @app.get("/api/noise/profiles")
+    async def noise_list_profiles() -> dict[str, Any]:
+        from .noise_profiles import list_profiles
+        return {"profiles": list_profiles()}
+
+    @app.get("/api/noise/profiles/{camera_id}")
+    async def noise_get_profile(camera_id: str) -> dict[str, Any]:
+        from .noise_profiles import load_profile, get_defect_statistics
+        _validate_path_segment(camera_id, "camera_id")
+        profile = load_profile(camera_id)
+        if profile is None:
+            raise HTTPException(status_code=404, detail=f"Profile not found: {camera_id}")
+        stats = get_defect_statistics(profile)
+        return {
+            "camera_id": camera_id,
+            "camera_name": profile.camera_id.camera_name,
+            "has_dark": profile.dark_frame is not None,
+            "has_flat": profile.flat_field is not None,
+            "has_temporal": profile.temporal_profile is not None,
+            "has_adaptive": profile.adaptive_map is not None,
+            "statistics": stats.model_dump(mode="json"),
+            "version": profile.version,
+            "created": profile.created,
+            "updated": profile.updated,
+        }
+
+    @app.delete("/api/noise/profiles/{camera_id}")
+    async def noise_delete_profile(camera_id: str) -> dict[str, Any]:
+        from .noise_profiles import delete_profile
+        _validate_path_segment(camera_id, "camera_id")
+        deleted = delete_profile(camera_id)
+        return {"deleted": deleted, "camera_id": camera_id}
+
+    @app.get("/api/noise/profiles/{camera_id}/export")
+    async def noise_export_profile(camera_id: str, fmt: str = "BADPIXELS") -> StreamingResponse:
+        from .noise_profiles import load_profile, export_defect_list
+        import io
+        _validate_path_segment(camera_id, "camera_id")
+        profile = load_profile(camera_id)
+        if profile is None or profile.combined_defects is None:
+            raise HTTPException(status_code=404, detail="No defect data for this profile")
+        content = export_defect_list(profile.combined_defects, fmt.upper())
+        media = "text/csv" if fmt.upper() == "CSV" else "text/plain"
+        ext = ".csv" if fmt.upper() == "CSV" else ".badpixels"
+        return StreamingResponse(
+            io.BytesIO(content.encode()),
+            media_type=media,
+            headers={"Content-Disposition": f"attachment; filename=defects_{camera_id}{ext}"},
+        )
 
     def _capture_via_service(config: FrameSourceConfig) -> list:
         """Capture frames: from CameraService for cameras, from capture_frames otherwise."""
@@ -671,11 +842,23 @@ def create_app(project_root: Path | None = None, output_root: Path | None = None
         sid = stream_manager.active_stream_id
         if sid is None:
             return {"active": False}
+        def _noise_info() -> dict[str, Any]:
+            ctx = stream_manager._active_stream
+            if ctx is None:
+                return {}
+            nc = ctx.config.pre_correction
+            active = nc is not None and nc.noise_detection is not None and nc.noise_detection.enabled
+            return {
+                "noise_active": active,
+                "noise_defects_found": ctx.stats.noise_defects_found,
+                "noise_defects_corrected": ctx.stats.noise_defects_corrected,
+            }
+
         try:
             _, frame_num, fps = stream_manager.get_frame(sid)
-            return {"active": True, "stream_id": sid, "frame_number": frame_num, "actual_fps": fps}
+            return {"active": True, "stream_id": sid, "frame_number": frame_num, "actual_fps": fps, **_noise_info()}
         except WebcamUpscaleError:
-            return {"active": True, "stream_id": sid, "frame_number": 0, "actual_fps": 0.0}
+            return {"active": True, "stream_id": sid, "frame_number": 0, "actual_fps": 0.0, **_noise_info()}
 
     return app
 

@@ -4,7 +4,7 @@
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
   <title>WebcamUpscale</title>
-  <link rel="stylesheet" href="/static/style.css" />
+  <link rel="stylesheet" href="/static/style.css?v=2" />
 </head>
 <body>
   <header class="toolbar">
@@ -73,6 +73,19 @@
       <details class="panel stage-panel" data-stage="2" open>
         <summary><h3>[2] Pre-Correction</h3></summary>
         <label class="inline"><input id="preCorrectEnabled" type="checkbox" /><span>Enable</span></label>
+
+        <details class="noise-section">
+          <summary><span class="muted">Defect Removal</span> <span id="noiseProfileBadge" class="badge" style="display:none"></span></summary>
+          <label class="inline"><input id="noiseEnabled" type="checkbox" /><span>Remove Sensor Defects</span></label>
+          <div class="row2">
+            <label><span>Window</span>
+              <select id="noiseWindowSize"><option value="3" selected>3</option><option value="5">5</option></select>
+            </label>
+            <label><span>Threshold</span><input id="noiseHotThreshold" type="range" min="10" max="200" step="1" value="80" /><output id="noiseThresholdVal">80</output></label>
+          </div>
+          <div id="noiseProfileInfo" class="muted" style="font-size:0.8em"></div>
+        </details>
+
         <label class="inline"><input id="preCorrectGamma" type="checkbox" checked /><span>Auto Gamma</span></label>
         <label class="inline"><input id="preCorrectWB" type="checkbox" checked /><span>White Balance</span></label>
         <label class="inline"><input id="preCorrectLevels" type="checkbox" /><span>Auto Levels</span></label>
@@ -238,6 +251,6 @@
       </details>
     </section>
   </main>
-  <script type="module" src="/static/app.js"></script>
+  <script type="module" src="/static/app.js?v=2"></script>
 </body>
 </html>

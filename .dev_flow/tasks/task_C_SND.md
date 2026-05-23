@@ -4,7 +4,7 @@
 |-------|-------|
 | **Task ID** | C_SND |
 | **Created** | 2026-05-22 |
-| **Last updated** | 2026-05-22 |
+| **Last updated** | 2026-05-23 |
 | **Status** | in-progress |
 | **Contributors** | claude-session |
 
@@ -13,7 +13,7 @@
 | Field | Value |
 |-------|-------|
 | **Document** | `docs/sensor_noise_detection.plan.md` |
-| **Phase** | plan |
+| **Phase** | implement |
 | **Traceable ID** | PL_SND |
 
 ## Description
@@ -92,8 +92,31 @@ row/column banding correction. Per-camera зберігання калібров�
 | Frame.source_id used as camera identifier | `src/webcam_upscale/models.py:237` | claude-session |
 | C_WUS edge case: hot pixels → median or dark frame subtraction | `docs/webcam_upscale.concept.md:542` | claude-session |
 
+### Subtask: Implementation phases 1-7
+
+- **Author:** claude-session
+- **Status:** done
+- **Goal:** Implement PL_SND phases 1-7 (core modules, no API/UI)
+
+**Progress:**
+- [x] Phase 1: 12 data models + 3 enums added to models.py, PreCorrectionConfig/Result extended
+- [x] Phase 2: identify_camera() — sysfs serial, USB path, fingerprint, IP alias, EXIF, directory
+- [x] Phase 3: detect_and_correct_noise() — vectorized scipy.ndimage.median_filter, per-channel defect replacement
+- [x] Phase 4: calibrate_dark_frame(), calibrate_flat_field()
+- [x] Phase 5: noise_profiles.py — load/save/list/delete/export/statistics, .badpixels export
+- [x] Phase 6: update_temporal_profile() — variance map, stuck/RTS detection, incremental merge
+- [x] Phase 7: pre_correct_image() extended, pipeline.py loads profile once
+
+**Activity:**
+- 2026-05-23: Phases 1-7 implemented. 42 existing tests pass, functional smoke tests pass (hot pixel detection, banding correction, dead pixel, profile round-trip, pre-correction integration)
+
 ## Shared Activity Log
 
+- 2026-05-23: Propagate — CLAUDE.md updated (noise_detection, shutdown endpoint, no-kill rule). Plan status corrected to in-progress. Calibration wiring is Phase 10 (next step) — claude-session
+- 2026-05-23: Review fixes — ksize validator restricted to (3,5), NoiseCalibrateRequest validation, dead params removed from detect_and_correct_noise — claude-session
+- 2026-05-23: Core algorithm simplified: median compare+replace via cv2.medianBlur, ~12ms/frame. Fixed frame_index crash, added /api/shutdown. Threshold UI 0-255 scale — claude-session
+- 2026-05-23: Phases 8-9 implemented — 8 API endpoints + UI noise controls in Pre-Correction panel, 42 tests pass — claude-session
+- 2026-05-23: Phases 1-7 implemented — core modules noise_detection.py + noise_profiles.py, 42 tests pass, integration verified — claude-session
 - 2026-05-22: PL_SND written — 9 phases, vectorized detection (cv2.medianBlur + inpaint), integration plan — claude-session
 - 2026-05-22: SP_SND written — 12 data structures, 11 contracts, validation rules, state transitions, 20+ verification scenarios, reversibility — claude-session
 - 2026-05-22: Concept v1.1 — adaptive map persistence, storage format standards (.badpixels/dcraw, .npy, FITS, JSON metadata), self-healing, export/statistics API — claude-session

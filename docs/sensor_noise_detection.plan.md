@@ -1,9 +1,9 @@
 # Implementation Plan: Sensor Noise Detection & Removal  {#PL_SND}
 
 > **Code:** PL_SND
-> **Status:** draft
+> **Status:** in-progress
 > **Created:** 2026-05-22
-> **Updated:** 2026-05-22
+> **Updated:** 2026-05-23
 >
 > **Concept:** [C_SND](./sensor_noise_detection.concept.md)
 > **Specification:** [SP_SND](./sensor_noise_detection.sp.md)
@@ -34,7 +34,7 @@
 | Camera ID (IP) | URL hostname parsing | urllib.parse, вже є redact_stream_url в utils.py |
 | Noise map storage | NumPy .npy + JSON metadata | Lossless float32, швидке збереження/завантаження; JSON для metadata |
 | Defect list export | Plain text .badpixels | Сумісність з dcraw/RawTherapee |
-| Adaptive detection | NumPy vectorized + scipy.ndimage.median_filter | Float32-native median filter; no uint8 precision loss (unlike cv2.medianBlur) |
+| Adaptive detection | cv2.medianBlur (float32, ksize 3/5) | ~12ms/frame at 640x480, 84 fps; ksize >5 not supported for float32 |
 | Banding correction | NumPy per-row/col median | Vectorized, без зовнішніх залежностей |
 | Profile directory | `{XDG_DATA_HOME}/webcam_upscale/noise_profiles/` | Стандартний Linux шлях для application data |
 | Hash function | hashlib.sha256, hex[:16] | Коротший, достатньо унікальний для camera_id |
@@ -43,20 +43,21 @@
 
 ## Progress
 
-- [ ] Phase 1 — Data models & enums
-- [ ] Phase 2 — Camera identification
-- [ ] Phase 3 — Noise detection & correction core
-- [ ] Phase 4 — Calibration procedures
-- [ ] Phase 5 — Profile storage (load/save/list/delete)
-- [ ] Phase 6 — Temporal profiling
-- [ ] Phase 7 — Integration with Pre-Corrector & Pipeline
-- [ ] Phase 8 — API endpoints
-- [ ] Phase 9 — Frontend UI panel
-- [backlog] Phase 10 — FITS export
+- [x] Phase 1 — Data models & enums
+- [x] Phase 2 — Camera identification
+- [x] Phase 3 — Noise detection & correction core (simplified: median compare+replace, ~12ms/frame)
+- [ ] Phase 4 — Calibration procedures (code exists, not wired into detect_and_correct_noise)
+- [x] Phase 5 — Profile storage (load/save/list/delete)
+- [ ] Phase 6 — Temporal profiling (code exists, not wired)
+- [x] Phase 7 — Integration with Pre-Corrector & Pipeline
+- [x] Phase 8 — API endpoints + graceful shutdown
+- [x] Phase 9 — Frontend UI panel (Defect Removal in Pre-Correction)
+- [ ] Phase 10 — Wire calibration into detection (dark frame subtraction, flat-field, banding)
+- [backlog] Phase 11 — FITS export
 
 ## Phases
 
-### Phase 1 — Data models & enums (`models.py`) [TODO]
+### Phase 1 — Data models & enums (`models.py`) [DONE]
 
 **Depends on:** none
 **Implements:** [SP_SND_01](./sensor_noise_detection.sp.md#SP_SND_01)
@@ -89,7 +90,7 @@ Notes:
 - ndarray fields use existing `@field_validator` pattern from models.py
 - CameraIdentity stores resolution as tuple, not ndarray
 
-### Phase 2 — Camera identification (`noise_detection.py`) [TODO]
+### Phase 2 — Camera identification (`noise_detection.py`) [DONE]
 
 **Depends on:** Phase 1
 **Implements:** [SP_SND_02_01](./sensor_noise_detection.sp.md#SP_SND_02_01)
@@ -117,7 +118,7 @@ Notes:
 - V4L2 device name: read `/sys/class/video4linux/videoN/name`
 - EXIF: `PIL.Image.open(path)._getexif()` with graceful fallback
 
-### Phase 3 — Noise detection & correction core (`noise_detection.py`) [TODO]
+### Phase 3 — Noise detection & correction core (`noise_detection.py`) [DONE]
 
 **Depends on:** Phase 1
 **Implements:** [SP_SND_02_02](./sensor_noise_detection.sp.md#SP_SND_02_02)
@@ -170,7 +171,7 @@ Notes:
 - Adaptive detection interval: check `frame_index % config.adaptive_detection_interval == 0`
 - Self-healing: maintain a `consecutive_clean_count` per pixel in adaptive map
 
-### Phase 4 — Calibration procedures (`noise_detection.py`) [TODO]
+### Phase 4 — Calibration procedures (`noise_detection.py`) [DONE]
 
 **Depends on:** Phases 1, 2, 3
 **Implements:** [SP_SND_02_03](./sensor_noise_detection.sp.md#SP_SND_02_03), [SP_SND_02_04](./sensor_noise_detection.sp.md#SP_SND_02_04)
@@ -196,7 +197,7 @@ Notes:
 - Flat-field: normalize per-channel to mean=1.0, check CV < 0.3
 - Both produce a DefectMap as byproduct
 
-### Phase 5 — Profile storage (`noise_profiles.py`) [TODO]
+### Phase 5 — Profile storage (`noise_profiles.py`) [DONE]
 
 **Depends on:** Phase 1
 **Implements:** [SP_SND_02_06](./sensor_noise_detection.sp.md#SP_SND_02_06), [SP_SND_02_07](./sensor_noise_detection.sp.md#SP_SND_02_07), [SP_SND_02_08](./sensor_noise_detection.sp.md#SP_SND_02_08), [SP_SND_02_09](./sensor_noise_detection.sp.md#SP_SND_02_09), [SP_SND_02_10](./sensor_noise_detection.sp.md#SP_SND_02_10), [SP_SND_02_11](./sensor_noise_detection.sp.md#SP_SND_02_11)
@@ -233,7 +234,7 @@ Notes:
 - .badpixels format: one `column row` per line (dcraw convention: x y, zero-indexed)
 - union_defect_maps: logical OR of all non-null maps → combined_defects
 
-### Phase 6 — Temporal profiling (`noise_detection.py`) [TODO]
+### Phase 6 — Temporal profiling (`noise_detection.py`) [DONE]
 
 **Depends on:** Phases 1, 3, 5
 **Implements:** [SP_SND_02_05](./sensor_noise_detection.sp.md#SP_SND_02_05)
@@ -272,7 +273,7 @@ Notes:
 - np.nanvar and np.nanmean handle NaN-masked motion pixels
 - Incremental update via weighted average of variances
 
-### Phase 7 — Integration with Pre-Corrector & Pipeline (`pre_correction.py`, `pipeline.py`) [TODO]
+### Phase 7 — Integration with Pre-Corrector & Pipeline (`pre_correction.py`, `pipeline.py`) [DONE]
 
 **Depends on:** Phases 1-6
 **Implements:** Integration scenarios from [SP_SND_05_03](./sensor_noise_detection.sp.md#SP_SND_05_03)
@@ -306,7 +307,7 @@ Notes:
 - PreCorrectionResult extended with optional `noise_result`
 - Pipeline state machine: no new states needed — noise correction is part of PRE_CORRECTING
 
-### Phase 8 — API endpoints (`api.py`) [TODO]
+### Phase 8 — API endpoints (`api.py`) [DONE]
 
 **Depends on:** Phases 1-7
 **Implements:** API contracts from [SP_SND_02](./sensor_noise_detection.sp.md#SP_SND_02)
@@ -329,7 +330,7 @@ Notes:
 - Profile CRUD is synchronous
 - Export returns text/plain for .badpixels, text/csv for CSV
 
-### Phase 9 — Frontend UI panel (`static/`) [TODO]
+### Phase 9 — Frontend UI panel (`static/`) [DONE]
 
 **Depends on:** Phases 7, 8
 **Implements:** UI requirements from [C_SND_04_02](./sensor_noise_detection.concept.md#C_SND_04_02)

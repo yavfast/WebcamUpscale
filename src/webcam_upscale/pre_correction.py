@@ -9,6 +9,7 @@ import cv2
 import numpy as np
 
 from .models import PreCorrectionConfig, PreCorrectionResult
+from .noise_detection import detect_and_correct_noise
 from .utils import to_float32
 
 logger = logging.getLogger(__name__)
@@ -18,11 +19,17 @@ def pre_correct_image(
     image: np.ndarray,
     config: PreCorrectionConfig,
 ) -> PreCorrectionResult:
-    """Apply software pre-correction: WB → exposure → gamma → auto-levels."""
+    """Apply software pre-correction: [defect removal] → WB → exposure → gamma → auto-levels."""
     start = time.perf_counter()
     result = to_float32(image).copy()
     wb_gains: tuple[float, float, float] | None = None
     applied_gamma: float | None = None
+    # [0] Sensor defect removal — first step, before all other corrections
+    noise_result = None
+    if config.noise_detection is not None and config.noise_detection.enabled:
+        nr, _ = detect_and_correct_noise(result, config.noise_detection)
+        result = nr.image
+        noise_result = nr
 
     # [1] White balance — gray world assumption
     if config.white_balance and result.shape[2] == 3:
@@ -73,5 +80,6 @@ def pre_correct_image(
         image=result,
         applied_gamma=applied_gamma,
         white_balance_gains=wb_gains,
+        noise_result=noise_result,
         processing_time_sec=elapsed,
     )

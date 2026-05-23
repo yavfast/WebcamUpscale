@@ -41,6 +41,8 @@ class StreamStats:
     actual_fps: float = 0.0
     drop_count: int = 0
     active: bool = False
+    noise_defects_found: int = 0
+    noise_defects_corrected: int = 0
 
 
 class RollingAccumulator:
@@ -374,11 +376,14 @@ class _StreamContext:
             try:
                 current = to_float32(frame.pixels)
 
-                # Pre-correction
+                # Pre-correction (defect removal + WB/gamma/levels)
                 if (stages.pre_correction and config.pre_correction is not None
                         and config.pre_correction.enabled):
                     pc = pre_correct_image(current, config.pre_correction)
                     current = pc.image
+                    if pc.noise_result:
+                        self.stats.noise_defects_found = pc.noise_result.defects_found
+                        self.stats.noise_defects_corrected = pc.noise_result.defects_corrected
 
                 # Rolling accumulation
                 if stages.accumulation:

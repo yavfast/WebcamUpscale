@@ -447,6 +447,84 @@ $('cameraResolution')?.addEventListener('change', async () => {
 cameraIndex.addEventListener('change', () => {
   startLivePreview();
   loadCameraCapabilities();
+  loadNoiseProfileStatus();
+});
+
+// --- Noise calibration & profile ---
+
+let _noiseProfileCameraId = null;
+
+async function loadNoiseProfileStatus() {
+  const info = $('noiseProfileInfo');
+  const badge = $('noiseProfileBadge');
+  if (!info || !badge) return;
+  if (sourceType.value !== 'CAMERA') {
+    info.textContent = '';
+    badge.style.display = 'none';
+    _noiseProfileCameraId = null;
+    return;
+  }
+  try {
+    const identity = await fetchJson(`/api/noise/identify?camera_index=${Number(cameraIndex.value || 0)}`);
+    _noiseProfileCameraId = identity.camera_id;
+    const profile = await fetchJson(`/api/noise/profiles/${identity.camera_id}`);
+    const parts = [];
+    if (profile.has_dark) parts.push('dark');
+    if (profile.has_flat) parts.push('flat');
+    if (profile.has_adaptive) parts.push('adaptive');
+    const stats = profile.statistics;
+    info.textContent = `${identity.camera_name} — ${parts.join(', ') || 'no calibration'} | ${stats.total_defects} defects`;
+    badge.textContent = parts.length ? parts.length + ' cal' : '';
+    badge.style.display = parts.length ? '' : 'none';
+  } catch {
+    info.textContent = 'No profile';
+    badge.style.display = 'none';
+    _noiseProfileCameraId = null;
+  }
+}
+
+$('calibDarkBtn')?.addEventListener('click', async () => {
+  const btn = $('calibDarkBtn');
+  btn.disabled = true;
+  btn.textContent = 'Calibrating...';
+  setStatus('Dark calibration', 'Close lens cap!');
+  try {
+    const r = await fetchJson('/api/noise/calibrate/dark', {
+      method: 'POST',
+      body: JSON.stringify({ camera_index: Number(cameraIndex.value || 0), frame_count: 32 }),
+    });
+    setStatus('Dark done', `${r.hot_pixels_found} hot pixels, mean=${r.mean_dark_level.toFixed(4)}`);
+    appendLog(`Dark frame calibration: ${r.hot_pixels_found} hot pixels found`);
+    loadNoiseProfileStatus();
+  } catch (e) {
+    setStatus('Calibration failed', e.message);
+    appendLog(`Dark calibration error: ${e.message}`);
+  } finally {
+    btn.disabled = false;
+    btn.textContent = 'Calibrate Dark';
+  }
+});
+
+$('calibFlatBtn')?.addEventListener('click', async () => {
+  const btn = $('calibFlatBtn');
+  btn.disabled = true;
+  btn.textContent = 'Calibrating...';
+  setStatus('Flat calibration', 'Point at uniform light');
+  try {
+    const r = await fetchJson('/api/noise/calibrate/flat', {
+      method: 'POST',
+      body: JSON.stringify({ camera_index: Number(cameraIndex.value || 0), frame_count: 32 }),
+    });
+    setStatus('Flat done', `${r.gain_defects_found} gain defects, CV=${r.coefficient_of_variation.toFixed(3)}`);
+    appendLog(`Flat-field calibration: ${r.gain_defects_found} gain defects`);
+    loadNoiseProfileStatus();
+  } catch (e) {
+    setStatus('Calibration failed', e.message);
+    appendLog(`Flat calibration error: ${e.message}`);
+  } finally {
+    btn.disabled = false;
+    btn.textContent = 'Calibrate Flat';
+  }
 });
 
 // --- Config builders ---
@@ -501,16 +579,28 @@ function buildUpscaleConfig(methodOverride = null) {
   return config;
 }
 
+function buildNoiseDetectionConfig() {
+  if (!$('noiseEnabled')?.checked) return null;
+  return {
+    enabled: true,
+    adaptive_window_size: Number($('noiseWindowSize')?.value || 3),
+    hot_threshold: Number($('noiseHotThreshold')?.value || 10),
+  };
+}
+
 function buildPreCorrectionConfig() {
   const enabled = $('preCorrectEnabled')?.checked;
-  if (!enabled) return null;
-  return {
+  const noiseConfig = buildNoiseDetectionConfig();
+  if (!enabled && !noiseConfig) return null;
+  const config = {
     enabled: true,
     gamma_correction: $('preCorrectGamma')?.checked ?? true,
     white_balance: $('preCorrectWB')?.checked ?? true,
     auto_levels: $('preCorrectLevels')?.checked ?? false,
     exposure_compensation: Number(exposureComp?.value || 0),
   };
+  if (noiseConfig) config.noise_detection = noiseConfig;
+  return config;
 }
 
 function buildFFTFilterConfig() {
@@ -552,9 +642,10 @@ function buildFlexibleConfig() {
   const motionOn = $('motionEnabled')?.checked ?? true;
   const accumOn = $('accumulationEnabled')?.checked ?? true;
   const upscaleOn = $('upscaleEnabled')?.checked ?? true;
+  const noiseOn = $('noiseEnabled')?.checked || false;
   const stages = {
     camera_config: sourceType.value === 'CAMERA',
-    pre_correction: $('preCorrectEnabled')?.checked || false,
+    pre_correction: $('preCorrectEnabled')?.checked || noiseOn,
     motion_analysis: motionOn,
     accumulation: accumOn,
     deblur: deblurMethod.value !== 'NONE',
@@ -795,7 +886,12 @@ async function runPipeline() {
   renderMetrics(result.metrics);
   renderStageImages(result.stage_images);
   const upInfo = result.upscale ? `${result.upscale.method} ${result.upscale.scale_factor}x` : 'no upscale';
-  resultSummary.textContent = `${result.source} | ${result.frame_count}fr | ${upInfo}`;
+  let summary = `${result.source} | ${result.frame_count}fr | ${upInfo}`;
+  if (result.pre_correction?.noise) {
+    const n = result.pre_correction.noise;
+    summary += ` | noise: ${n.defects_corrected}/${n.defects_found} px (${n.processing_time_sec.toFixed(3)}s)`;
+  }
+  resultSummary.textContent = summary;
   setStatus('Done', upInfo);
   const resultsPanel = document.querySelector('.results-panel');
   if (resultsPanel) {
@@ -861,7 +957,16 @@ async function pollFps() {
   try {
     const s = await fetchJson('/api/stream/stats');
     if (s.active) {
-      $('processedFps').textContent = `${s.actual_fps.toFixed(1)} fps | #${s.frame_number}`;
+      let info = `${s.actual_fps.toFixed(1)} fps | #${s.frame_number}`;
+      if (s.noise_active) {
+        info += ` | noise: ${s.noise_defects_corrected}/${s.noise_defects_found} px`;
+      }
+      $('processedFps').textContent = info;
+      // Update noise info panel
+      const noiseInfo = $('noiseProfileInfo');
+      if (noiseInfo && s.noise_active) {
+        noiseInfo.textContent = `Active — ${s.noise_defects_found} defects found, ${s.noise_defects_corrected} corrected`;
+      }
     }
   } catch {}
 }
@@ -936,11 +1041,13 @@ const _PERSISTED_IDS = [
   'shaderRuntime', 'upscaleModelPath', 'deblurMethod', 'fftEnhance', 'deblurModelPath',
   'fftFilterMethod', 'fftBoostFactor', 'aiModelType', 'streamStrategy', 'streamAlpha',
   'streamWindow', 'streamTargetFps', 'exposureComp', 'aiStrength',
+  'noiseWindowSize', 'noiseHotThreshold',
 ];
 const _PERSISTED_CHECKBOXES = [
   'allowShaderFallback', 'preCorrectEnabled', 'preCorrectGamma',
   'preCorrectWB', 'preCorrectLevels', 'motionEnabled', 'accumulationEnabled', 'upscaleEnabled',
   'fftFilterEnabled', 'aiCorrectionEnabled', 'streamEnabled',
+  'noiseEnabled',
 ];
 
 function saveSettings() {
@@ -988,6 +1095,9 @@ document.addEventListener('input', (e) => {
 
 // --- Range slider bindings ---
 if (exposureComp) exposureComp.addEventListener('input', () => { if (exposureVal) exposureVal.textContent = exposureComp.value; });
+const noiseThresholdSlider = $('noiseHotThreshold');
+const noiseThresholdVal = $('noiseThresholdVal');
+if (noiseThresholdSlider) noiseThresholdSlider.addEventListener('input', () => { if (noiseThresholdVal) noiseThresholdVal.textContent = noiseThresholdSlider.value; });
 if (aiStrength) aiStrength.addEventListener('input', () => { if (aiStrengthVal) aiStrengthVal.textContent = aiStrength.value; });
 const streamAlphaSlider = $('streamAlpha');
 const streamAlphaVal = $('streamAlphaVal');
@@ -1092,6 +1202,7 @@ loadSources().then(async () => {
   setStatus('Ready', '');
   if (sourceType.value === 'CAMERA') {
     loadCameraCapabilities().then(() => startLivePreview());
+    loadNoiseProfileStatus();
   }
   _startHistogramPolling();
 }).catch((e) => setStatus('Init failed', e.message));

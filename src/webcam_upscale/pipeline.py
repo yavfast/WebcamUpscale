@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import logging
 import time
 from dataclasses import dataclass
 from pathlib import Path
@@ -42,6 +43,8 @@ from .pre_correction import pre_correct_image
 from .restoration import estimate_psf, restore_image
 from .upscale import upscale_image
 from .utils import clip_image, describe_source, ensure_dir, load_image, save_image, to_float32
+
+logger = logging.getLogger(__name__)
 
 ProgressCallback = Callable[[dict[str, Any]], None]
 
@@ -168,7 +171,7 @@ def run_pipeline(
     ai_result: AICorrectionResult | None = None
     current_image = to_float32(frames[0].pixels)
 
-    # [2] Pre-correction
+    # [2] Pre-correction (defect removal is first step inside pre_correct_image)
     if stages.pre_correction and config.pre_correction is not None and config.pre_correction.enabled:
         _emit(progress_callback, "PRE_CORRECTING", "Applying software pre-correction")
         corrected_frames: list[Frame] = []

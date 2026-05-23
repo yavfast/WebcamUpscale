@@ -59,7 +59,7 @@ Camera/File → [1]CameraConfig → [2]PreCorrection → [3]MotionAnalysis → [
 | Stage | Module | Key algorithms |
 |-------|--------|---------------|
 | [1] Camera Config | `capture.py` | V4L2 adaptive: histogram-based coupled pairs (brightness+contrast, saturation+gamma) |
-| [2] Pre-Correction | `pre_correction.py` | Gamma correction, white balance, auto-levels, exposure compensation |
+| [2] Pre-Correction | `pre_correction.py`, `noise_detection.py` | Sensor defect removal (median compare+replace, ~12ms), gamma correction, white balance, auto-levels, exposure compensation |
 | [3] Motion Analysis | `motion.py` | Tri-state classification: STATIC / SHIFTED (phase correlation + overlap ROI) / LOCAL_MOTION (static pixel mask) |
 | [4] Accumulation | `accumulation.py` | Mean, median, weighted, subpixel fusion (5 strategies: Mean/Median/Geometric/MaxOfMin/IBP) |
 | [5] DeBlur | `restoration.py` | Wiener, Richardson-Lucy, blind deconvolution, neural stubs; PSF estimation (FFT/Gaussian/Disk/Blind) |
@@ -79,13 +79,15 @@ Key endpoint groups:
 - `/api/pipeline/run`, `/api/pipeline/compare`, `/api/pipeline/status` — batch processing
 - `/api/stream/start`, `/api/stream/stop`, `/api/stream/update`, `/api/stream/frame`, `/api/stream/mjpeg` — video stream mode
 - `/api/camera/frame`, `/api/camera/mjpeg`, `/api/camera/capabilities`, `/api/camera/configure`, `/api/camera/auto-tune` — camera management
+- `/api/noise/identify`, `/api/noise/calibrate/*`, `/api/noise/profiles/*` — sensor noise calibration & profiles
+- `/api/shutdown` — graceful server shutdown (releases cameras, then SIGINT)
 - `/api/sources`, `/api/models`, `/api/logs` — discovery and diagnostics
 
 ### Camera Subsystem
 
 - `camera_service.py:CameraService` — single owner of `cv2.VideoCapture` per camera. All property changes go through a command queue processed in the capture loop thread (cv2 is not thread-safe). `CameraPool` manages per-index singletons. All consumers (MJPEG preview, pipeline capture, auto-tune, streaming) read from this service — no V4L2 device contention.
 - `capture.py` — frame capture from all source types, scene analysis (`SceneAnalysis` with histogram/colorfulness/noise metrics), adaptive camera configuration with histogram-based coupled-pair algorithms.
-- **Never SIGKILL the server** — use graceful SIGTERM to let it release `/dev/video` devices.
+- **Never use `kill` to stop the server** — use `curl -X POST http://127.0.0.1:PORT/api/shutdown` which releases cameras gracefully. Any form of kill leaves V4L2 buffers locked in the kernel until physical USB reconnect.
 
 ### Video Stream Mode
 
@@ -116,4 +118,5 @@ Key endpoint groups:
 - Neural upscale/deblur paths are compatibility wrappers (stubs) — validate model presence, apply deterministic enhancement without ML runtimes.
 - Test fixtures in `conftest.py` create synthetic 64×64 RGB frames with subpixel shifts and noise.
 - `output/` contains run results keyed by UUID; `test/data/` holds test images; `models/` holds pretrained weights (gitignored).
+- `noise_detection.py` — sensor defect removal (median compare+replace per channel, cv2.medianBlur), camera identification (sysfs/USB), calibration procedures (dark frame, flat-field — not yet wired to main detection). `noise_profiles.py` — profile persistence (.npy + JSON).
 - Spec document IDs (e.g., `[SP_WUS_01_14]`, `[C_CAM_04_01]`) are used as traceability markers in code comments.

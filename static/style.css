@@ -321,6 +321,10 @@ output { display: inline-block; min-width: 2.5em; text-align: right; color: var(
   100% { box-shadow: 0 0 0 0 transparent; }
 }
 
+.noise-section { margin: 4px 0; }
+.noise-section summary { cursor: pointer; }
+.badge { background: var(--accent); color: var(--bg); font-size: 0.7em; padding: 1px 5px; border-radius: 3px; font-weight: bold; vertical-align: middle; margin-left: 4px; }
+
 @media (max-width: 800px) {
   .workspace { grid-template-columns: 1fr; height: auto; overflow: auto; }
   .left-col { border-right: none; border-bottom: 1px solid var(--border); }

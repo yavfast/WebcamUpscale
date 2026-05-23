@@ -155,6 +155,33 @@ class FFTFilterMethod(str, Enum):
     BANDPASS = "BANDPASS"
 
 
+# [SP_SND_01_01] DefectType — classification of defective pixel
+class DefectType(str, Enum):
+    HOT = "HOT"
+    DEAD = "DEAD"
+    STUCK = "STUCK"
+    RTS = "RTS"
+
+
+# [SP_SND_01_02] NoiseCorrectionMethod
+class NoiseCorrectionMethod(str, Enum):
+    ADAPTIVE_DEFECT = "ADAPTIVE_DEFECT"
+    DARK_FRAME = "DARK_FRAME"
+    FLAT_FIELD = "FLAT_FIELD"
+    TEMPORAL_PROFILE = "TEMPORAL_PROFILE"
+    BANDING_CORRECTION = "BANDING_CORRECTION"
+
+
+# [SP_SND_01_03a] CameraIdSource — camera identification priority level
+class CameraIdSource(str, Enum):
+    SERIAL = "SERIAL"
+    USB_PATH = "USB_PATH"
+    FINGERPRINT = "FINGERPRINT"
+    USER_ALIAS = "USER_ALIAS"
+    EXIF = "EXIF"
+    DIRECTORY_PATH = "DIRECTORY_PATH"
+
+
 class PipelineMode(str, Enum):
     BASELINE = "BASELINE"
     SHADER_ONLY = "SHADER_ONLY"
@@ -782,6 +809,7 @@ class ComparisonReport(ModelBase):
 # [SP_WUS_01_21] PreCorrectionConfig — software pre-correction stage [2]
 class PreCorrectionConfig(ModelBase):
     enabled: bool = False
+    noise_detection: NoiseDetectionConfig | None = None
     gamma_correction: bool = True
     gamma_target: float = 1.0
     white_balance: bool = True
@@ -805,6 +833,7 @@ class PreCorrectionResult(ModelBase):
     image: np.ndarray
     applied_gamma: float | None = None
     white_balance_gains: tuple[float, float, float] | None = None
+    noise_result: NoiseDetectionResult | None = None
     processing_time_sec: float
 
     @field_validator("image", mode="before")
@@ -818,6 +847,252 @@ class PreCorrectionResult(ModelBase):
             raise ValueError("processing_time_sec must be >= 0")
         if self.applied_gamma is not None and self.applied_gamma <= 0:
             raise ValueError("applied_gamma must be > 0")
+        return self
+
+
+# [SP_SND_01_03] CameraIdentity — unique camera identifier for profile binding
+class CameraIdentity(ModelBase):
+    camera_id: str
+    id_source: CameraIdSource
+    serial_number: str | None = None
+    vendor_id: str | None = None
+    product_id: str | None = None
+    bus_path: str | None = None
+    camera_name: str
+    resolution: tuple[int, int]
+
+    @model_validator(mode="after")
+    def validate_identity(self) -> "CameraIdentity":
+        if not self.camera_id:
+            raise ValueError("camera_id must be non-empty")
+        if not self.camera_name:
+            raise ValueError("camera_name must be non-empty")
+        if self.id_source == CameraIdSource.SERIAL and not self.serial_number:
+            raise ValueError("serial_number required for SERIAL id_source")
+        if self.id_source == CameraIdSource.USB_PATH:
+            if not self.vendor_id or not self.product_id:
+                raise ValueError("vendor_id and product_id required for USB_PATH id_source")
+        return self
+
+
+# [SP_SND_01_04] DefectMap — per-channel binary defect mask
+class DefectMap(ModelBase):
+    mask: np.ndarray
+    defect_count: int
+    per_channel_count: tuple[int, ...]
+    defect_types: dict[DefectType, int] = Field(default_factory=dict)
+    source_method: NoiseCorrectionMethod | None = None
+    created: str
+
+    @field_validator("mask", mode="before")
+    @classmethod
+    def validate_mask(cls, value: Any) -> np.ndarray:
+        return np.asarray(value, dtype=bool)
+
+    @model_validator(mode="after")
+    def validate_defect_map(self) -> "DefectMap":
+        if self.mask.ndim != 3:
+            raise ValueError("mask must be 3D (H, W, C)")
+        if self.mask.shape[2] not in (1, 3):
+            raise ValueError("mask channels must be 1 or 3")
+        if self.defect_count < 0:
+            raise ValueError("defect_count must be >= 0")
+        return self
+
+
+# [SP_SND_01_05] DarkFrameData — dark frame calibration result
+class DarkFrameData(ModelBase):
+    dark_frame: np.ndarray
+    frame_count: int
+    hot_pixels: DefectMap
+    mean_dark_level: float
+    max_dark_level: float
+    exposure_info: str | None = None
+    calibrated_at: str
+
+    @field_validator("dark_frame", mode="before")
+    @classmethod
+    def validate_dark_frame(cls, value: Any) -> np.ndarray:
+        return np.asarray(value, dtype=np.float32)
+
+    @model_validator(mode="after")
+    def validate_dark_data(self) -> "DarkFrameData":
+        if self.frame_count < 16:
+            raise ValueError("frame_count must be >= 16")
+        if self.mean_dark_level < 0:
+            raise ValueError("mean_dark_level must be >= 0")
+        return self
+
+
+# [SP_SND_01_06] FlatFieldData — flat-field calibration result
+class FlatFieldData(ModelBase):
+    flat_field: np.ndarray
+    frame_count: int
+    gain_defects: DefectMap
+    coefficient_of_variation: float
+    calibrated_at: str
+
+    @field_validator("flat_field", mode="before")
+    @classmethod
+    def validate_flat_field(cls, value: Any) -> np.ndarray:
+        return np.asarray(value, dtype=np.float32)
+
+    @model_validator(mode="after")
+    def validate_flat_data(self) -> "FlatFieldData":
+        if self.frame_count < 16:
+            raise ValueError("frame_count must be >= 16")
+        if self.coefficient_of_variation < 0:
+            raise ValueError("coefficient_of_variation must be >= 0")
+        return self
+
+
+# [SP_SND_01_07] TemporalNoiseProfile — temporal variance for stuck/RTS detection
+class TemporalNoiseProfile(ModelBase):
+    variance_map: np.ndarray
+    frame_count: int
+    stuck_pixels: DefectMap
+    rts_pixels: DefectMap
+    mean_variance: float
+    last_updated: str
+
+    @field_validator("variance_map", mode="before")
+    @classmethod
+    def validate_variance_map(cls, value: Any) -> np.ndarray:
+        return np.asarray(value, dtype=np.float32)
+
+    @model_validator(mode="after")
+    def validate_temporal(self) -> "TemporalNoiseProfile":
+        if self.frame_count < 8:
+            raise ValueError("frame_count must be >= 8")
+        if self.mean_variance < 0:
+            raise ValueError("mean_variance must be >= 0")
+        return self
+
+
+# [SP_SND_01_08] CalibrationProfile — full per-camera noise profile container
+class CalibrationProfile(ModelBase):
+    camera_id: CameraIdentity
+    dark_frame: DarkFrameData | None = None
+    flat_field: FlatFieldData | None = None
+    temporal_profile: TemporalNoiseProfile | None = None
+    adaptive_map: DefectMap | None = None
+    combined_defects: DefectMap | None = None
+    created: str
+    updated: str
+    version: int = 1
+
+    @model_validator(mode="after")
+    def validate_profile(self) -> "CalibrationProfile":
+        if self.version < 1:
+            raise ValueError("version must be >= 1")
+        return self
+
+
+# [SP_SND_01_09] NoiseDetectionConfig — noise correction stage configuration
+class NoiseDetectionConfig(ModelBase):
+    enabled: bool = False
+    adaptive_detection: bool = True
+    adaptive_window_size: int = 5
+    hot_threshold: float = 5.0
+    dead_threshold: float = 5.0
+    dark_level: float = 0.05
+    min_mad: float = 0.001
+    dark_frame_subtraction: bool = False
+    flat_field_correction: bool = False
+    banding_correction: bool = False
+    min_banding_threshold: float = 0.002
+    max_banding_correction: float = 0.05
+    adaptive_detection_interval: int = 10
+    save_adaptive_map: bool = True
+    self_healing_threshold: int = 5
+    profile_path: str | None = None
+
+    @model_validator(mode="after")
+    def validate_noise_config(self) -> "NoiseDetectionConfig":
+        if self.adaptive_window_size not in (3, 5):
+            raise ValueError("adaptive_window_size must be 3 or 5")
+        if self.hot_threshold <= 0:
+            raise ValueError("hot_threshold must be > 0")
+        if self.dead_threshold <= 0:
+            raise ValueError("dead_threshold must be > 0")
+        if not 0.0 <= self.dark_level <= 0.5:
+            raise ValueError("dark_level must be in [0.0, 0.5]")
+        if self.min_mad <= 0:
+            raise ValueError("min_mad must be > 0")
+        if self.min_banding_threshold >= self.max_banding_correction:
+            raise ValueError("min_banding_threshold must be < max_banding_correction")
+        if self.adaptive_detection_interval < 1:
+            raise ValueError("adaptive_detection_interval must be >= 1")
+        if self.self_healing_threshold < 1:
+            raise ValueError("self_healing_threshold must be >= 1")
+        return self
+
+
+# [SP_SND_01_10] NoiseDetectionResult — detection/correction output
+class NoiseDetectionResult(ModelBase):
+    image: np.ndarray
+    defects_found: int
+    defects_corrected: int
+    per_channel_defects: tuple[int, ...]
+    dark_frame_applied: bool
+    flat_field_applied: bool
+    banding_corrected: bool
+    row_banding_magnitude: float | None = None
+    col_banding_magnitude: float | None = None
+    processing_time_sec: float
+
+    @field_validator("image", mode="before")
+    @classmethod
+    def validate_image(cls, value: Any) -> np.ndarray:
+        return np.clip(np.asarray(value).astype(np.float32), 0.0, 1.0)
+
+    @model_validator(mode="after")
+    def validate_noise_result(self) -> "NoiseDetectionResult":
+        if self.defects_corrected > self.defects_found:
+            raise ValueError("defects_corrected must be <= defects_found")
+        if self.processing_time_sec < 0:
+            raise ValueError("processing_time_sec must be >= 0")
+        return self
+
+
+# [SP_SND_01_11] CalibrationRequest — calibration procedure parameters
+class CalibrationRequest(ModelBase):
+    calibration_type: str  # "DARK_FRAME" or "FLAT_FIELD"
+    frame_count: int = 32
+    hot_threshold_dark: float = 0.03
+    gain_threshold: float = 0.15
+    camera_alias: str | None = None
+
+    @model_validator(mode="after")
+    def validate_calibration_request(self) -> "CalibrationRequest":
+        if not 16 <= self.frame_count <= 256:
+            raise ValueError("frame_count must be in [16, 256]")
+        if self.hot_threshold_dark <= 0:
+            raise ValueError("hot_threshold_dark must be > 0")
+        if self.gain_threshold <= 0:
+            raise ValueError("gain_threshold must be > 0")
+        if self.calibration_type not in ("DARK_FRAME", "FLAT_FIELD"):
+            raise ValueError("calibration_type must be DARK_FRAME or FLAT_FIELD")
+        return self
+
+
+# [SP_SND_01_12] DefectStatistics — analytics model
+class DefectStatistics(ModelBase):
+    total_defects: int
+    per_channel: dict[str, int]
+    per_type: dict[DefectType, int]
+    per_source: dict[NoiseCorrectionMethod, int]
+    defect_density: float
+    adaptive_updates: int = 0
+    self_healed: int = 0
+    profile_age_hours: float | None = None
+
+    @model_validator(mode="after")
+    def validate_statistics(self) -> "DefectStatistics":
+        if self.total_defects < 0:
+            raise ValueError("total_defects must be >= 0")
+        if not 0.0 <= self.defect_density <= 1.0:
+            raise ValueError("defect_density must be in [0.0, 1.0]")
         return self
 
 
