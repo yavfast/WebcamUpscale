@@ -43,7 +43,8 @@ class CameraService:
         self._requested_width: int | None = None
         self._requested_height: int | None = None
         self._cmd_queue: queue.Queue[tuple[int, float]] = queue.Queue()
-        self._autotune_enabled = False
+        self._autotune_brightness = False
+        self._autotune_saturation = False
         self._autotune_state: dict[str, Any] = {"scene": None, "applied": {}, "adjusted": False}
         self._autotune_last_tick = 0.0
         self._autotune_interval = 0.3
@@ -81,7 +82,8 @@ class CameraService:
     def _run_autotune_tick(self, cap: cv2.VideoCapture, frame_bgr: np.ndarray) -> None:
         from .capture import (
             CAMERA_CONTROL_MAP, _query_v4l2_controls, COMMON_CONTROL_RANGES,
-            analyze_scene, _compute_adaptive_gamma, _compute_adaptive_backlight,
+            analyze_scene, _compute_brightness_contrast, _compute_saturation_gamma,
+            _compute_adaptive_backlight,
         )
         from .models import CameraControlInfo, Frame
 
@@ -98,17 +100,15 @@ class CameraService:
             prop_id = CAMERA_CONTROL_MAP.get(name)
             if prop_id is None:
                 return None
-            value = cap.get(prop_id)
-            if value == -1:
-                return None
-            cur = int(round(value))
             if name in v4l2:
                 mn, mx, step, default = v4l2[name]
             elif name in COMMON_CONTROL_RANGES:
                 mn, mx, step = COMMON_CONTROL_RANGES[name]
-                default = cur
+                default = 0
             else:
                 return None
+            value = cap.get(prop_id)
+            cur = int(round(value)) if value != -1 else default
             return CameraControlInfo(
                 name=name, min_value=mn, max_value=mx, step=step,
                 default_value=max(mn, min(mx, default)),
@@ -122,62 +122,40 @@ class CameraService:
                 cap.set(prop_id, value)
                 applied[name] = value
 
-        def _pstep(ctrl: CameraControlInfo, error: float) -> int:
-            rng = ctrl.max_value - ctrl.min_value
-            if rng <= 0:
-                return ctrl.current_value
-            max_step = max(1, rng // 5)
-            raw = round(0.5 * error * rng)
-            step = max(-max_step, min(max_step, raw))
-            return max(ctrl.min_value, min(ctrl.max_value, ctrl.current_value + step))
+        if self._autotune_brightness:
+            # [C_CAM_04_01] Coupled pair: brightness + contrast via luminance histogram
+            ctrl_b = _ctrl("brightness")
+            ctrl_c = _ctrl("contrast")
+            if ctrl_b and ctrl_c:
+                new_b, new_c = _compute_brightness_contrast(
+                    scene, ctrl_b, ctrl_c, ctrl_b.current_value, ctrl_c.current_value)
+                _set("brightness", new_b)
+                _set("contrast", new_c)
 
-        _, p5, p50, p95, _ = scene.histogram_percentiles
+            # Gain: last resort for very dark scenes (hist_end < 80)
+            gnc = _ctrl("gain")
+            if gnc:
+                if scene.hist_end < 80:
+                    _set("gain", min(gnc.current_value + 10, gnc.max_value))
+                elif gnc.current_value > gnc.min_value:
+                    _set("gain", max(gnc.current_value - 5, gnc.min_value))
 
-        # Brightness: histogram-adaptive — target well-exposed image
-        # Goal: p5 ≈ 15 (shadows not crushed), p95 ≈ 240 (highlights not clipped)
-        brc = _ctrl("brightness")
-        if brc:
-            shadow_err = (15.0 - p5) / 255.0
-            highlight_err = (240.0 - p95) / 255.0
-            median_err = (128.0 - p50) / 255.0
-            br_error = 0.4 * shadow_err + 0.4 * highlight_err + 0.2 * median_err
-            _set("brightness", _pstep(brc, br_error))
+            # [C_CAM_04_05] Backlight compensation
+            bc = _ctrl("backlight_compensation")
+            if bc:
+                _set("backlight_compensation", _compute_adaptive_backlight(scene.backlight_ratio, bc))
 
-        # Gain: raise only when image genuinely dark (p95 < 100), lower when not needed
-        gnc = _ctrl("gain")
-        if gnc:
-            if p95 < 100:
-                gain_err = (100.0 - p95) / 255.0
-                _set("gain", _pstep(gnc, gain_err))
-            elif gnc.current_value > gnc.min_value:
-                _set("gain", _pstep(gnc, -0.3))
+        if self._autotune_saturation:
+            # [C_CAM_04_02] Coupled pair: saturation + gamma via saturation histogram
+            ctrl_s = _ctrl("saturation")
+            ctrl_g = _ctrl("gamma")
+            if ctrl_s and ctrl_g:
+                new_s, new_g = _compute_saturation_gamma(
+                    scene, ctrl_s, ctrl_g, ctrl_s.current_value, ctrl_g.current_value)
+                _set("saturation", new_s)
+                _set("gamma", new_g)
 
-        # Gamma: adaptive from median brightness — target p50 ≈ 128
-        gc = _ctrl("gamma")
-        if gc:
-            _set("gamma", _compute_adaptive_gamma(p50, 128.0))
-
-        # Saturation: target natural colorfulness ≈ 40 (Hasler-Süsstrunk scale)
-        # Cheap cameras often over/under-saturate regardless of default
-        sc = _ctrl("saturation")
-        if sc:
-            target_c = 40.0
-            c_error = (target_c - scene.colorfulness) / max(target_c, 1.0)
-            _set("saturation", _pstep(sc, c_error))
-
-        # Contrast: target well-spread histogram — dynamic range ≈ 0.6
-        # (p99-p1 should cover ~60% of 0..255, leaving headroom for both ends)
-        cc = _ctrl("contrast")
-        if cc:
-            target_dr = 0.6
-            _set("contrast", _pstep(cc, target_dr - scene.dynamic_range))
-
-        # Backlight compensation: from center/border ratio
-        bc = _ctrl("backlight_compensation")
-        if bc:
-            _set("backlight_compensation", _compute_adaptive_backlight(scene.backlight_ratio, bc))
-
-        # Sharpness: always minimal for SR post-processing
+        # Sharpness: always minimal
         shc = _ctrl("sharpness")
         if shc and shc.current_value != shc.min_value:
             _set("sharpness", shc.min_value)
@@ -185,6 +163,15 @@ class CameraService:
         self._autotune_state = {
             "scene": {
                 "mean_brightness": round(scene.mean_brightness, 1),
+                "luma_stddev": round(scene.luma_stddev, 1),
+                "median": round(scene.median_brightness, 0),
+                "hist_start": scene.hist_start,
+                "hist_end": scene.hist_end,
+                "clip_low": round(scene.clip_low, 4),
+                "clip_high": round(scene.clip_high, 4),
+                "sat_flatness": round(scene.sat_flatness, 3),
+                "sat_entropy": round(scene.sat_entropy, 2),
+                "sat_spread": round(scene.sat_percentiles[2] - scene.sat_percentiles[0], 0),
                 "colorfulness": round(scene.colorfulness, 1),
                 "backlight_ratio": round(scene.backlight_ratio, 2),
                 "dynamic_range": round(scene.dynamic_range, 3),
@@ -234,7 +221,7 @@ class CameraService:
                         }
                     except Exception:
                         pass
-                if self._autotune_enabled and now - self._autotune_last_tick >= self._autotune_interval:
+                if (self._autotune_brightness or self._autotune_saturation) and now - self._autotune_last_tick >= self._autotune_interval:
                     self._autotune_last_tick = now
                     try:
                         self._run_autotune_tick(cap, frame)
@@ -322,14 +309,28 @@ class CameraService:
             return self._cap.get(prop_id)
         return -1.0
 
-    def set_autotune(self, enabled: bool) -> None:
-        self._autotune_enabled = enabled
-        if enabled:
+    def set_autotune(self, enabled: bool | None = None, *, brightness: bool | None = None, saturation: bool | None = None) -> None:
+        if enabled is not None:
+            self._autotune_brightness = enabled
+            self._autotune_saturation = enabled
+        if brightness is not None:
+            self._autotune_brightness = brightness
+        if saturation is not None:
+            self._autotune_saturation = saturation
+        if self._autotune_brightness or self._autotune_saturation:
             self._autotune_last_tick = 0.0
 
     @property
     def autotune_enabled(self) -> bool:
-        return self._autotune_enabled
+        return self._autotune_brightness or self._autotune_saturation
+
+    @property
+    def autotune_brightness(self) -> bool:
+        return self._autotune_brightness
+
+    @property
+    def autotune_saturation(self) -> bool:
+        return self._autotune_saturation
 
     @property
     def autotune_state(self) -> dict[str, Any]:

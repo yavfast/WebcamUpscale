@@ -263,12 +263,30 @@ def _analyze_backlight_ratio(frames: list[Frame]) -> float:
     return total / len(frames)
 
 
-def _analyze_histogram_percentiles(frames: list[Frame]) -> tuple[float, float, float, float, float]:
+def _analyze_luma_histogram(frames: list[Frame]) -> tuple[float, float, int, int, float, float]:
+    """Analyze luminance histogram: median, stddev, edges, clipping.
+
+    Returns: (median, stddev, hist_start, hist_end, clip_low, clip_high)
+    - hist_start/hist_end: first/last bin with ≥0.1% of pixels
+    - clip_low/clip_high: fraction of pixels in bins 0-2 / 253-255
+    """
     if not frames:
-        return (0.0, 0.0, 128.0, 255.0, 255.0)
+        return (128.0, 40.0, 0, 255, 0.0, 0.0)
     all_pixels = np.concatenate([_frame_to_gray_uint8(f).ravel() for f in frames])
-    p1, p5, p50, p95, p99 = np.percentile(all_pixels, [1, 5, 50, 95, 99])
-    return (float(p1), float(p5), float(p50), float(p95), float(p99))
+    total = len(all_pixels)
+    median = float(np.median(all_pixels))
+    stddev = min(128.0, float(np.std(all_pixels)))
+
+    hist = np.histogram(all_pixels, bins=256, range=(0, 256))[0]
+    threshold = total * 0.001
+    nonzero_indices = np.where(hist >= threshold)[0]
+    hist_start = int(nonzero_indices[0]) if len(nonzero_indices) > 0 else 0
+    hist_end = int(nonzero_indices[-1]) if len(nonzero_indices) > 0 else 255
+
+    clip_low = float(hist[0:3].sum()) / total
+    clip_high = float(hist[253:256].sum()) / total
+
+    return (median, stddev, hist_start, hist_end, clip_low, clip_high)
 
 
 def _estimate_noise_level(frames: list[Frame]) -> float:
@@ -293,41 +311,175 @@ def _analyze_color_cast(frames: list[Frame]) -> tuple[float, float]:
     return (total_a / len(frames), total_b / len(frames))
 
 
+def _analyze_saturation_histogram(frames: list[Frame]) -> tuple[tuple[float, float, float], float, float, float]:
+    """Compute saturation histogram metrics: percentiles, flatness, entropy, peak_ratio."""
+    if not frames:
+        return ((0.0, 128.0, 255.0), 1.0, 8.0, 1.0)
+    all_sat = np.concatenate([
+        cv2.cvtColor(_frame_to_uint8(f), cv2.COLOR_RGB2HSV)[:, :, 1].ravel()
+        for f in frames
+    ])
+    p5, p50, p95 = np.percentile(all_sat, [5, 50, 95])
+
+    hist = np.histogram(all_sat, bins=256, range=(0, 256))[0].astype(np.float64)
+    nonzero = hist[hist > 0]
+    k = len(nonzero)
+
+    if k < 2:
+        flatness = 0.0
+    else:
+        log_geomean = float(np.sum(np.log(nonzero))) / k
+        arith_mean = float(np.sum(nonzero)) / k
+        flatness = max(0.0, min(1.0, math.exp(log_geomean) / arith_mean))
+
+    total = float(np.sum(hist))
+    if total > 0 and k > 0:
+        probs = nonzero / total
+        entropy = float(-np.sum(probs * np.log2(probs)))
+    else:
+        entropy = 0.0
+
+    mean_h = float(np.mean(hist)) if hist.size > 0 else 1.0
+    peak_ratio = float(np.max(hist)) / max(mean_h, 1.0)
+
+    return ((float(p5), float(p50), float(p95)), flatness, entropy, max(1.0, peak_ratio))
+
+
 def analyze_scene(frames: list[Frame]) -> SceneAnalysis | None:
     """[SP_CAM_02_03] Analyze sample frames — collect scene metrics for downstream stages."""
     if not frames:
         return None
-    percentiles = _analyze_histogram_percentiles(frames)
-    p1, _, _, _, p99 = percentiles
+    median, stddev, hist_start, hist_end, clip_low, clip_high = _analyze_luma_histogram(frames)
+    sat_percs, sat_flat, sat_ent, sat_peak = _analyze_saturation_histogram(frames)
     return SceneAnalysis(
         mean_brightness=_analyze_brightness(frames),
+        median_brightness=median,
+        luma_stddev=stddev,
+        hist_start=hist_start,
+        hist_end=hist_end,
+        clip_low=clip_low,
+        clip_high=clip_high,
+        dynamic_range=(hist_end - hist_start) / 255.0,
+        sat_percentiles=sat_percs,
+        sat_flatness=sat_flat,
+        sat_entropy=sat_ent,
+        sat_peak_ratio=sat_peak,
         colorfulness=_analyze_colorfulness(frames),
         backlight_ratio=_analyze_backlight_ratio(frames),
-        histogram_percentiles=percentiles,
-        dynamic_range=(p99 - p1) / 255.0,
         estimated_noise_level=_estimate_noise_level(frames),
         color_cast=_analyze_color_cast(frames),
         num_frames_analyzed=len(frames),
     )
 
 
-# [C_CAM_04_02]–[C_CAM_04_05] Phase 4 — Adaptive parameter algorithms
+# [C_CAM_04_01]–[C_CAM_04_02] Phase 7 — Histogram-based coupled-pair algorithms
 
-def _compute_adaptive_gamma(brightness: float, target_brightness: float) -> int:
-    if brightness <= 1.0 or brightness >= 254.0:
-        return 100
-    gamma_value = round(100 * (math.log(target_brightness / 255.0) / math.log(brightness / 255.0)))
-    return max(72, min(200, gamma_value))
+def _compute_brightness_contrast(
+    scene: SceneAnalysis,
+    ctrl_b: CameraControlInfo,
+    ctrl_c: CameraControlInfo,
+    current_b: int,
+    current_c: int,
+) -> tuple[int, int]:
+    """[C_CAM_04_01] Coupled pair: brightness + contrast via luminance histogram.
 
+    Brightness shifts the histogram (black level offset) → centers median.
+    Contrast spreads the histogram (luma gain) → fills range without clipping.
 
-def _compute_adaptive_saturation(colorfulness: float, ctrl: CameraControlInfo) -> int:
-    if colorfulness > 60:
-        sat = round(ctrl.default_value * 0.90)
-    elif colorfulness < 15:
-        sat = round(ctrl.default_value * 1.05)
+    Uses direct histogram edges and clipping ratios instead of percentiles.
+    If contrast causes clipping (clip_low or clip_high > 1%), contrast is reduced.
+    """
+    median = scene.median_brightness
+    hist_start = scene.hist_start
+    hist_end = scene.hist_end
+    clip_low = scene.clip_low
+    clip_high = scene.clip_high
+
+    # Brightness: center the histogram range and minimize empty edges
+    # 1. Fix clipping (highest priority — back off from clipped edge)
+    # 2. Center the range midpoint (hist_start+hist_end)/2 → 128
+    #    This simultaneously minimizes empty zones on both sides
+    if clip_high > 0.01:
+        brightness_error = -clip_high * 3.0
+    elif clip_low > 0.01:
+        brightness_error = clip_low * 3.0
     else:
-        sat = ctrl.default_value
-    return max(ctrl.min_value, min(ctrl.max_value, sat))
+        range_midpoint = (hist_start + hist_end) / 2.0
+        brightness_error = (128.0 - range_midpoint) / 128.0
+        if abs(brightness_error) < 0.03:
+            brightness_error = 0.0
+
+    range_b = ctrl_b.max_value - ctrl_b.min_value
+    max_step_b = max(1, round(range_b * 0.04))
+    b_step = round(0.10 * brightness_error * range_b)
+    b_step = max(-max_step_b, min(max_step_b, b_step))
+    new_b = current_b + b_step
+    max_dev_b = max(1, round(range_b * 0.30))
+    new_b = max(ctrl_b.default_value - max_dev_b, min(ctrl_b.default_value + max_dev_b, new_b))
+    new_b = max(ctrl_b.min_value, min(ctrl_b.max_value, new_b))
+
+    # Contrast: balance spreading vs clipping
+    range_c = ctrl_c.max_value - ctrl_c.min_value
+    max_step_c = max(1, round(range_c * 0.05))
+    max_dev_c = max(1, round(range_c * 0.35))
+
+    if clip_low > 0.01 or clip_high > 0.01:
+        # Clipping detected → REDUCE contrast
+        clip_severity = max(clip_low, clip_high)
+        c_step = -max(1, round(clip_severity * range_c * 0.5))
+        c_step = max(-max_step_c, c_step)
+    else:
+        # No clipping → increase contrast if empty margins exist
+        empty_low = max(0.0, hist_start - 10.0)
+        empty_high = max(0.0, 245.0 - hist_end)
+        margin_error = (empty_low + empty_high) / 255.0
+        if margin_error < 0.04:
+            c_step = 0
+        else:
+            c_step = round(0.3 * margin_error * range_c)
+            c_step = min(max_step_c, c_step)
+
+    new_c = current_c + c_step
+    new_c = max(ctrl_c.default_value - max_dev_c, min(ctrl_c.default_value + max_dev_c, new_c))
+    new_c = max(ctrl_c.min_value, min(ctrl_c.max_value, new_c))
+
+    return (new_b, new_c)
+
+
+def _compute_saturation_gamma(
+    scene: SceneAnalysis,
+    ctrl_s: CameraControlInfo,
+    ctrl_g: CameraControlInfo,
+    current_s: int,
+    current_g: int,
+) -> tuple[int, int]:
+    """[C_CAM_04_02] Coupled pair: saturation + gamma via saturation histogram."""
+    p5_s, p50_s, p95_s = scene.sat_percentiles
+    spread_s = p95_s - p5_s
+
+    spread_error = max(0.0, 160.0 - spread_s)
+    if spread_error < 25.0:
+        spread_error = 0.0
+    range_s = ctrl_s.max_value - ctrl_s.min_value
+    max_step_s = max(1, round(range_s * 0.08))
+    s_step = round(0.08 * spread_error * range_s / 255.0)
+    s_step = max(-max_step_s, min(max_step_s, s_step))
+    new_s = current_s + s_step
+    max_dev_s = max(1, round(range_s * 0.35))
+    new_s = max(ctrl_s.default_value - max_dev_s, min(ctrl_s.default_value + max_dev_s, new_s))
+    new_s = max(ctrl_s.min_value, min(ctrl_s.max_value, new_s))
+
+    new_g = current_g
+    if scene.sat_flatness < 0.3 and scene.sat_peak_ratio > 5.0:
+        g_step = 3
+        if p50_s < 80:
+            new_g = max(ctrl_g.min_value, current_g - g_step)
+        elif p50_s > 180:
+            new_g = min(ctrl_g.max_value, current_g + g_step)
+        max_dev_g = 20
+        new_g = max(ctrl_g.default_value - max_dev_g, min(ctrl_g.default_value + max_dev_g, new_g))
+
+    return (new_s, new_g)
 
 
 def _compute_adaptive_backlight(ratio: float, ctrl: CameraControlInfo) -> int:
@@ -338,59 +490,62 @@ def _compute_adaptive_backlight(ratio: float, ctrl: CameraControlInfo) -> int:
     return ctrl.default_value
 
 
-# [C_CAM_04_08] Phase 5 — Unified adaptive pipeline
+# [C_CAM_04_08] Phase 8 — Unified adaptive pipeline with coupled pairs
+
+_last_applied: dict[int, dict[str, int]] = {}
+
 
 def adaptive_configure_camera(
     camera_index: int,
     config: CameraConfig,
     sample_frames: list[Frame] | None = None,
 ) -> tuple[dict[str, int | tuple[int, int]], list[str], dict[str, tuple[int, int]], SceneAnalysis | None]:
-    """[SP_CAM_02_02] Adaptive camera configuration with full scene analysis."""
+    """[SP_CAM_02_02] Adaptive camera configuration with histogram-based coupled pairs."""
     scene = analyze_scene(sample_frames or [])
 
     if not config.enabled or not config.adaptive:
         applied, skipped, clamped = configure_camera(camera_index, config)
         return applied, skipped, clamped, scene
 
-    brightness = scene.mean_brightness if scene else 128.0
-    target = float(config.target_brightness)
-    delta = abs(brightness - target) / max(target, 1.0)
-
-    if delta < config.brightness_change_threshold:
-        logger.debug("Adaptive camera: brightness %.1f within threshold of target %d", brightness, config.target_brightness)
-        applied, skipped, clamped = configure_camera(camera_index, config)
-        return applied, skipped, clamped, scene
-
     capabilities = query_camera_capabilities(camera_index)
     supported = {c.name: c for c in capabilities.controls}
     adjusted = CameraConfig(**config.model_dump())
+    baseline = _last_applied.get(camera_index, {})
 
-    if "gamma" in supported:
-        adjusted.gamma = _compute_adaptive_gamma(brightness, target)
-        logger.info("Adaptive camera: gamma → %d (brightness=%.0f, target=%d)", adjusted.gamma, brightness, config.target_brightness)
+    if scene is not None:
+        # [C_CAM_04_01] Coupled pair: brightness + contrast
+        if "brightness" in supported and "contrast" in supported:
+            cur_b = baseline.get("brightness", supported["brightness"].default_value)
+            cur_c = baseline.get("contrast", supported["contrast"].default_value)
+            new_b, new_c = _compute_brightness_contrast(scene, supported["brightness"], supported["contrast"], cur_b, cur_c)
+            adjusted.brightness = new_b
+            adjusted.contrast = new_c
+            logger.info("Adaptive: brightness→%d contrast→%d (median=%.0f hist=%d..%d clip=%.3f/%.3f)", new_b, new_c, scene.median_brightness, scene.hist_start, scene.hist_end, scene.clip_low, scene.clip_high)
 
-    if "saturation" in supported and scene is not None:
-        adjusted.saturation = _compute_adaptive_saturation(scene.colorfulness, supported["saturation"])
-        logger.info("Adaptive camera: saturation → %d (colorfulness=%.1f)", adjusted.saturation, scene.colorfulness)
+        # [C_CAM_04_02] Coupled pair: saturation + gamma
+        if "saturation" in supported and "gamma" in supported:
+            cur_s = baseline.get("saturation", supported["saturation"].default_value)
+            cur_g = baseline.get("gamma", supported["gamma"].default_value)
+            new_s, new_g = _compute_saturation_gamma(scene, supported["saturation"], supported["gamma"], cur_s, cur_g)
+            adjusted.saturation = new_s
+            adjusted.gamma = new_g
+            logger.info("Adaptive: saturation→%d gamma→%d (sat_spread=%.0f flat=%.2f peak=%.1f)", new_s, new_g, scene.sat_percentiles[2] - scene.sat_percentiles[0], scene.sat_flatness, scene.sat_peak_ratio)
 
-    if "backlight_compensation" in supported and scene is not None:
-        adjusted.backlight_compensation = _compute_adaptive_backlight(scene.backlight_ratio, supported["backlight_compensation"])
-        logger.info("Adaptive camera: backlight_compensation → %d (ratio=%.2f)", adjusted.backlight_compensation, scene.backlight_ratio)
+        # Gain — last resort for very dark scenes
+        if "gain" in supported:
+            cur_gain = baseline.get("gain", supported["gain"].min_value)
+            if scene.hist_end < 80:
+                adjusted.gain = min(cur_gain + 10, supported["gain"].max_value)
+                logger.info("Adaptive: gain→%d (hist_end=%d, dark scene)", adjusted.gain, scene.hist_end)
+            else:
+                adjusted.gain = supported["gain"].min_value
 
-    if brightness < target * 0.7:
-        if adjusted.gain is not None:
-            adjusted.gain = min((adjusted.gain or 0) + 20, 255)
-        if adjusted.brightness is not None:
-            adjusted.brightness = min((adjusted.brightness or 128) + 15, 255)
-        logger.info("Adaptive camera: scene dark (%.0f), increasing gain/brightness", brightness)
-    elif brightness > target * 1.3:
-        if adjusted.gain is not None:
-            adjusted.gain = max((adjusted.gain or 0) - 10, 0)
-        if adjusted.brightness is not None:
-            adjusted.brightness = max((adjusted.brightness or 128) - 15, 0)
-        logger.info("Adaptive camera: scene bright (%.0f), decreasing gain/brightness", brightness)
+        # [C_CAM_04_05] Backlight compensation
+        if "backlight_compensation" in supported:
+            adjusted.backlight_compensation = _compute_adaptive_backlight(scene.backlight_ratio, supported["backlight_compensation"])
 
     applied, skipped, clamped = configure_camera(camera_index, adjusted)
+    _last_applied[camera_index] = {k: v for k, v in applied.items() if isinstance(v, int)}
     return applied, skipped, clamped, scene
 
 

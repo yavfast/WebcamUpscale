@@ -9,6 +9,7 @@ This directory holds **per-task context files**.
 
 ## Active Tasks
 
+- [task_C_CAM_v2](task_C_CAM_v2.md) — `claude-session` — `concept` — Histogram-Based Adaptive Camera Optimization (brightness+contrast via luminance hist, saturation+gamma via saturation hist)
 - [task_C_SND](task_C_SND.md) — `claude-session` — `concept` — Sensor Noise Detection & Removal (pre-corrector stage, per-camera calibration)
 - [task_C_PO](task_C_PO.md) — `claude-session` — `concept` — Pipeline Processing Optimization (GPU acceleration, data path, mpv/libplacebo patterns)
 

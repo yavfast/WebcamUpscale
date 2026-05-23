@@ -689,10 +689,19 @@ class CameraCapabilities(ModelBase):
 # [SP_CAM_01_04] SceneAnalysis — metrics collected from sample frames for downstream stages
 class SceneAnalysis(ModelBase):
     mean_brightness: float
+    median_brightness: float
+    luma_stddev: float
+    hist_start: int
+    hist_end: int
+    clip_low: float
+    clip_high: float
+    dynamic_range: float
+    sat_percentiles: tuple[float, float, float]
+    sat_flatness: float
+    sat_entropy: float
+    sat_peak_ratio: float
     colorfulness: float
     backlight_ratio: float
-    histogram_percentiles: tuple[float, float, float, float, float]
-    dynamic_range: float
     estimated_noise_level: float
     color_cast: tuple[float, float]
     num_frames_analyzed: int
@@ -701,15 +710,33 @@ class SceneAnalysis(ModelBase):
     def validate_scene_analysis(self) -> "SceneAnalysis":
         if not 0.0 <= self.mean_brightness <= 255.0:
             raise ValueError("mean_brightness must be in [0, 255]")
+        if not 0.0 <= self.median_brightness <= 255.0:
+            raise ValueError("median_brightness must be in [0, 255]")
+        if not 0.0 <= self.luma_stddev <= 128.0:
+            raise ValueError("luma_stddev must be in [0, 128]")
+        if not 0 <= self.hist_start <= 255:
+            raise ValueError("hist_start must be in [0, 255]")
+        if not 0 <= self.hist_end <= 255:
+            raise ValueError("hist_end must be in [0, 255]")
+        if not 0.0 <= self.clip_low <= 1.0:
+            raise ValueError("clip_low must be in [0, 1]")
+        if not 0.0 <= self.clip_high <= 1.0:
+            raise ValueError("clip_high must be in [0, 1]")
+        if not 0.0 <= self.dynamic_range <= 1.0:
+            raise ValueError("dynamic_range must be in [0, 1]")
+        sp5, sp50, sp95 = self.sat_percentiles
+        if not (sp5 <= sp50 <= sp95):
+            raise ValueError("sat_percentiles must be monotonically non-decreasing")
+        if not 0.0 <= self.sat_flatness <= 1.0:
+            raise ValueError("sat_flatness must be in [0, 1]")
+        if not 0.0 <= self.sat_entropy <= 8.0:
+            raise ValueError("sat_entropy must be in [0, 8]")
+        if self.sat_peak_ratio < 1.0:
+            raise ValueError("sat_peak_ratio must be >= 1.0")
         if self.colorfulness < 0.0:
             raise ValueError("colorfulness must be >= 0")
         if self.backlight_ratio <= 0.0:
             raise ValueError("backlight_ratio must be > 0")
-        p1, p5, p50, p95, p99 = self.histogram_percentiles
-        if not (p1 <= p5 <= p50 <= p95 <= p99):
-            raise ValueError("histogram_percentiles must be monotonically non-decreasing")
-        if not 0.0 <= self.dynamic_range <= 1.0:
-            raise ValueError("dynamic_range must be in [0, 1]")
         if not 0.0 <= self.estimated_noise_level <= 1.0:
             raise ValueError("estimated_noise_level must be in [0, 1]")
         if self.num_frames_analyzed < 1:

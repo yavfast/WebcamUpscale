@@ -345,10 +345,11 @@ function _startControlSync(cameraIdx) {
     try {
       const caps = await fetchJson(`/api/camera/capabilities?camera_index=${cameraIdx}`);
       if (caps.controls) _updateSlidersFromControls(caps.controls);
-      if ($('autoTuneCheckbox')?.checked) {
+      if ($('autoTuneBrightnessCheckbox')?.checked || $('autoTuneSaturationCheckbox')?.checked) {
         const r = await _pollAutoTuneState(cameraIdx);
-        if (r && r.scene) {
-          setStatus('Auto Tune', `brightness=${r.scene.mean_brightness}`);
+        if (r) {
+          if (r.brightness !== undefined) $('autoTuneBrightnessCheckbox').checked = r.brightness;
+          if (r.saturation !== undefined) $('autoTuneSaturationCheckbox').checked = r.saturation;
         }
       }
     } catch { /* ignore transient errors */ }
@@ -376,31 +377,45 @@ $('resetCameraBtn').addEventListener('click', async () => {
   }
 });
 
-$('autoTuneCheckbox')?.addEventListener('change', async () => {
-  const on = $('autoTuneCheckbox').checked;
+async function _toggleAutoTune(field, on) {
   const idx = Number(cameraIndex.value || 0);
   try {
     await fetchJson('/api/camera/auto-tune', {
       method: 'POST',
-      body: JSON.stringify({ camera_index: idx, enabled: on }),
+      body: JSON.stringify({ camera_index: idx, [field]: on }),
     });
-    appendLog(`Auto Tune ${on ? 'enabled' : 'disabled'}`);
-    setStatus('Auto Tune', on ? 'on' : 'off');
+    appendLog(`Auto ${field} ${on ? 'enabled' : 'disabled'}`);
+    if (on && !_syncInterval) _startControlSync(idx);
   } catch (e) {
-    $('autoTuneCheckbox').checked = false;
     setStatus('Auto-tune error', e.message);
   }
-});
+}
+$('autoTuneBrightnessCheckbox')?.addEventListener('change', () =>
+  _toggleAutoTune('brightness', $('autoTuneBrightnessCheckbox').checked));
+$('autoTuneSaturationCheckbox')?.addEventListener('change', () =>
+  _toggleAutoTune('saturation', $('autoTuneSaturationCheckbox').checked));
+
 $('cameraControls')?.addEventListener('input', (e) => {
-  if (e.target.matches('input[type="range"]') && $('autoTuneCheckbox')?.checked) {
-    $('autoTuneCheckbox').checked = false;
-    const idx = Number(cameraIndex.value || 0);
+  if (!e.target.matches('input[type="range"]')) return;
+  const name = e.target.dataset.controlName;
+  const idx = Number(cameraIndex.value || 0);
+  const brightnessControls = ['brightness', 'contrast', 'gain', 'backlight_compensation'];
+  const saturationControls = ['saturation', 'gamma'];
+  if (brightnessControls.includes(name) && $('autoTuneBrightnessCheckbox')?.checked) {
+    $('autoTuneBrightnessCheckbox').checked = false;
     fetchJson('/api/camera/auto-tune', {
       method: 'POST',
-      body: JSON.stringify({ camera_index: idx, enabled: false }),
+      body: JSON.stringify({ camera_index: idx, brightness: false }),
     }).catch(() => {});
-    appendLog('Auto Tune disabled (manual override)');
-    setStatus('Auto Tune', 'off (manual)');
+    appendLog('Auto brightness disabled (manual override)');
+  }
+  if (saturationControls.includes(name) && $('autoTuneSaturationCheckbox')?.checked) {
+    $('autoTuneSaturationCheckbox').checked = false;
+    fetchJson('/api/camera/auto-tune', {
+      method: 'POST',
+      body: JSON.stringify({ camera_index: idx, saturation: false }),
+    }).catch(() => {});
+    appendLog('Auto saturation disabled (manual override)');
   }
 });
 
@@ -443,7 +458,7 @@ function buildSourceConfig() {
 }
 
 function buildCameraConfig() {
-  const config = { enabled: true, adaptive: $('autoTuneCheckbox')?.checked || false };
+  const config = { enabled: true, adaptive: ($('autoTuneBrightnessCheckbox')?.checked || $('autoTuneSaturationCheckbox')?.checked) || false };
   $('cameraControls').querySelectorAll('input[type="range"]').forEach((range) => {
     config[range.dataset.controlName] = Number(range.value);
   });

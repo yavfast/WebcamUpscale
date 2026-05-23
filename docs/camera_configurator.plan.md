@@ -1,9 +1,9 @@
 # Implementation Plan: Adaptive Camera Configuration  {#PL_CAM}
 
 > **Code:** PL_CAM
-> **Status:** completed
+> **Status:** in-progress
 > **Created:** 2026-05-22
-> **Updated:** 2026-05-22 (v1.2 — added SceneAnalysis phase, reordered phases)
+> **Updated:** 2026-05-23 (v1.5 — phases 6-8 done; direct histogram analysis, priority-based brightness, two auto-tune modes, v4l2 _ctrl fix)
 >
 > **Concept:** [C_CAM](./camera_configurator.concept.md)
 > **Specification:** [SP_CAM](./camera_configurator.sp.md)
@@ -38,6 +38,9 @@
 - [x] Phase 3 — Frame Analysis Helpers (colorfulness, backlight ratio, histogram, noise, color cast)
 - [x] Phase 4 — Adaptive Parameter Algorithms (gamma, saturation, WB, backlight)
 - [x] Phase 5 — Unified Adaptive Pipeline Integration
+- [x] Phase 6 — Saturation Histogram Analysis (SceneAnalysis v1.4)
+- [x] Phase 7 — Histogram-Based Coupled-Pair Algorithms
+- [x] Phase 8 — Updated Adaptive Pipeline Integration
 
 ## Phases
 
@@ -295,6 +298,250 @@ Changes to existing code:
 - No changes to CameraConfig model — all needed fields already exist
 - Callers of `adaptive_configure_camera()` need to handle the extra return value
 
+### Phase 6 — Saturation Histogram Analysis (`capture.py`, `models.py`)
+
+**Depends on:** Phase 3 (existing scene analysis helpers)
+**Implements:** [SP_CAM_01_04](./camera_configurator.sp.md#SP_CAM_01_04) SceneAnalysis v1.4 — new saturation metrics
+
+Add saturation histogram metrics to SceneAnalysis and analysis pipeline:
+
+**6a. Model changes** (`models.py`):
+
+Add new fields to `SceneAnalysis`:
+
+| Field | Type | Default | Description |
+|-------|------|---------|-------------|
+| luma_stddev | float | — | Std dev of luminance histogram |
+| sat_percentiles | tuple[float, float, float] | — | (p5, p50, p95) of HSV S channel |
+| sat_flatness | float | — | geomean(H)/mean(H), Wiener entropy |
+| sat_entropy | float | — | Shannon entropy of saturation histogram |
+| sat_peak_ratio | float | — | max(H)/mean(H) |
+
+**6b. New analysis helper** (`capture.py`):
+
+| Function | Input | Output | Purpose |
+|----------|-------|--------|---------|
+| `_analyze_saturation_histogram(frames)` | list[Frame] | tuple[tuple[3], float, float, float] | Saturation histogram: percentiles, flatness, entropy, peak_ratio |
+
+Pseudocode sketch — `_analyze_saturation_histogram`:
+
+    FUNCTION _analyze_saturation_histogram(frames):
+        IF NOT frames: RETURN ((0.0, 128.0, 255.0), 1.0, 8.0, 1.0)
+        all_sat = CONCATENATE([cvtColor(to_uint8(f), RGB2HSV)[:,:,1].ravel() FOR f IN frames])
+        p5, p50, p95 = PERCENTILE(all_sat, [5, 50, 95])
+
+        // Histogram for flatness/entropy/peak
+        hist = np.histogram(all_sat, bins=256, range=(0, 256))[0].astype(float)
+        nonzero = hist[hist > 0]
+        K = len(nonzero)
+
+        // Flatness (Wiener entropy)
+        IF K < 2:
+            flatness = 0.0
+        ELSE:
+            log_geomean = sum(log(nonzero)) / K
+            arith_mean = sum(nonzero) / K
+            flatness = clamp(exp(log_geomean) / arith_mean, 0.0, 1.0)
+
+        // Shannon entropy
+        total = sum(hist)
+        probs = nonzero / total
+        entropy = -sum(probs * log2(probs))
+
+        // Peak ratio
+        peak_ratio = max(hist) / max(mean(hist), 1.0)
+
+        RETURN ((p5, p50, p95), flatness, entropy, peak_ratio)
+
+**6c. Update `analyze_scene()`:** add `luma_stddev` and saturation histogram metrics from `_analyze_saturation_histogram()`.
+
+Notes:
+- `cv2.cvtColor(frame, cv2.COLOR_RGB2HSV)` — оптимізована бібліотечна реалізація [C_PO]
+- `np.histogram` — vectorized, не ручний код
+- `scipy.stats.gmean` НЕ використовувати (додаткова залежність), замість цього — log-based формула
+- Flatness обчислюється лише по non-zero bins (уникати log(0))
+
+---
+
+### Phase 7 — Histogram-Based Coupled-Pair Algorithms (`capture.py`)
+
+**Depends on:** Phase 6
+**Implements:** [C_CAM_04_01](./camera_configurator.concept.md#C_CAM_04_01) brightness+contrast, [C_CAM_04_02](./camera_configurator.concept.md#C_CAM_04_02) saturation+gamma
+
+Replace existing `_compute_adaptive_gamma()` and `_compute_adaptive_saturation()` with
+histogram-based coupled-pair algorithms:
+
+| Function | Input | Output | Concept ref |
+|----------|-------|--------|-------------|
+| `_compute_brightness_contrast(scene, ctrl_b, ctrl_c, current_b, current_c)` | SceneAnalysis + controls + current values | (int, int) | [C_CAM_04_01] |
+| `_compute_saturation_gamma(scene, ctrl_s, ctrl_g, current_s, current_g)` | SceneAnalysis + controls + current values | (int, int) | [C_CAM_04_02] |
+
+Pseudocode sketch — `_compute_brightness_contrast`:
+
+    FUNCTION _compute_brightness_contrast(scene, ctrl_b, ctrl_c, current_b, current_c):
+        p5, p50, p95 = scene.histogram_percentiles[1], scene.histogram_percentiles[2], scene.histogram_percentiles[3]
+        spread = p95 - p5
+
+        // Brightness: center the histogram (p50 → 128)
+        brightness_error = 128.0 - p50
+        IF abs(brightness_error) < 5.0:
+            brightness_error = 0.0   // deadband
+        Kp_b = 0.3
+        range_b = ctrl_b.max_value - ctrl_b.min_value
+        max_step_b = range_b * 0.20
+        b_step = clamp(Kp_b * brightness_error * range_b / 255.0, -max_step_b, max_step_b)
+        new_brightness = clamp(round(current_b + b_step), ctrl_b.min_value, ctrl_b.max_value)
+
+        // Contrast: spread the histogram (spread → 220)
+        contrast_error = 220.0 - spread
+        IF abs(contrast_error) < 10.0:
+            contrast_error = 0.0     // deadband
+        Kp_c = 0.2
+        range_c = ctrl_c.max_value - ctrl_c.min_value
+        max_step_c = range_c * 0.20
+        c_step = clamp(Kp_c * contrast_error * range_c / 255.0, -max_step_c, max_step_c)
+        new_contrast = clamp(round(current_c + c_step), ctrl_c.min_value, ctrl_c.max_value)
+
+        RETURN (new_brightness, new_contrast)
+
+Pseudocode sketch — `_compute_saturation_gamma`:
+
+    FUNCTION _compute_saturation_gamma(scene, ctrl_s, ctrl_g, current_s, current_g):
+        p5_s, p50_s, p95_s = scene.sat_percentiles
+        spread_s = p95_s - p5_s
+        flatness = scene.sat_flatness
+        peak_ratio = scene.sat_peak_ratio
+
+        // Saturation: spread the saturation histogram (spread → 200)
+        spread_error = 200.0 - spread_s
+        IF abs(spread_error) < 10.0:
+            spread_error = 0.0       // deadband
+        Kp_s = 0.15
+        range_s = ctrl_s.max_value - ctrl_s.min_value
+        max_step_s = range_s * 0.15
+        s_step = clamp(Kp_s * spread_error * range_s / 255.0, -max_step_s, max_step_s)
+        new_saturation = clamp(round(current_s + s_step), ctrl_s.min_value, ctrl_s.max_value)
+
+        // Gamma: redistribute (only if flatness is bad AND peak is high)
+        new_gamma = current_g
+        IF flatness < 0.4 AND peak_ratio > 4.0:
+            range_g = ctrl_g.max_value - ctrl_g.min_value
+            max_step_g = range_g * 0.15
+            IF p50_s < 80:
+                g_step = -max(5, round(max_step_g * 0.3))   // gamma↓ boost low sat
+            ELIF p50_s > 180:
+                g_step = max(5, round(max_step_g * 0.3))    // gamma↑ compress high sat
+            ELSE:
+                g_step = 0
+            new_gamma = clamp(current_g + g_step, ctrl_g.min_value, ctrl_g.max_value)
+
+        RETURN (new_saturation, new_gamma)
+
+Notes:
+- Both functions are **pure** (no side effects, no camera access)
+- `current_b/c/s/g` are the **previously applied** values (not config defaults)
+- PID proportional gains (Kp) are initial estimates; tune empirically
+- Remove old `_compute_adaptive_gamma()` and `_compute_adaptive_saturation()`
+- Keep `_compute_adaptive_backlight()` — unchanged
+
+---
+
+### Phase 8 — Updated Adaptive Pipeline (`capture.py`)
+
+**Depends on:** Phase 7
+**Implements:** [C_CAM_04_08](./camera_configurator.concept.md#C_CAM_04_08) updated pipeline
+
+Refactor `adaptive_configure_camera()` to use coupled-pair algorithms:
+
+1. **Replace** old brightness/gamma/saturation logic with:
+   - `_compute_brightness_contrast(scene, ctrl_b, ctrl_c, current_b, current_c)` [C_CAM_04_01]
+   - `_compute_saturation_gamma(scene, ctrl_s, ctrl_g, current_s, current_g)` [C_CAM_04_02]
+
+2. **Track current values:** adaptive pipeline needs to know what values were
+   **previously applied** (not config defaults). Add tracking state:
+   - Store last applied brightness/contrast/saturation/gamma in a module-level dict
+     keyed by camera_index.
+   - On first call → use camera defaults from CameraControlInfo.
+   - On subsequent calls → use last applied values as baseline.
+
+3. **Apply order** per [C_CAM_04_08]:
+   sharpness → brightness → contrast → gain → saturation → gamma → backlight
+
+4. **Convergence:** remove `brightness_change_threshold` as trigger.
+   Instead, always run optimization but with deadband built into each coupled pair.
+
+5. **Gain** — only if p95 < 80 (last resort, not part of coupled pair).
+
+Pseudocode sketch — updated `adaptive_configure_camera`:
+
+    // Module-level state for PID baseline
+    _last_applied: dict[int, dict[str, int]] = {}
+
+    FUNCTION adaptive_configure_camera(camera_index, config, sample_frames):
+        scene = analyze_scene(sample_frames or [])
+
+        IF NOT config.enabled OR NOT config.adaptive:
+            applied, skipped, clamped = configure_camera(camera_index, config)
+            RETURN (applied, skipped, clamped, scene)
+
+        capabilities = query_camera_capabilities(camera_index)
+        supported = {c.name: c FOR c IN capabilities.controls}
+        adjusted = copy(config)
+
+        // Get baseline (last applied or camera defaults)
+        baseline = _last_applied.get(camera_index, {})
+
+        IF scene IS NOT None:
+            // Coupled pair 1: brightness + contrast [C_CAM_04_01]
+            IF "brightness" IN supported AND "contrast" IN supported:
+                cur_b = baseline.get("brightness", supported["brightness"].default_value)
+                cur_c = baseline.get("contrast", supported["contrast"].default_value)
+                new_b, new_c = _compute_brightness_contrast(
+                    scene, supported["brightness"], supported["contrast"], cur_b, cur_c)
+                adjusted.brightness = new_b
+                adjusted.contrast = new_c
+
+            // Coupled pair 2: saturation + gamma [C_CAM_04_02]
+            IF "saturation" IN supported AND "gamma" IN supported:
+                cur_s = baseline.get("saturation", supported["saturation"].default_value)
+                cur_g = baseline.get("gamma", supported["gamma"].default_value)
+                new_s, new_g = _compute_saturation_gamma(
+                    scene, supported["saturation"], supported["gamma"], cur_s, cur_g)
+                adjusted.saturation = new_s
+                adjusted.gamma = new_g
+
+            // Gain — last resort for very dark scenes
+            IF "gain" IN supported:
+                p95 = scene.histogram_percentiles[3]
+                cur_gain = baseline.get("gain", supported["gain"].min_value)
+                IF p95 < 80:
+                    adjusted.gain = min(cur_gain + 10, supported["gain"].max_value)
+                ELSE:
+                    adjusted.gain = supported["gain"].min_value
+
+            // Backlight — unchanged [C_CAM_04_05]
+            IF "backlight_compensation" IN supported:
+                adjusted.backlight_compensation = _compute_adaptive_backlight(
+                    scene.backlight_ratio, supported["backlight_compensation"])
+
+        applied, skipped, clamped = configure_camera(camera_index, adjusted)
+
+        // Track applied values for next iteration
+        _last_applied[camera_index] = dict(applied)
+
+        RETURN (applied, skipped, clamped, scene)
+
+Changes to existing code:
+- Replace `_compute_adaptive_gamma()` → logic merged into `_compute_saturation_gamma()`
+- Replace `_compute_adaptive_saturation()` → logic merged into `_compute_saturation_gamma()`
+- Add `_compute_brightness_contrast()` — new
+- Add `_compute_saturation_gamma()` — new
+- Add `_last_applied` module-level state dict
+- Remove brightness_change_threshold trigger (deadband is built into coupled pairs)
+- Keep `_compute_adaptive_backlight()` — unchanged
+
+---
+
 ## Implementation Notes
 
 **Implementation module:** `src/webcam_upscale/capture.py`
@@ -318,6 +565,8 @@ Changes to existing code:
 
 | Date | Change |
 |------|--------|
+| 2026-05-23 | v1.5 — Phases 6-8 DONE. Final algorithms: brightness priority-based (clipping→range centering, not median), contrast clipping-aware (decrease on clip, increase on margins), saturation one-sided (only increase spread), gamma conservative (step=3, max_dev=20). Replaced histogram_percentiles with hist_start/hist_end/clip_low/clip_high. Fixed _ctrl: v4l2-based support detection (cap.get()==-1 is valid for negative-range controls). Two independent auto-tune modes. UI sync restart on toggle |
+| 2026-05-23 | v1.4 — Added phases 6-8: Phase 6 saturation histogram analysis (flatness, entropy, peak_ratio, percentiles in SceneAnalysis + luma_stddev); Phase 7 coupled-pair algorithms (_compute_brightness_contrast, _compute_saturation_gamma with PID + deadband); Phase 8 updated adaptive pipeline with tracked baseline state and apply order. Replaces old _compute_adaptive_gamma and _compute_adaptive_saturation |
 | 2026-05-22 | v1.3 — All 5 phases DONE. Implementation: histogram-adaptive algorithms (not fixed targets), command queue in CameraService, real-time histogram UI with p5/p50/p95 percentile markers, camera discovery via v4l2-ctl, atexit camera cleanup |
 | 2026-05-22 | v1.2 — Added Phase 2 (SceneAnalysis model); Renumbered phases 2→3, 3→4, 4→5; Phase 3 now includes full scene analysis (histogram, noise, color cast) beyond just colorfulness/backlight; Phase 5 always collects SceneAnalysis, returns it to callers for downstream use |
 | 2026-05-22 | v1.1 — Added phases for frame analysis helpers, adaptive parameter algorithms, unified pipeline integration. Concept ref: [C_CAM_04_02]–[C_CAM_04_08] |

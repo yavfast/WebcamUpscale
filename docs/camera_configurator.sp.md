@@ -3,7 +3,7 @@
 > **Code:** SP_CAM
 > **Status:** active
 > **Created:** 2026-05-22
-> **Updated:** 2026-05-22 (v1.3 — added GetHistograms contract)
+> **Updated:** 2026-05-23 (v1.5 — SceneAnalysis: direct histogram analysis, two auto-tune modes)
 >
 > **Concept:** [C_CAM](./camera_configurator.concept.md)
 > **Depends on specs:** [SP_WUS](./webcam_upscale.sp.md) (shared types: Frame, PipelineConfig)
@@ -87,17 +87,29 @@ Fields:
 | Field | Type | Required | Default | Constraints | Description |
 |-------|------|----------|---------|-------------|-------------|
 | mean_brightness | float | yes | — | ∈ [0.0, 255.0] | Середня яскравість sample frames (8-bit scale) |
-| colorfulness | float | yes | — | ≥ 0.0 | Colorfulness metric (Hasler-Süsstrunk). ~0 = grayscale, ~30 = neutral, >60 = highly colorful |
+| median_brightness | float | yes | — | ∈ [0.0, 255.0] | Медіана яскравості |
+| luma_stddev | float | yes | — | ∈ [0.0, 128.0] | Стандартне відхилення яскравості |
+| hist_start | int | yes | — | ∈ [0, 255] | Перший bin гістограми з ≥ 0.1% пікселів (де гістограма реально починається) |
+| hist_end | int | yes | — | ∈ [0, 255] | Останній bin з ≥ 0.1% пікселів (де гістограма закінчується) |
+| clip_low | float | yes | — | ∈ [0.0, 1.0] | Частка пікселів у bins 0-2 (затемнення / crushed blacks) |
+| clip_high | float | yes | — | ∈ [0.0, 1.0] | Частка пікселів у bins 253-255 (засвітка / blown highlights) |
+| dynamic_range | float | yes | — | ∈ [0.0, 1.0] | Корисний діапазон: (hist_end - hist_start) / 255 |
+| sat_percentiles | tuple[float, float, float] | yes | — | All ∈ [0.0, 255.0], monotonically non-decreasing | Перцентилі насиченності (HSV S channel): (p5, p50, p95) |
+| sat_flatness | float | yes | — | ∈ [0.0, 1.0] | Flatness гістограми насиченності: geomean(H)/mean(H). 1.0 = ідеально рівномірна |
+| sat_entropy | float | yes | — | ∈ [0.0, 8.0] | Shannon entropy гістограми насиченності. 8.0 = max (рівномірна по 256 bins) |
+| sat_peak_ratio | float | yes | — | ≥ 1.0 | max(H_sat) / mean(H_sat). 1.0 = ідеально рівномірна, > 5.0 = є великий пік |
+| colorfulness | float | yes | — | ≥ 0.0 | Colorfulness metric (Hasler-Süsstrunk). Інформаційна метрика для downstream stages |
 | backlight_ratio | float | yes | — | > 0.0 | Border/center brightness ratio. <1.0 = center brighter, >1.8 = strong backlight |
-| histogram_percentiles | tuple[float, float, float, float, float] | yes | — | All ∈ [0.0, 255.0], monotonically non-decreasing | Перцентилі яскравості: (p1, p5, p50, p95, p99) |
-| dynamic_range | float | yes | — | ∈ [0.0, 1.0] | Корисний діапазон: (p99 - p1) / 255 |
-| estimated_noise_level | float | yes | — | ∈ [0.0, 1.0] | Попередня оцінка рівня шуму: середня дисперсія в однорідних регіонах (нормалізована) |
+| estimated_noise_level | float | yes | — | ∈ [0.0, 1.0] | Попередня оцінка рівня шуму (нормалізована) |
 | color_cast | tuple[float, float] | yes | — | — | Зміщення кольору: (a_mean, b_mean) в Lab просторі. (0,0) = нейтральний |
 | num_frames_analyzed | int | yes | — | > 0 | Кількість проаналізованих sample frames |
 
 Invariants:
-- `histogram_percentiles` — p1 ≤ p5 ≤ p50 ≤ p95 ≤ p99
-- `dynamic_range == (p99 - p1) / 255.0` (derived field, завжди консистентний з histogram_percentiles)
+- `0 ≤ hist_start ≤ hist_end ≤ 255`
+- `dynamic_range == (hist_end - hist_start) / 255.0`
+- `sat_percentiles` — p5 ≤ p50 ≤ p95
+- `sat_flatness ∈ [0.0, 1.0]` — 0 означає один домінантний bin, 1 — рівномірний розподіл
+- `sat_peak_ratio ≥ 1.0` — відношення найбільшого bin до середнього
 - Всі поля заповнюються з sample frames; якщо frames відсутні — SceneAnalysis не створюється (None)
 
 ## 02. Contracts  {#SP_CAM_02}
@@ -228,56 +240,38 @@ Processing logic (pseudocode):
     FUNCTION AnalyzeScene(frames):
         IF NOT frames: RETURN None
 
-        // Brightness
-        brightness_values = [mean_gray(f) FOR f IN frames]
-        mean_brightness = mean(brightness_values)
+        // Luminance histogram — direct analysis (no percentiles)
+        all_gray = CONCATENATE([to_gray(f).flatten() FOR f IN frames])
+        mean_brightness = mean(all_gray)
+        median_brightness = median(all_gray)
+        luma_stddev = stddev(all_gray)
+        hist = HISTOGRAM(all_gray, bins=256, range=[0,256])
+        threshold = len(all_gray) * 0.001
+        significant_bins = WHERE(hist >= threshold)
+        hist_start = significant_bins[0]    // перший bin з ≥0.1% пікселів
+        hist_end = significant_bins[-1]     // останній
+        clip_low = SUM(hist[0:3]) / len(all_gray)     // bins 0-2
+        clip_high = SUM(hist[253:256]) / len(all_gray) // bins 253-255
+        dynamic_range = (hist_end - hist_start) / 255.0
 
-        // Histogram percentiles (aggregated across all frames)
-        all_gray_pixels = CONCATENATE([to_gray(f).flatten() FOR f IN frames])
-        p1, p5, p50, p95, p99 = PERCENTILE(all_gray_pixels, [1, 5, 50, 95, 99])
-        dynamic_range = (p99 - p1) / 255.0
+        // Saturation histogram analysis (HSV S channel)
+        all_sat = CONCATENATE([cvtColor(f, RGB2HSV)[:,:,1].flatten() FOR f IN frames])
+        p5_s, p50_s, p95_s = PERCENTILE(all_sat, [5, 50, 95])
+        sat_hist = HISTOGRAM(all_sat, bins=256, range=[0,256])
+        nonzero = sat_hist[sat_hist > 0]; K = len(nonzero)
+        sat_flatness = CLAMP(exp(sum(log(nonzero))/K) / (sum(nonzero)/K), 0, 1)
+        probs = nonzero / sum(sat_hist)
+        sat_entropy = -sum(probs * log2(probs))
+        sat_peak_ratio = max(sat_hist) / max(mean(sat_hist), 1)
 
-        // Colorfulness (Lab-based, Hasler-Süsstrunk)
-        total_c = 0.0
-        FOR frame IN frames:
-            lab = cvtColor(frame_uint8, RGB2LAB)
-            a = lab[:,:,1] - 128.0
-            b = lab[:,:,2] - 128.0
-            C = sqrt(std(a)² + std(b)²) + 0.3 * sqrt(mean(a)² + mean(b)²)
-            total_c += C
-        colorfulness = total_c / len(frames)
-
-        // Color cast (mean a, b channels)
-        total_a, total_b = 0.0, 0.0
-        FOR frame IN frames:
-            lab = cvtColor(frame_uint8, RGB2LAB)
-            total_a += mean(lab[:,:,1]) - 128.0
-            total_b += mean(lab[:,:,2]) - 128.0
-        color_cast = (total_a / len(frames), total_b / len(frames))
-
-        // Backlight ratio (center vs border)
-        total_ratio = 0.0
-        FOR frame IN frames:
-            gray = to_gray(frame)
-            h, w = gray.shape
-            center = gray[h//3 : 2*h//3, w//3 : 2*w//3]
-            border_mean = (SUM(gray) - SUM(center)) / (h*w - (h//3)*(w//3))
-            center_mean = mean(center)
-            total_ratio += border_mean / max(center_mean, 1.0)
-        backlight_ratio = total_ratio / len(frames)
-
-        // Noise estimate (variance in smooth patches)
-        noise_estimates = []
-        FOR frame IN frames:
-            gray = to_gray(frame)
-            laplacian = Laplacian(gray, CV_32F)
-            noise_estimates.APPEND(std(laplacian) / 255.0)
-        estimated_noise = mean(noise_estimates)
-        estimated_noise = CLAMP(estimated_noise, 0.0, 1.0)
+        // Colorfulness, color cast, backlight, noise — unchanged
+        ...
 
         RETURN SceneAnalysis(
-            mean_brightness, colorfulness, backlight_ratio,
-            (p1, p5, p50, p95, p99), dynamic_range,
+            mean_brightness, median_brightness, luma_stddev,
+            hist_start, hist_end, clip_low, clip_high, dynamic_range,
+            (p5_s, p50_s, p95_s), sat_flatness, sat_entropy, sat_peak_ratio,
+            colorfulness, backlight_ratio,
             estimated_noise, color_cast, len(frames))
 
 ### 02_04. GetHistograms  {#SP_CAM_02_04}
@@ -320,13 +314,15 @@ Processing: обчислюється в CameraService capture loop кожні ~5
 | QueryCameraCapabilities | Існуюча камера | Валідний camera_index | CameraCapabilities з non-empty controls |
 | QueryCameraCapabilities | Неіснуюча камера | Невалідний camera_index | CAMERA_NOT_FOUND |
 | ConfigureCamera | Fixed mode | CameraConfig з adaptive=false | applied містить задані параметри |
-| ConfigureCamera | Adaptive mode | CameraConfig з adaptive=true | Параметри підібрані за аналізом sample frames: brightness/gain/contrast за гістограмою, gamma за формулою [C_CAM_04_02], saturation за colorfulness [C_CAM_04_03], backlight за center/border ratio [C_CAM_04_05] |
+| ConfigureCamera | Adaptive mode | CameraConfig з adaptive=true | Параметри підібрані за аналізом sample frames: brightness+contrast за luminance histogram (p50→128, spread→220) [C_CAM_04_01]; saturation+gamma за saturation histogram (spread>200, flatness>0.5) [C_CAM_04_02]; backlight за center/border ratio [C_CAM_04_05] |
 | ConfigureCamera | Unsupported param | Параметр, якого камера не підтримує | Параметр у skipped, без помилки |
 | ConfigureCamera | Out-of-range value | Значення за межами [min, max] | Значення clamped до діапазону камери |
 | ConfigureCamera | Disabled | enabled=false | Порожній результат, камера не змінена |
 | AnalyzeScene | Normal scene | 5 frames, нормальне освітлення | mean_brightness ∈ [60, 180], colorfulness ∈ [15, 60], backlight_ratio ∈ [0.8, 1.5] |
 | AnalyzeScene | Dark scene | 5 frames, темна сцена | mean_brightness < 50, histogram p50 < 80 |
-| AnalyzeScene | Oversaturated | 5 frames, яскраві кольори | colorfulness > 60 |
+| AnalyzeScene | Oversaturated | 5 frames, яскраві кольори | colorfulness > 60, sat_peak_ratio < 3.0 |
+| AnalyzeScene | Low saturation | 5 frames, бліда сцена | sat_flatness < 0.3, sat_percentiles spread < 100 |
+| AnalyzeScene | Good saturation | 5 frames, нормальні кольори | sat_flatness > 0.5, sat_entropy > 6.5, spread > 200 |
 | AnalyzeScene | Backlit scene | 5 frames, контрсвітло | backlight_ratio > 1.8 |
 | AnalyzeScene | Empty frames | [] | Returns None |
 
@@ -344,6 +340,8 @@ Processing: обчислюється в CameraService capture loop кожні ~5
 
 | Date | Change |
 |------|--------|
+| 2026-05-23 | v1.5 — SceneAnalysis: replaced histogram_percentiles with hist_start/hist_end/clip_low/clip_high/median_brightness; removed p1/p5/p50/p95/p99; dynamic_range now based on hist_start/hist_end; AnalyzeScene pseudocode updated to direct histogram analysis |
+| 2026-05-23 | v1.4 — SceneAnalysis: added luma_stddev, sat_percentiles (p5/p50/p95), sat_flatness, sat_entropy, sat_peak_ratio; AnalyzeScene pseudocode updated with saturation histogram analysis (HSV S channel, flatness via Wiener entropy, Shannon entropy, peak ratio); adaptive mode verification updated to reference coupled pairs [C_CAM_04_01]+[C_CAM_04_02]; added 2 new verification scenarios (low/good saturation) |
 | 2026-05-22 | v1.3 — Added GetHistograms contract (02_04) — non-blocking cached histograms for real-time UI |
 | 2026-05-22 | v1.2 — Added SceneAnalysis data structure (01_04) with 8 metrics; Added AnalyzeScene contract (02_03) with pseudocode; Added 5 verification scenarios for AnalyzeScene |
 | 2026-05-22 | v1.1 — Expanded adaptive mode invariants to include gamma/saturation/backlight_compensation; Added typical UVC ranges to field constraints; Updated test scenario for adaptive mode |

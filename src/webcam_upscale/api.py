@@ -78,7 +78,9 @@ class CameraConfigureRequest(BaseModel):
 
 class AutoTuneRequest(BaseModel):
     camera_index: int = 0
-    enabled: bool = True
+    enabled: bool | None = None
+    brightness: bool | None = None
+    saturation: bool | None = None
 
 
 def _project_root_from_api() -> Path:
@@ -327,17 +329,15 @@ def create_app(project_root: Path | None = None, output_root: Path | None = None
             for name, prop_id in CAMERA_CONTROL_MAP.items():
                 if prop_id is None:
                     continue
-                value = svc.get_property(prop_id)
-                if value == -1:
-                    continue
-                current = int(round(value))
                 if name in v4l2:
                     mn, mx, step, default = v4l2[name]
                 elif name in COMMON_CONTROL_RANGES:
                     mn, mx, step = COMMON_CONTROL_RANGES[name]
-                    default = current
+                    default = 0
                 else:
                     continue
+                value = svc.get_property(prop_id)
+                current = int(round(value)) if value != -1 else default
                 controls.append(CameraControlInfo(
                     name=name, min_value=mn, max_value=mx, step=step,
                     default_value=max(mn, min(mx, default)),
@@ -376,8 +376,12 @@ def create_app(project_root: Path | None = None, output_root: Path | None = None
     @app.post("/api/camera/auto-tune")
     async def camera_auto_tune_toggle(request: AutoTuneRequest) -> dict[str, Any]:
         svc = cam_pool.get(request.camera_index)
-        svc.set_autotune(request.enabled)
-        return {"enabled": request.enabled, "camera_index": request.camera_index}
+        svc.set_autotune(request.enabled, brightness=request.brightness, saturation=request.saturation)
+        return {
+            "camera_index": request.camera_index,
+            "brightness": svc.autotune_brightness,
+            "saturation": svc.autotune_saturation,
+        }
 
     @app.get("/api/camera/auto-tune/state")
     async def camera_auto_tune_state(camera_index: int = 0) -> dict[str, Any]:
@@ -385,6 +389,8 @@ def create_app(project_root: Path | None = None, output_root: Path | None = None
         state = svc.autotune_state
         return {
             "enabled": svc.autotune_enabled,
+            "brightness": svc.autotune_brightness,
+            "saturation": svc.autotune_saturation,
             "scene": state.get("scene"),
             "applied": state.get("applied", {}),
             "adjusted": state.get("adjusted", False),
