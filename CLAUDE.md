@@ -1,0 +1,119 @@
+# CLAUDE.md
+
+This file provides guidance to Claude Code (claude.ai/code) when working with code in this repository.
+
+## Project Overview
+
+Research prototype for static-scene super-resolution from webcams, IP cameras, video files, and frame directories. Exploits temporal redundancy of static scenes: multiple frames carry the same scene information but with different noise patterns and subpixel offsets, enabling denoising, detail reconstruction, and quality beyond single-frame processing. Python 3.11+, FastAPI backend with a browser UI.
+
+**This is a research project — no backward compatibility constraints. Breaking changes are fine.**
+
+Two execution modes:
+- **Batch** — process a fixed set of frames for research and comparison
+- **Video stream** — continuous real-time processing from a live camera with rolling accumulation
+
+## Commands
+
+```bash
+pip install -e .[dev]           # Install with dev dependencies
+pip install -e .[dev,shader]    # Also install GPU shader runtimes (moderngl, wgpu)
+uvicorn webcam_upscale.api:app --reload  # Dev server at http://127.0.0.1:8000/
+pytest                          # Run all tests
+pytest tests/test_pipeline.py   # Single test file
+pytest -k test_name             # Single test by name
+```
+
+## Documentation (primary source of truth)
+
+The `docs/` directory follows concept → spec → plan convention (see `docs/_index.md` for the full index):
+
+| Code | Stage | Document set |
+|------|-------|-------------|
+| C_WUS / SP_WUS / PL_WUS | Overall pipeline | `webcam_upscale.{concept,sp,plan}.md` |
+| C_CAM / SP_CAM / PL_CAM | [1] Camera Configurator | `camera_configurator.{concept,sp,plan}.md` |
+| C_PCR / SP_PCR / PL_PCR | [2] Pre-Correction | `pre_correction.{concept,sp,plan}.md` |
+| C_MOT / SP_MOT / PL_MOT | [3] Motion Analysis | `motion_analysis.{concept,sp,plan}.md` |
+| C_TAC / SP_TAC / PL_TAC | [4] Temporal Accumulation | `temporal_accumulation.{concept,sp,plan}.md` |
+| C_DBL / SP_DBL / PL_DBL | [5] DeBlur | `deblur.{concept,sp,plan}.md` |
+| C_SUP / SP_SUP / PL_SUP | [6] Spatial Upscale | `spatial_upscale.{concept,sp,plan}.md` |
+| C_FFT / SP_FFT / PL_FFT | [7] FFT Filters | `fft_filter.{concept,sp,plan}.md` |
+| C_AIC / SP_AIC / PL_AIC | [8] AI Correction | `ai_correction.{concept,sp,plan}.md` |
+| C_SND / SP_SND / PL_SND | Sensor Noise Detection | `sensor_noise_detection.{concept,sp,plan}.md` |
+| C_PO | Pipeline Optimization | `pipeline_optimization.concept.md` |
+
+**Before modifying a pipeline stage, read its concept and spec documents first.** Concepts define the "why" and domain model; specs define data structures, contracts (input/output/errors), validation rules, and verification criteria; plans define implementation phases and technology decisions.
+
+## Architecture
+
+### 8-Stage Processing Pipeline
+
+`pipeline.py:run_pipeline` orchestrates an 8-stage pipeline. Every stage is optional and independently enabled. Stages are controlled via two XOR mechanisms in `PipelineConfig`:
+- **Legacy mode** — `PipelineMode` enum (11 predefined combinations like BASELINE, HYBRID, FULL_RESTORE)
+- **Flexible stages** — `PipelineStageFlags` (8 booleans, one per stage — recommended)
+
+```
+Camera/File → [1]CameraConfig → [2]PreCorrection → [3]MotionAnalysis → [4]Accumulation
+           → [5]DeBlur → [6]Upscale → [7]FFTFilter → [8]AICorrection → QualityEvaluator
+```
+
+| Stage | Module | Key algorithms |
+|-------|--------|---------------|
+| [1] Camera Config | `capture.py` | V4L2 adaptive: histogram-based coupled pairs (brightness+contrast, saturation+gamma) |
+| [2] Pre-Correction | `pre_correction.py` | Gamma correction, white balance, auto-levels, exposure compensation |
+| [3] Motion Analysis | `motion.py` | Tri-state classification: STATIC / SHIFTED (phase correlation + overlap ROI) / LOCAL_MOTION (static pixel mask) |
+| [4] Accumulation | `accumulation.py` | Mean, median, weighted, subpixel fusion (5 strategies: Mean/Median/Geometric/MaxOfMin/IBP) |
+| [5] DeBlur | `restoration.py` | Wiener, Richardson-Lucy, blind deconvolution, neural stubs; PSF estimation (FFT/Gaussian/Disk/Blind) |
+| [6] Upscale | `upscale.py` | Bicubic, shader-compat (FSR/FSRCNNX/VSR), neural stubs (Real-ESRGAN/SwinIR/HAT), MFSR |
+| [7] FFT Filter | `fft_filter.py` | Post-upscale: high-boost, homomorphic, bandpass |
+| [8] AI Correction | `ai_correction.py` | Neural post-processing stubs (general enhance, denoise, face restore, artifact remove) |
+
+Minimum pipeline: capture → display (all stages disabled = raw passthrough).
+
+### API Layer
+
+`api.py:create_app` — FastAPI factory. Pipeline runs and comparisons execute in background threads (not async), with SSE-based progress streaming via `/api/pipeline/status`.
+
+**API handlers must never block** — they only read cached state or start/stop background tasks.
+
+Key endpoint groups:
+- `/api/pipeline/run`, `/api/pipeline/compare`, `/api/pipeline/status` — batch processing
+- `/api/stream/start`, `/api/stream/stop`, `/api/stream/update`, `/api/stream/frame`, `/api/stream/mjpeg` — video stream mode
+- `/api/camera/frame`, `/api/camera/mjpeg`, `/api/camera/capabilities`, `/api/camera/configure`, `/api/camera/auto-tune` — camera management
+- `/api/sources`, `/api/models`, `/api/logs` — discovery and diagnostics
+
+### Camera Subsystem
+
+- `camera_service.py:CameraService` — single owner of `cv2.VideoCapture` per camera. All property changes go through a command queue processed in the capture loop thread (cv2 is not thread-safe). `CameraPool` manages per-index singletons. All consumers (MJPEG preview, pipeline capture, auto-tune, streaming) read from this service — no V4L2 device contention.
+- `capture.py` — frame capture from all source types, scene analysis (`SceneAnalysis` with histogram/colorfulness/noise metrics), adaptive camera configuration with histogram-based coupled-pair algorithms.
+- **Never SIGKILL the server** — use graceful SIGTERM to let it release `/dev/video` devices.
+
+### Video Stream Mode
+
+`streaming.py:StreamManager` — real-time processing with capture thread, processing thread, rolling accumulation, and double-buffered output.
+- `RollingAccumulator` — chroma-aware denoising: RGB→YCrCb, luma accumulated with α, chroma with α×0.25 (4× stronger smoothing)
+- Strategies: EMA, rolling mean, rolling weighted, rolling subpixel (2× SR output)
+- Hot-updatable config: stages/params change mid-stream without restart
+
+### Models & Config
+
+`models.py` — Pydantic v2 models with `model_validator` for cross-field constraints. All spec invariants are encoded as validators. Key types: `Frame`, `PipelineConfig` (XOR mode/stages), `FrameSourceConfig`, `CameraConfig`, `SceneAnalysis`, `QualityMetrics`.
+
+`config.py` — JSON serialization for pipeline configs and comparison reports.
+
+### Shader Upscaling
+
+`shader_runtime.py` — GPU shader upscaling (FSR, FSRCNNX, VSR). Runtimes: COMPAT (CPU fallback, always available), OPENGL_GLSL (moderngl), VULKAN_WGPU (wgpu). AUTO precedence: OPENGL_GLSL → VULKAN_WGPU → COMPAT.
+
+### Error Handling
+
+`exceptions.py:WebcamUpscaleError` — single error type with structured `code`/`message`/`details` dict, surfaced as HTTP 400. Error codes defined per contract in spec documents (e.g., `INSUFFICIENT_USABLE_FRAMES`, `STREAM_CONNECTION_FAILED`, `CAPTURE_FAILED`).
+
+## Key Conventions
+
+- All images flow as `np.ndarray` in float32 [0.0, 1.0] range internally; `to_float32`/`to_uint8` in `utils.py`.
+- Frame pixels are RGB order (not BGR); `bgr_to_rgb` at capture boundaries.
+- IP camera `stream_url` may contain credentials — all external representations (logs, SSE, saved configs) must use redacted form (`user:***@host`).
+- Neural upscale/deblur paths are compatibility wrappers (stubs) — validate model presence, apply deterministic enhancement without ML runtimes.
+- Test fixtures in `conftest.py` create synthetic 64×64 RGB frames with subpixel shifts and noise.
+- `output/` contains run results keyed by UUID; `test/data/` holds test images; `models/` holds pretrained weights (gitignored).
+- Spec document IDs (e.g., `[SP_WUS_01_14]`, `[C_CAM_04_01]`) are used as traceability markers in code comments.
