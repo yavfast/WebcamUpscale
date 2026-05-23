@@ -82,7 +82,7 @@ class CameraService:
     def _run_autotune_tick(self, cap: cv2.VideoCapture, frame_bgr: np.ndarray) -> None:
         from .capture import (
             CAMERA_CONTROL_MAP, _query_v4l2_controls, COMMON_CONTROL_RANGES,
-            analyze_scene, _compute_brightness_contrast, _compute_saturation_gamma,
+            analyze_scene, _compute_brightness_contrast, _compute_saturation,
             _compute_adaptive_backlight,
         )
         from .models import CameraControlInfo, Frame
@@ -146,14 +146,10 @@ class CameraService:
                 _set("backlight_compensation", _compute_adaptive_backlight(scene.backlight_ratio, bc))
 
         if self._autotune_saturation:
-            # [C_CAM_04_02] Coupled pair: saturation + gamma via saturation histogram
+            # [C_CAM_04_02] Saturation via p50 proportional control
             ctrl_s = _ctrl("saturation")
-            ctrl_g = _ctrl("gamma")
-            if ctrl_s and ctrl_g:
-                new_s, new_g = _compute_saturation_gamma(
-                    scene, ctrl_s, ctrl_g, ctrl_s.current_value, ctrl_g.current_value)
-                _set("saturation", new_s)
-                _set("gamma", new_g)
+            if ctrl_s:
+                _set("saturation", _compute_saturation(scene, ctrl_s, ctrl_s.current_value))
 
         # Sharpness: always minimal
         shc = _ctrl("sharpness")
@@ -172,6 +168,7 @@ class CameraService:
                 "sat_flatness": round(scene.sat_flatness, 3),
                 "sat_entropy": round(scene.sat_entropy, 2),
                 "sat_spread": round(scene.sat_percentiles[2] - scene.sat_percentiles[0], 0),
+                "sat_peak_ratio": round(scene.sat_peak_ratio, 1),
                 "colorfulness": round(scene.colorfulness, 1),
                 "backlight_ratio": round(scene.backlight_ratio, 2),
                 "dynamic_range": round(scene.dynamic_range, 3),

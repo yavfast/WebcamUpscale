@@ -322,7 +322,12 @@ def _analyze_saturation_histogram(frames: list[Frame]) -> tuple[tuple[float, flo
     p5, p50, p95 = np.percentile(all_sat, [5, 50, 95])
 
     hist = np.histogram(all_sat, bins=256, range=(0, 256))[0].astype(np.float64)
-    nonzero = hist[hist > 0]
+
+    # 5-bin median filter: reject point outliers from sensor defects
+    padded = np.pad(hist, 2, mode='edge')
+    hist_clean = np.array([np.median(padded[i:i + 5]) for i in range(256)])
+
+    nonzero = hist_clean[hist_clean > 0]
     k = len(nonzero)
 
     if k < 2:
@@ -332,15 +337,15 @@ def _analyze_saturation_histogram(frames: list[Frame]) -> tuple[tuple[float, flo
         arith_mean = float(np.sum(nonzero)) / k
         flatness = max(0.0, min(1.0, math.exp(log_geomean) / arith_mean))
 
-    total = float(np.sum(hist))
+    total = float(np.sum(hist_clean))
     if total > 0 and k > 0:
         probs = nonzero / total
         entropy = float(-np.sum(probs * np.log2(probs)))
     else:
         entropy = 0.0
 
-    mean_h = float(np.mean(hist)) if hist.size > 0 else 1.0
-    peak_ratio = float(np.max(hist)) / max(mean_h, 1.0)
+    mean_h = float(np.mean(hist_clean)) if hist_clean.size > 0 else 1.0
+    peak_ratio = float(np.max(hist_clean)) / max(mean_h, 1.0)
 
     return ((float(p5), float(p50), float(p95)), flatness, entropy, max(1.0, peak_ratio))
 
@@ -446,40 +451,30 @@ def _compute_brightness_contrast(
     return (new_b, new_c)
 
 
-def _compute_saturation_gamma(
+def _compute_saturation(
     scene: SceneAnalysis,
     ctrl_s: CameraControlInfo,
-    ctrl_g: CameraControlInfo,
     current_s: int,
-    current_g: int,
-) -> tuple[int, int]:
-    """[C_CAM_04_02] Coupled pair: saturation + gamma via saturation histogram."""
-    p5_s, p50_s, p95_s = scene.sat_percentiles
-    spread_s = p95_s - p5_s
+) -> int:
+    """[C_CAM_04_02] Saturation via p50 proportional control."""
+    _, p50_s, _ = scene.sat_percentiles
 
-    spread_error = max(0.0, 160.0 - spread_s)
-    if spread_error < 25.0:
-        spread_error = 0.0
+    # [C_CAM_04_02] Target: histogram median ≈ 100 (center of useful range)
+    error = 100.0 - p50_s
+    if abs(error) < 8.0:
+        error = 0.0
+
     range_s = ctrl_s.max_value - ctrl_s.min_value
-    max_step_s = max(1, round(range_s * 0.08))
-    s_step = round(0.08 * spread_error * range_s / 255.0)
-    s_step = max(-max_step_s, min(max_step_s, s_step))
-    new_s = current_s + s_step
-    max_dev_s = max(1, round(range_s * 0.35))
-    new_s = max(ctrl_s.default_value - max_dev_s, min(ctrl_s.default_value + max_dev_s, new_s))
+    max_step = max(1, round(range_s * 0.08))
+    step = round(0.10 * error)
+    step = max(-max_step, min(max_step, step))
+
+    new_s = current_s + step
+    max_dev = max(1, round(range_s * 0.35))
+    new_s = max(ctrl_s.default_value - max_dev, min(ctrl_s.default_value + max_dev, new_s))
     new_s = max(ctrl_s.min_value, min(ctrl_s.max_value, new_s))
 
-    new_g = current_g
-    if scene.sat_flatness < 0.3 and scene.sat_peak_ratio > 5.0:
-        g_step = 3
-        if p50_s < 80:
-            new_g = max(ctrl_g.min_value, current_g - g_step)
-        elif p50_s > 180:
-            new_g = min(ctrl_g.max_value, current_g + g_step)
-        max_dev_g = 20
-        new_g = max(ctrl_g.default_value - max_dev_g, min(ctrl_g.default_value + max_dev_g, new_g))
-
-    return (new_s, new_g)
+    return new_s
 
 
 def _compute_adaptive_backlight(ratio: float, ctrl: CameraControlInfo) -> int:
@@ -522,14 +517,11 @@ def adaptive_configure_camera(
             adjusted.contrast = new_c
             logger.info("Adaptive: brightness→%d contrast→%d (median=%.0f hist=%d..%d clip=%.3f/%.3f)", new_b, new_c, scene.median_brightness, scene.hist_start, scene.hist_end, scene.clip_low, scene.clip_high)
 
-        # [C_CAM_04_02] Coupled pair: saturation + gamma
-        if "saturation" in supported and "gamma" in supported:
+        # [C_CAM_04_02] Saturation via p50 proportional control
+        if "saturation" in supported:
             cur_s = baseline.get("saturation", supported["saturation"].default_value)
-            cur_g = baseline.get("gamma", supported["gamma"].default_value)
-            new_s, new_g = _compute_saturation_gamma(scene, supported["saturation"], supported["gamma"], cur_s, cur_g)
-            adjusted.saturation = new_s
-            adjusted.gamma = new_g
-            logger.info("Adaptive: saturation→%d gamma→%d (sat_spread=%.0f flat=%.2f peak=%.1f)", new_s, new_g, scene.sat_percentiles[2] - scene.sat_percentiles[0], scene.sat_flatness, scene.sat_peak_ratio)
+            adjusted.saturation = _compute_saturation(scene, supported["saturation"], cur_s)
+            logger.info("Adaptive: saturation→%d (p50=%.0f flat=%.2f peak=%.1f)", adjusted.saturation, scene.sat_percentiles[1], scene.sat_flatness, scene.sat_peak_ratio)
 
         # Gain — last resort for very dark scenes
         if "gain" in supported:

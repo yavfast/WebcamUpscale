@@ -221,6 +221,7 @@ let _cameraControls = [];
 let _applyDebounce = null;
 let _syncInterval = null;
 let _syncPaused = false;
+let _autoTuneToggling = false;
 
 async function applySingleSetting(name, value) {
   const idx = Number(cameraIndex.value || 0);
@@ -345,9 +346,9 @@ function _startControlSync(cameraIdx) {
     try {
       const caps = await fetchJson(`/api/camera/capabilities?camera_index=${cameraIdx}`);
       if (caps.controls) _updateSlidersFromControls(caps.controls);
-      if ($('autoTuneBrightnessCheckbox')?.checked || $('autoTuneSaturationCheckbox')?.checked) {
+      if (!_autoTuneToggling && ($('autoTuneBrightnessCheckbox')?.checked || $('autoTuneSaturationCheckbox')?.checked)) {
         const r = await _pollAutoTuneState(cameraIdx);
-        if (r) {
+        if (r && !_autoTuneToggling) {
           if (r.brightness !== undefined) $('autoTuneBrightnessCheckbox').checked = r.brightness;
           if (r.saturation !== undefined) $('autoTuneSaturationCheckbox').checked = r.saturation;
         }
@@ -379,15 +380,20 @@ $('resetCameraBtn').addEventListener('click', async () => {
 
 async function _toggleAutoTune(field, on) {
   const idx = Number(cameraIndex.value || 0);
+  _autoTuneToggling = true;
   try {
-    await fetchJson('/api/camera/auto-tune', {
+    const result = await fetchJson('/api/camera/auto-tune', {
       method: 'POST',
       body: JSON.stringify({ camera_index: idx, [field]: on }),
     });
+    if (result.brightness !== undefined) $('autoTuneBrightnessCheckbox').checked = result.brightness;
+    if (result.saturation !== undefined) $('autoTuneSaturationCheckbox').checked = result.saturation;
     appendLog(`Auto ${field} ${on ? 'enabled' : 'disabled'}`);
     if (on && !_syncInterval) _startControlSync(idx);
   } catch (e) {
     setStatus('Auto-tune error', e.message);
+  } finally {
+    _autoTuneToggling = false;
   }
 }
 $('autoTuneBrightnessCheckbox')?.addEventListener('change', () =>
@@ -400,21 +406,23 @@ $('cameraControls')?.addEventListener('input', (e) => {
   const name = e.target.dataset.controlName;
   const idx = Number(cameraIndex.value || 0);
   const brightnessControls = ['brightness', 'contrast', 'gain', 'backlight_compensation'];
-  const saturationControls = ['saturation', 'gamma'];
+  const saturationControls = ['saturation'];
   if (brightnessControls.includes(name) && $('autoTuneBrightnessCheckbox')?.checked) {
     $('autoTuneBrightnessCheckbox').checked = false;
+    _autoTuneToggling = true;
     fetchJson('/api/camera/auto-tune', {
       method: 'POST',
       body: JSON.stringify({ camera_index: idx, brightness: false }),
-    }).catch(() => {});
+    }).catch(() => {}).finally(() => { _autoTuneToggling = false; });
     appendLog('Auto brightness disabled (manual override)');
   }
   if (saturationControls.includes(name) && $('autoTuneSaturationCheckbox')?.checked) {
     $('autoTuneSaturationCheckbox').checked = false;
+    _autoTuneToggling = true;
     fetchJson('/api/camera/auto-tune', {
       method: 'POST',
       body: JSON.stringify({ camera_index: idx, saturation: false }),
-    }).catch(() => {});
+    }).catch(() => {}).finally(() => { _autoTuneToggling = false; });
     appendLog('Auto saturation disabled (manual override)');
   }
 });
@@ -1107,8 +1115,11 @@ function _drawHistogram(canvasId, data, hue) {
   const pw = w - pad.left - pad.right;
   const ph = h - pad.top - pad.bottom;
 
-  const max = Math.max(...data);
-  if (max === 0) return;
+  const rawMax = Math.max(...data);
+  if (rawMax === 0) return;
+  const sorted = [...data].sort((a, b) => a - b);
+  const p98 = sorted[Math.floor(sorted.length * 0.98)] || rawMax;
+  const max = Math.max(p98, 1);
 
   // Percentiles
   const total = data.reduce((a, b) => a + b, 0);
@@ -1134,12 +1145,13 @@ function _drawHistogram(canvasId, data, hue) {
   const grad = ctx.createLinearGradient(0, pad.top, 0, pad.top + ph);
   grad.addColorStop(0, `hsla(${hue}, 80%, 70%, 0.95)`);
   grad.addColorStop(1, `hsla(${hue}, 60%, 40%, 0.7)`);
-  ctx.fillStyle = grad;
 
   const binW = pw / data.length;
   for (let i = 0; i < data.length; i++) {
-    const barH = (data[i] / max) * ph;
+    const clipped = data[i] > max;
+    const barH = Math.min(data[i] / max, 1.0) * ph;
     if (barH < 0.5) continue;
+    ctx.fillStyle = clipped ? `hsla(${hue}, 90%, 75%, 0.95)` : grad;
     ctx.fillRect(pad.left + i * binW, pad.top + ph - barH, Math.max(binW, 0.5), barH);
   }
 

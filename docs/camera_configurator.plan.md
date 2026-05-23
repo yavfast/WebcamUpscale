@@ -3,7 +3,7 @@
 > **Code:** PL_CAM
 > **Status:** in-progress
 > **Created:** 2026-05-22
-> **Updated:** 2026-05-23 (v1.5 — phases 6-8 done; direct histogram analysis, priority-based brightness, two auto-tune modes, v4l2 _ctrl fix)
+> **Updated:** 2026-05-23 (v1.6 — phase 9 done; p50 proportional saturation, gamma decoupled, outlier filtering, UI race fix)
 >
 > **Concept:** [C_CAM](./camera_configurator.concept.md)
 > **Specification:** [SP_CAM](./camera_configurator.sp.md)
@@ -41,6 +41,7 @@
 - [x] Phase 6 — Saturation Histogram Analysis (SceneAnalysis v1.4)
 - [x] Phase 7 — Histogram-Based Coupled-Pair Algorithms
 - [x] Phase 8 — Updated Adaptive Pipeline Integration
+- [x] Phase 9 — Stable Saturation Algorithm (p50 control, gamma decoupled, UI race fix)
 
 ## Phases
 
@@ -561,10 +562,51 @@ Changes to existing code:
 - **Новий:** `SceneAnalysis` model — додається у Phase 2
 - `adaptive_configure_camera()` return type змінюється: додається `SceneAnalysis | None`
 
+### Phase 9 — Stable Saturation Algorithm + UI Fix (`capture.py`, `camera_service.py`, `app.js`)
+
+**Depends on:** Phase 7 (coupled-pair algorithms), Phase 8 (adaptive pipeline)
+**Implements:** [C_CAM_04_02](./camera_configurator.concept.md#C_CAM_04_02) v1.6 — p50 proportional control
+
+**9a. Algorithm replacement** (`capture.py: _compute_saturation_gamma`):
+
+Replaced spread-based bidirectional control with p50-based proportional control:
+- **Old:** `error = 200 - spread`, spread-based, gamma coupled, oscillation-prone
+- **New:** `error = 100 - p50`, median-based, gamma untouched, monotonic convergence
+
+| Parameter | Old | New |
+|-----------|-----|-----|
+| Signal | spread (p95-p5) | p50 (median) |
+| Target | 200 | 100 |
+| Deadband | \|error\| < 10 | \|error\| < 8 |
+| Kp | 0.15 | 0.10 |
+| Max step | 15% range | 8% range |
+| Gamma | coupled (flatness/peak_ratio) | unchanged |
+
+**9b. Outlier filtering** (`capture.py: _analyze_saturation_histogram`):
+
+Added 5-bin median filter on histogram before computing `flatness`, `peak_ratio`, `entropy`.
+Percentiles (p5/p50/p95) still computed from raw pixel data (inherently robust).
+
+**9c. UI race condition fix** (`static/app.js`):
+
+Added `_autoTuneToggling` flag to prevent sync loop from overwriting checkbox state
+during in-flight toggle API calls. Applied to both checkbox toggle and manual slider
+override paths.
+
+**9d. Histogram visualization** (`static/app.js`):
+
+- P98 normalization: histogram Y-axis uses 98th percentile of bin values instead of max
+- Clipped bins rendered in brighter color for visual distinction
+
+**9e. Autotune state** (`camera_service.py`):
+
+Added `sat_peak_ratio` to `_autotune_state["scene"]` dict for monitoring.
+
 ## Changelog
 
 | Date | Change |
 |------|--------|
+| 2026-05-23 | v1.6 — Phase 9 DONE. Saturation: replaced spread-based algorithm with p50 proportional control (target≈100, deadband±8, Kp=0.10). Gamma decoupled — no longer adjusted by Auto Saturation. Histogram outlier filtering: 5-bin median on histogram before computing peak_ratio/flatness. UI: race condition fix (_autoTuneToggling flag), histogram p98 normalization with clipped-bin highlighting. Convergence: 6-11 ticks monotonic, no oscillation |
 | 2026-05-23 | v1.5 — Phases 6-8 DONE. Final algorithms: brightness priority-based (clipping→range centering, not median), contrast clipping-aware (decrease on clip, increase on margins), saturation one-sided (only increase spread), gamma conservative (step=3, max_dev=20). Replaced histogram_percentiles with hist_start/hist_end/clip_low/clip_high. Fixed _ctrl: v4l2-based support detection (cap.get()==-1 is valid for negative-range controls). Two independent auto-tune modes. UI sync restart on toggle |
 | 2026-05-23 | v1.4 — Added phases 6-8: Phase 6 saturation histogram analysis (flatness, entropy, peak_ratio, percentiles in SceneAnalysis + luma_stddev); Phase 7 coupled-pair algorithms (_compute_brightness_contrast, _compute_saturation_gamma with PID + deadband); Phase 8 updated adaptive pipeline with tracked baseline state and apply order. Replaces old _compute_adaptive_gamma and _compute_adaptive_saturation |
 | 2026-05-22 | v1.3 — All 5 phases DONE. Implementation: histogram-adaptive algorithms (not fixed targets), command queue in CameraService, real-time histogram UI with p5/p50/p95 percentile markers, camera discovery via v4l2-ctl, atexit camera cleanup |

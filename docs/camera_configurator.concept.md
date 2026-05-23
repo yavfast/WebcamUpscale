@@ -3,7 +3,7 @@
 > **Code:** C_CAM
 > **Status:** active
 > **Created:** 2026-05-22
-> **Updated:** 2026-05-23 (v1.5 — direct histogram analysis: clipping detection, range centering, priority-based brightness, two independent auto-tune modes)
+> **Updated:** 2026-05-23 (v1.6 — saturation: p50 proportional control, gamma decoupled, outlier filtering)
 > **Author:** Claude (concept phase)
 > **Owner:** yavfast
 > **Complexity:** medium
@@ -178,88 +178,69 @@ max deviation від default = 30-35%. Оновлення кожні 300ms.
 | median | Медіана яскравості | Інформаційна |
 | dynamic_range | (hist_end - hist_start) / 255 | Корисний діапазон |
 
-### 4.2. Saturation + Gamma Optimization (Saturation Histogram)  {#C_CAM_04_02}
+### 4.2. Saturation Optimization (Median-Based Proportional Control)  {#C_CAM_04_02}
 
-Saturation і Gamma — пов'язана пара, що разом оптимізують гістограму
-насиченності (HSV S channel). Saturation (chroma gain) масштабує насиченість
-лінійно. Gamma (тональна крива) нелінійно перерозподіляє значення,
-впливаючи на форму розподілу насиченності.
+Saturation (chroma gain) — єдиний контроль для оптимізації насиченності.
+Gamma **не використовується** для корекції сатурації, оскільки V4L2 gamma
+застосовується однаково до всіх RGB каналів (output = input^(1/γ)) і
+нероздільно впливає на яскравість та сатурацію одночасно.
 
-**Цільові характеристики saturation histogram:**
-- Заповнення ширини діапазону: spread (P95-P5) > 160
-- Відсутність великих піків: peak_ratio < 5.0
-- Рівномірний розподіл: flatness > 0.3
+**Емпіричне обґрунтування (V4L2 saturation → HSV S histogram):**
+V4L2 saturation є лінійним chroma gain (множник Cb/Cr в YCbCr). Збільшення
+saturation зсуває медіану HSV S вправо (більше насичених пікселів) і створює
+кліпінг на bin 255 при високих значеннях. Зменшення — зсуває вліво.
+Зв'язок sat→p50 приблизно лінійний в робочому діапазоні.
 
-**Обґрунтування зв'язку gamma ↔ saturation histogram:**
-V4L2 gamma змінює тональну криву (output = input^γ), що впливає на
-співвідношення RGB каналів. Оскільки S = (max-min)/max в HSV, зміна
-тональної кривої змінює відстань між каналами і, відповідно, розподіл
-насиченності. Gamma < 1.0 розтягує тіні (де різниця між каналами мала),
-збільшуючи apparent saturation в тінях. Gamma > 1.0 стискає тіні,
-зменшуючи apparent saturation.
-
-**Алгоритм — Flatness + Entropy + Spread PID:**
+**Алгоритм — P50 Proportional Control:**
 
 ```
 Capture frame → compute saturation histogram (HSV S channel, 256 bins)
         │
         ▼
-Compute saturation metrics:
-  sat_hist = calcHist(HSV[:,:,1])
-  p5_s, p50_s, p95_s = percentiles(S_channel, [5, 50, 95])
-  spread_s = p95_s - p5_s
-  flatness = geometric_mean(sat_hist) / arithmetic_mean(sat_hist)
-  entropy = -sum(p(i) * log2(p(i)))   for p(i) > 0
-  peak_ratio = max(sat_hist) / mean(sat_hist)
+Outlier rejection:
+  Apply 5-bin median filter to histogram before computing
+  flatness/peak_ratio (filters sensor defect spikes).
+  Percentiles computed from raw pixel data (inherently robust).
         │
         ▼
-Saturation control (linear gain):
-  spread_error = 200 - spread_s           ← цільовий spread
-  sat_step = Kp_s * spread_error          (Kp_s ≈ 0.15)
-  Позитивний → збільшити saturation, негативний → зменшити
+Saturation control:
+  error = 100 - p50_s                ← цільова медіана ≈ 100
+  IF |error| < 8: error = 0         ← deadband
+  step = round(0.10 * error)
+  step = clamp(step, ±8% of control range)
+  new_sat = current_sat + step
+  new_sat = clamp(new_sat, default ± 35% range, [min, max])
         │
         ▼
-Gamma control (curve reshaping):
-  IF flatness < 0.4 AND peak_ratio > 4.0:
-    ← гістограма має великий пік, потрібно перерозподілити
-    IF p50_s < 80:
-      gamma_step = -5    ← gamma↓ (< 1.0) — підсилити низьку saturation
-    ELIF p50_s > 180:
-      gamma_step = +5    ← gamma↑ (> 1.0) — стиснути високу saturation
-    ELSE:
-      gamma_step = 0     ← медіана нормальна, gamma не потрібна
-  ELSE:
-    gamma_step = 0       ← розподіл вже прийнятний
-        │
-        ▼
-  Clamp steps to max 15% of parameter range
-  Apply: saturation += sat_step, gamma += gamma_step
+Gamma: NOT adjusted (залишається під керуванням Auto Brightness)
 ```
 
-**Saturation (chroma gain):** масштабує ширину розподілу.
-Основний інструмент для досягнення spread > 200.
+**Чому p50, а не spread:**
+Spread (P95-P5) є нестійким сигналом — при кліпінгу на 255 spread виглядає
+"широким" хоча розподіл нездоровий. P50 (медіана) монотонно пов'язана з
+V4L2 saturation і робастна до кліпінгу та викидів сенсора.
 
-**Gamma (тональна крива):** перерозподіляє форму гістограми.
-Допоміжний інструмент — застосовується лише коли flatness дуже низька
-(великий пік). Gamma не повинна різко відхилятися від 100 (γ=1.0),
-бо це впливає і на luminance.
+**Чому gamma не використовується:**
+Емпірично підтверджено: V4L2 gamma одночасно змінює яскравість і сатурацію.
+Наприклад, gamma=150 прибирає кліпінг (clip 19%→0.9%), але затемнює
+зображення (p50_luma знижується). Для незалежного керування сатурацією
+потрібен тільки chroma gain (saturation), а gamma залишається інструментом
+Auto Brightness.
 
-**Порядок застосування:** saturation → gamma (спочатку масштабувати
-ширину, потім коригувати форму).
+**Конвергенція:**
+- Пропорційний контролер: крок пропорційний помилці, зменшується при наближенні
+- Deadband ±8: запобігає мікроосциляціям навколо цілі
+- Типова конвергенція: 6-11 тіків (1.8-3.3с при інтервалі 300ms)
+- Монотонне наближення без осциляцій (підтверджено емпірично)
 
-**Конвергенція:** пропорційний контролер з deadband:
-- spread deadband: |error| < 10 → не рухати saturation
-- flatness deadband: flatness > 0.4 → не рухати gamma
-- EMA-фільтрація (α=0.2), оновлення кожні 300ms
-
-**Метрики якості saturation histogram:**
+**Метрики якості saturation histogram (моніторинг):**
 
 | Метрика | Формула | Оптимум |
 |---------|---------|---------|
-| Spread | P95 - P5 | > 160 |
+| P50 (медіана) | percentile(S, 50) | ≈ 100 |
 | Flatness | geomean(H) / mean(H) | > 0.3 |
 | Entropy | -Σ p(i)·log₂(p(i)) | > 6.5 |
-| Peak ratio | max(H) / mean(H) | < 5.0 |
+| Peak ratio | max(H_smoothed) / mean(H_smoothed) | < 5.0 |
 
 **Зв'язок з Colorfulness (Hasler-Süsstrunk):**
 Метрика colorfulness зберігається в SceneAnalysis для інформаційних цілей

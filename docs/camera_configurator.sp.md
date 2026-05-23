@@ -314,7 +314,7 @@ Processing: обчислюється в CameraService capture loop кожні ~5
 | QueryCameraCapabilities | Існуюча камера | Валідний camera_index | CameraCapabilities з non-empty controls |
 | QueryCameraCapabilities | Неіснуюча камера | Невалідний camera_index | CAMERA_NOT_FOUND |
 | ConfigureCamera | Fixed mode | CameraConfig з adaptive=false | applied містить задані параметри |
-| ConfigureCamera | Adaptive mode | CameraConfig з adaptive=true | Параметри підібрані за аналізом sample frames: brightness+contrast за luminance histogram (p50→128, spread→220) [C_CAM_04_01]; saturation+gamma за saturation histogram (spread>200, flatness>0.5) [C_CAM_04_02]; backlight за center/border ratio [C_CAM_04_05] |
+| ConfigureCamera | Adaptive mode | CameraConfig з adaptive=true | Параметри підібрані за аналізом sample frames: brightness+contrast за luminance histogram (p50→128, spread→220) [C_CAM_04_01]; saturation за p50 медіаною saturation histogram (target p50≈100, gamma не змінюється) [C_CAM_04_02]; backlight за center/border ratio [C_CAM_04_05] |
 | ConfigureCamera | Unsupported param | Параметр, якого камера не підтримує | Параметр у skipped, без помилки |
 | ConfigureCamera | Out-of-range value | Значення за межами [min, max] | Значення clamped до діапазону камери |
 | ConfigureCamera | Disabled | enabled=false | Порожній результат, камера не змінена |
@@ -340,6 +340,7 @@ Processing: обчислюється в CameraService capture loop кожні ~5
 
 | Date | Change |
 |------|--------|
+| 2026-05-23 | v1.6 — Saturation auto-tune: p50 proportional control (target≈100, deadband±8), gamma decoupled; histogram outlier filtering (5-bin median); adaptive mode spec updated |
 | 2026-05-23 | v1.5 — SceneAnalysis: replaced histogram_percentiles with hist_start/hist_end/clip_low/clip_high/median_brightness; removed p1/p5/p50/p95/p99; dynamic_range now based on hist_start/hist_end; AnalyzeScene pseudocode updated to direct histogram analysis |
 | 2026-05-23 | v1.4 — SceneAnalysis: added luma_stddev, sat_percentiles (p5/p50/p95), sat_flatness, sat_entropy, sat_peak_ratio; AnalyzeScene pseudocode updated with saturation histogram analysis (HSV S channel, flatness via Wiener entropy, Shannon entropy, peak ratio); adaptive mode verification updated to reference coupled pairs [C_CAM_04_01]+[C_CAM_04_02]; added 2 new verification scenarios (low/good saturation) |
 | 2026-05-22 | v1.3 — Added GetHistograms contract (02_04) — non-blocking cached histograms for real-time UI |
