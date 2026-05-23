@@ -165,31 +165,138 @@ def identify_camera(
 # [SP_SND_02_02] Noise detection & correction core
 # ---------------------------------------------------------------------------
 
+def _debande_channel(
+    channel: np.ndarray,
+    min_threshold: float,
+    max_correction: float,
+) -> tuple[np.ndarray, float, float]:
+    """Row/column median offset removal for a single channel.
+
+    Returns (corrected_channel, row_magnitude, col_magnitude).
+    """
+    # Row banding: per-row median minus global median of rows
+    row_medians = np.median(channel, axis=1)
+    row_offsets = row_medians - float(np.median(row_medians))
+    row_active = np.abs(row_offsets) >= min_threshold
+    row_correction = np.where(
+        row_active,
+        np.clip(row_offsets, -max_correction, max_correction),
+        0.0,
+    ).astype(np.float32)
+    corrected = channel - row_correction[:, np.newaxis]
+
+    # Column banding on row-corrected channel
+    col_medians = np.median(corrected, axis=0)
+    col_offsets = col_medians - float(np.median(col_medians))
+    col_active = np.abs(col_offsets) >= min_threshold
+    col_correction = np.where(
+        col_active,
+        np.clip(col_offsets, -max_correction, max_correction),
+        0.0,
+    ).astype(np.float32)
+    corrected = corrected - col_correction[np.newaxis, :]
+
+    row_mag = float(np.mean(np.abs(row_correction)))
+    col_mag = float(np.mean(np.abs(col_correction)))
+    return corrected, row_mag, col_mag
+
+
 def detect_and_correct_noise(
     image: np.ndarray,
     config: NoiseDetectionConfig,
+    dark_frame: np.ndarray | None = None,
+    defect_mask: np.ndarray | None = None,
+    flat_field: np.ndarray | None = None,
 ) -> tuple[NoiseDetectionResult, None]:
-    """[SP_SND_02_02] Fast sensor defect removal.
+    """[SP_SND_02_02] Sensor noise compensation pipeline.
 
-    Per-channel: median filter → compare → replace outliers with median.
-    ~10ms for 640x480. Runs every frame.
+    Order per spec: dark_frame → known-defect replacement → adaptive MAD
+    hot/dead detection → flat_field → row/col banding correction. Fully
+    vectorized; ~12 ms for 640x480 with all stages.
     """
     start = time.perf_counter()
     h, w, c = image.shape
-    result = image.copy()
+    result = image.astype(np.float32, copy=True)
+    dark_frame_applied = False
+    flat_field_applied = False
+    banding_corrected = False
+    row_mag_total: float | None = None
+    col_mag_total: float | None = None
+
+    # [a] Dark frame subtraction — removes per-pixel offset FPN
+    if dark_frame is not None and config.dark_frame_subtraction:
+        if dark_frame.shape == result.shape:
+            result = np.clip(result - dark_frame.astype(np.float32), 0.0, 1.0)
+            dark_frame_applied = True
+
     ksize = config.adaptive_window_size
-    threshold = config.hot_threshold / 255.0
     per_channel_defects = [0] * c
     any_defect = np.zeros((h, w), dtype=bool)
 
-    for ch in range(c):
-        channel = result[:, :, ch]
-        med = cv2.medianBlur(channel, ksize)
-        mask = np.abs(channel - med) > threshold
-        result[:, :, ch] = np.where(mask, med, channel)
-        count = int(mask.sum())
-        per_channel_defects[ch] = count
-        any_defect |= mask
+    # [b] Replace known defects from calibration map first so they don't
+    #     bias the adaptive median in step [c].
+    if defect_mask is not None and defect_mask.shape == result.shape:
+        for ch in range(c):
+            ch_mask = defect_mask[:, :, ch]
+            if ch_mask.any():
+                med = cv2.medianBlur(np.clip(result[:, :, ch], 0.0, 1.0), ksize)
+                result[:, :, ch] = np.where(ch_mask, med, result[:, :, ch])
+                per_channel_defects[ch] += int(ch_mask.sum())
+                any_defect |= ch_mask
+
+    # [c] Adaptive MAD-relative detection per channel — locally adaptive
+    #     threshold suppresses random hot/dead pixels without flagging
+    #     legitimate scene detail.
+    if config.adaptive_detection:
+        hot_k = float(config.hot_threshold)
+        dead_k = float(config.dead_threshold)
+        dark_level = float(config.dark_level)
+        min_mad = float(config.min_mad)
+
+        for ch in range(c):
+            channel = np.clip(result[:, :, ch], 0.0, 1.0)
+            local_med = cv2.medianBlur(channel, ksize)
+            abs_dev = np.abs(channel - local_med)
+            # MAD ≈ local median of absolute deviation from local median
+            local_mad = cv2.medianBlur(abs_dev, ksize)
+            local_mad = np.maximum(local_mad, min_mad)
+            deviation = abs_dev / local_mad
+
+            hot_mask = (deviation > hot_k) & (channel > local_med)
+            dead_mask = (deviation > dead_k) & (channel < local_med) & (channel < dark_level)
+            defect = hot_mask | dead_mask
+
+            if defect.any():
+                result[:, :, ch] = np.where(defect, local_med, result[:, :, ch])
+                per_channel_defects[ch] += int(defect.sum())
+                any_defect |= defect
+
+    # [d] Flat-field normalization — removes per-pixel gain FPN + vignette
+    if flat_field is not None and config.flat_field_correction:
+        if flat_field.shape == result.shape:
+            safe_flat = np.maximum(flat_field.astype(np.float32), 1e-6)
+            result = np.clip(result / safe_flat, 0.0, 1.0)
+            flat_field_applied = True
+
+    # [e] Row/column banding correction — removes readout stripe noise.
+    #     Critical for closed-lens / low-light: CMOS sensors always exhibit
+    #     row or column FPN that single-pixel median cannot remove.
+    if config.banding_correction:
+        row_mags: list[float] = []
+        col_mags: list[float] = []
+        for ch in range(c):
+            corrected, rmag, cmag = _debande_channel(
+                result[:, :, ch],
+                config.min_banding_threshold,
+                config.max_banding_correction,
+            )
+            result[:, :, ch] = corrected
+            row_mags.append(rmag)
+            col_mags.append(cmag)
+        result = np.clip(result, 0.0, 1.0)
+        banding_corrected = True
+        row_mag_total = float(np.mean(row_mags)) if row_mags else 0.0
+        col_mag_total = float(np.mean(col_mags)) if col_mags else 0.0
 
     defects_found = int(any_defect.sum())
     elapsed = time.perf_counter() - start
@@ -199,9 +306,11 @@ def detect_and_correct_noise(
         defects_found=defects_found,
         defects_corrected=defects_found,
         per_channel_defects=tuple(per_channel_defects),
-        dark_frame_applied=False,
-        flat_field_applied=False,
-        banding_corrected=False,
+        dark_frame_applied=dark_frame_applied,
+        flat_field_applied=flat_field_applied,
+        banding_corrected=banding_corrected,
+        row_banding_magnitude=row_mag_total,
+        col_banding_magnitude=col_mag_total,
         processing_time_sec=elapsed,
     )
 

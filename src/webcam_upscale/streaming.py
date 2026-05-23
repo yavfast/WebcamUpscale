@@ -43,6 +43,7 @@ class StreamStats:
     active: bool = False
     noise_defects_found: int = 0
     noise_defects_corrected: int = 0
+    dark_frame_applied: bool = False
 
 
 class RollingAccumulator:
@@ -266,6 +267,7 @@ class _StreamContext:
     def update_config(self, config: PipelineConfig) -> None:
         self.config = config
         self.stages = config.stages if config.stages is not None else (resolve_mode_to_stages(config.mode) if config.mode else PipelineStageFlags())
+        self._dark_frame_dirty = True
 
     def stop(self) -> None:
         self._stop_event.set()
@@ -359,10 +361,42 @@ class _StreamContext:
         finally:
             cap.release()
 
+    def _load_calibration(
+        self,
+    ) -> tuple[np.ndarray | None, np.ndarray | None, np.ndarray | None]:
+        config = self.config
+        nc = config.pre_correction.noise_detection if config.pre_correction is not None else None
+        if nc is None or not (nc.dark_frame_subtraction or nc.flat_field_correction):
+            return None, None, None
+        if config.source.type != FrameSourceType.CAMERA:
+            return None, None, None
+        try:
+            from .noise_detection import identify_camera
+            from .noise_profiles import get_calibration_arrays
+            identity = identify_camera(config.source)
+            df, mask, ff = get_calibration_arrays(identity.camera_id)
+            if not nc.dark_frame_subtraction:
+                df = None
+            if not nc.flat_field_correction:
+                ff = None
+            if df is not None or ff is not None:
+                logger.info("Stream: calibration loaded for %s (dark=%s flat=%s, %d defects)",
+                            identity.camera_name, df is not None, ff is not None,
+                            int(mask.any(axis=2).sum()) if mask is not None else 0)
+            return df, mask, ff
+        except Exception:
+            logger.debug("Stream: could not load calibration", exc_info=True)
+            return None, None, None
+
     def _processing_loop(self) -> None:
         accumulator = RollingAccumulator(self.stream_config)
+        dark_frame, defect_mask, flat_field = self._load_calibration()
+        self._dark_frame_dirty = False
 
         while not self._stop_event.is_set() or not self.input_queue.empty():
+            if getattr(self, '_dark_frame_dirty', False):
+                dark_frame, defect_mask, flat_field = self._load_calibration()
+                self._dark_frame_dirty = False
             try:
                 frame = self.input_queue.get(timeout=0.5)
             except queue.Empty:
@@ -379,11 +413,15 @@ class _StreamContext:
                 # Pre-correction (defect removal + WB/gamma/levels)
                 if (stages.pre_correction and config.pre_correction is not None
                         and config.pre_correction.enabled):
-                    pc = pre_correct_image(current, config.pre_correction)
+                    pc = pre_correct_image(
+                        current, config.pre_correction,
+                        dark_frame, defect_mask, flat_field,
+                    )
                     current = pc.image
                     if pc.noise_result:
                         self.stats.noise_defects_found = pc.noise_result.defects_found
                         self.stats.noise_defects_corrected = pc.noise_result.defects_corrected
+                        self.stats.dark_frame_applied = pc.noise_result.dark_frame_applied
 
                 # Rolling accumulation
                 if stages.accumulation:

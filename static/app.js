@@ -483,47 +483,81 @@ async function loadNoiseProfileStatus() {
   }
 }
 
-$('calibDarkBtn')?.addEventListener('click', async () => {
-  const btn = $('calibDarkBtn');
+// --- Dark frame calibration dialog workflow ---
+
+function showCalibDialog() {
+  $('calibDialog').style.display = '';
+  $('calibMessage').textContent = 'Close the lens cap tightly, then click Continue.';
+  $('calibProgress').style.display = 'none';
+  $('calibResult').style.display = 'none';
+  $('calibResult').className = '';
+  $('calibContinueBtn').disabled = false;
+  $('calibContinueBtn').textContent = 'Continue';
+  $('calibActions').style.display = '';
+}
+
+function hideCalibDialog() {
+  $('calibDialog').style.display = 'none';
+}
+
+$('calibDarkBtn')?.addEventListener('click', showCalibDialog);
+$('calibCancelBtn')?.addEventListener('click', hideCalibDialog);
+
+$('calibContinueBtn')?.addEventListener('click', async () => {
+  const btn = $('calibContinueBtn');
   btn.disabled = true;
   btn.textContent = 'Calibrating...';
-  setStatus('Dark calibration', 'Close lens cap!');
+  $('calibMessage').textContent = 'Resetting camera parameters, capturing dark frames...';
+  $('calibProgress').style.display = '';
+  $('calibProgressFill').style.width = '30%';
+  $('calibStatus').textContent = 'Resetting camera to defaults...';
+  setStatus('Calibrating', 'Dark frame capture in progress');
+
   try {
+    $('calibProgressFill').style.width = '50%';
+    $('calibStatus').textContent = 'Capturing 32 frames...';
+
     const r = await fetchJson('/api/noise/calibrate/dark', {
       method: 'POST',
       body: JSON.stringify({ camera_index: Number(cameraIndex.value || 0), frame_count: 32 }),
     });
-    setStatus('Dark done', `${r.hot_pixels_found} hot pixels, mean=${r.mean_dark_level.toFixed(4)}`);
+
+    $('calibProgressFill').style.width = '100%';
+    $('calibStatus').textContent = 'Done!';
+    $('calibResult').style.display = '';
+    $('calibResult').className = 'success';
+    $('calibResult').textContent = `${r.hot_pixels_found} hot pixels found, mean dark level: ${r.mean_dark_level.toFixed(4)}`;
+    $('calibMessage').textContent = 'Calibration complete. Camera settings restored.';
+    btn.textContent = 'Done';
+
+    setStatus('Calibrated', `${r.hot_pixels_found} hot pixels`);
     appendLog(`Dark frame calibration: ${r.hot_pixels_found} hot pixels found`);
+
+    // Auto-enable noise detection with dark frame subtraction
+    const noiseEnabled = $('noiseEnabled');
+    const darkFrame = $('noiseDarkFrame');
+    if (noiseEnabled && !noiseEnabled.checked) {
+      noiseEnabled.checked = true;
+      _patchField('noiseEnabled', true);
+    }
+    if (darkFrame && !darkFrame.checked) {
+      darkFrame.checked = true;
+      _patchField('noiseDarkFrame', true);
+    }
+    pushStreamConfig();
+
     loadNoiseProfileStatus();
+
+    setTimeout(hideCalibDialog, 2000);
   } catch (e) {
+    $('calibResult').style.display = '';
+    $('calibResult').className = 'error';
+    $('calibResult').textContent = `Error: ${e.message}`;
+    $('calibMessage').textContent = 'Calibration failed. Camera settings restored.';
+    btn.disabled = false;
+    btn.textContent = 'Retry';
     setStatus('Calibration failed', e.message);
     appendLog(`Dark calibration error: ${e.message}`);
-  } finally {
-    btn.disabled = false;
-    btn.textContent = 'Calibrate Dark';
-  }
-});
-
-$('calibFlatBtn')?.addEventListener('click', async () => {
-  const btn = $('calibFlatBtn');
-  btn.disabled = true;
-  btn.textContent = 'Calibrating...';
-  setStatus('Flat calibration', 'Point at uniform light');
-  try {
-    const r = await fetchJson('/api/noise/calibrate/flat', {
-      method: 'POST',
-      body: JSON.stringify({ camera_index: Number(cameraIndex.value || 0), frame_count: 32 }),
-    });
-    setStatus('Flat done', `${r.gain_defects_found} gain defects, CV=${r.coefficient_of_variation.toFixed(3)}`);
-    appendLog(`Flat-field calibration: ${r.gain_defects_found} gain defects`);
-    loadNoiseProfileStatus();
-  } catch (e) {
-    setStatus('Calibration failed', e.message);
-    appendLog(`Flat calibration error: ${e.message}`);
-  } finally {
-    btn.disabled = false;
-    btn.textContent = 'Calibrate Flat';
   }
 });
 
@@ -581,11 +615,17 @@ function buildUpscaleConfig(methodOverride = null) {
 
 function buildNoiseDetectionConfig() {
   if (!$('noiseEnabled')?.checked) return null;
-  return {
+  const hot = Number($('noiseHotThreshold')?.value || 5);
+  const config = {
     enabled: true,
-    adaptive_window_size: Number($('noiseWindowSize')?.value || 3),
-    hot_threshold: Number($('noiseHotThreshold')?.value || 10),
+    adaptive_window_size: Number($('noiseWindowSize')?.value || 5),
+    hot_threshold: hot,
+    dead_threshold: hot,
   };
+  if ($('noiseBanding')?.checked) config.banding_correction = true;
+  if ($('noiseDarkFrame')?.checked) config.dark_frame_subtraction = true;
+  if ($('noiseFlatField')?.checked) config.flat_field_correction = true;
+  return config;
 }
 
 function buildPreCorrectionConfig() {
@@ -959,13 +999,16 @@ async function pollFps() {
     if (s.active) {
       let info = `${s.actual_fps.toFixed(1)} fps | #${s.frame_number}`;
       if (s.noise_active) {
-        info += ` | noise: ${s.noise_defects_corrected}/${s.noise_defects_found} px`;
+        info += ` | noise: ${s.noise_defects_corrected} px`;
+        if (s.dark_frame_applied) info += ' | DF';
       }
       $('processedFps').textContent = info;
       // Update noise info panel
       const noiseInfo = $('noiseProfileInfo');
       if (noiseInfo && s.noise_active) {
-        noiseInfo.textContent = `Active — ${s.noise_defects_found} defects found, ${s.noise_defects_corrected} corrected`;
+        let status = `Active — ${s.noise_defects_found} defects`;
+        if (s.dark_frame_applied) status += ' + dark frame';
+        noiseInfo.textContent = status;
       }
     }
   } catch {}
@@ -1031,10 +1074,14 @@ async function compareModes() {
   resultSummary.textContent = `Compare: ${result.report.input_description}`;
 }
 
-// --- Persist settings ---
+// --- UI state — server is the single source of truth ---
+//
+// Bootstrap: GET /api/ui/state → apply to form
+// On change/input: PATCH /api/ui/state with the single changed field
+// Every 3s: GET — if revision changed since last apply (i.e., someone else
+// wrote it), apply diff to form. No localStorage. Single client.
 
-const _STORAGE_KEY = 'webcamUpscale_settings';
-const _PERSISTED_IDS = [
+const _STATE_FIELDS = [
   'sourceType', 'cameraIndex', 'cameraResolution', 'streamUrl', 'maxFrames', 'fpsLimit', 'timeoutSec',
   'pipelineType', 'mode', 'motionMethod', 'motionThreshold', 'staticPixelThreshold', 'minOverlapRatio',
   'accumulationStrategy', 'noiseEstimation', 'subpixelFusion', 'scaleFactor', 'upscaleMethod',
@@ -1043,53 +1090,129 @@ const _PERSISTED_IDS = [
   'streamWindow', 'streamTargetFps', 'exposureComp', 'aiStrength',
   'noiseWindowSize', 'noiseHotThreshold',
 ];
-const _PERSISTED_CHECKBOXES = [
+const _STATE_CHECKBOXES = [
   'allowShaderFallback', 'preCorrectEnabled', 'preCorrectGamma',
   'preCorrectWB', 'preCorrectLevels', 'motionEnabled', 'accumulationEnabled', 'upscaleEnabled',
   'fftFilterEnabled', 'aiCorrectionEnabled', 'streamEnabled',
-  'noiseEnabled',
+  'noiseEnabled', 'noiseDarkFrame', 'noiseBanding', 'noiseFlatField',
 ];
+// Compatibility aliases for code that still references the old names
+const _PERSISTED_IDS = _STATE_FIELDS;
+const _PERSISTED_CHECKBOXES = _STATE_CHECKBOXES;
 
-function saveSettings() {
-  const data = {};
-  _PERSISTED_IDS.forEach((id) => { const el = $(id); if (el) data[id] = el.value; });
-  _PERSISTED_CHECKBOXES.forEach((id) => { const el = $(id); if (el) data[id] = el.checked; });
-  if (_rawStreamUrl) data._rawStreamUrl = _rawStreamUrl;
-  try { localStorage.setItem(_STORAGE_KEY, JSON.stringify(data)); } catch {}
+let _stateRevision = 0;
+let _applyingRemote = false;
+
+function _applyFields(fields) {
+  _applyingRemote = true;
+  try {
+    _STATE_FIELDS.forEach((id) => {
+      if (!(id in fields)) return;
+      const el = $(id);
+      if (!el) return;
+      const newVal = String(fields[id] ?? '');
+      if (el.tagName === 'SELECT') {
+        const opt = el.querySelector(`option[value="${CSS.escape(newVal)}"]`);
+        if (!opt) return;
+      }
+      if (el.value !== newVal) {
+        el.value = newVal;
+        el.dispatchEvent(new Event('input', { bubbles: true }));
+        el.dispatchEvent(new Event('change', { bubbles: true }));
+      }
+    });
+    _STATE_CHECKBOXES.forEach((id) => {
+      if (!(id in fields)) return;
+      const el = $(id);
+      if (!el) return;
+      const newVal = Boolean(fields[id]);
+      if (el.checked !== newVal) {
+        el.checked = newVal;
+        el.dispatchEvent(new Event('change', { bubbles: true }));
+      }
+    });
+  } finally {
+    _applyingRemote = false;
+  }
 }
 
-function restoreSettings() {
-  let data;
-  try { data = JSON.parse(localStorage.getItem(_STORAGE_KEY)); } catch {}
-  if (!data) return;
-  _PERSISTED_IDS.forEach((id) => {
-    const el = $(id);
-    if (el && data[id] !== undefined) {
-      const opt = el.querySelector(`option[value="${CSS.escape(data[id])}"]`);
-      if (el.tagName === 'SELECT' && !opt) return;
-      el.value = data[id];
+// Debounced per-field PATCH — coalesces a burst of input events (slider
+// drag, fast typing) into a single PATCH carrying the final value(s).
+const _patchPending = {};
+let _patchTimer = null;
+function _patchField(id, value) {
+  if (_applyingRemote) return;
+  _patchPending[id] = value;
+  clearTimeout(_patchTimer);
+  _patchTimer = setTimeout(async () => {
+    const body = { ..._patchPending };
+    for (const k of Object.keys(_patchPending)) delete _patchPending[k];
+    try {
+      const r = await fetch('/api/ui/state', {
+        method: 'PATCH',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(body),
+      });
+      if (r.ok) {
+        const data = await r.json();
+        _stateRevision = data.revision;
+      }
+    } catch (_) { /* offline ok */ }
+  }, 250);
+}
+
+async function initUIState() {
+  try {
+    const r = await fetch('/api/ui/state');
+    if (!r.ok) return;
+    const data = await r.json();
+    _stateRevision = data.revision;
+    if (data.fields && Object.keys(data.fields).length > 0) {
+      _applyFields(data.fields);
+    } else {
+      // First run — seed server with current HTML defaults
+      const fields = {};
+      _STATE_FIELDS.forEach((id) => { const el = $(id); if (el) fields[id] = el.value; });
+      _STATE_CHECKBOXES.forEach((id) => { const el = $(id); if (el) fields[id] = el.checked; });
+      const r2 = await fetch('/api/ui/state', {
+        method: 'PATCH',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(fields),
+      });
+      if (r2.ok) { const d2 = await r2.json(); _stateRevision = d2.revision; }
     }
-  });
-  _PERSISTED_CHECKBOXES.forEach((id) => {
-    const el = $(id);
-    if (el && data[id] !== undefined) el.checked = data[id];
-  });
-  if (data._rawStreamUrl) _rawStreamUrl = data._rawStreamUrl;
+  } catch (_) { /* offline ok */ }
 }
 
-let _saveDebounce = null;
-function scheduleSave() {
-  clearTimeout(_saveDebounce);
-  _saveDebounce = setTimeout(saveSettings, 300);
+async function _pollUIState() {
+  try {
+    const r = await fetch('/api/ui/state');
+    if (!r.ok) return;
+    const data = await r.json();
+    if (data.revision > _stateRevision) {
+      _applyFields(data.fields || {});
+      _stateRevision = data.revision;
+    }
+  } catch (_) { /* offline ok */ }
 }
 
-document.addEventListener('change', () => { scheduleSave(); pushStreamConfig(); });
+document.addEventListener('change', (e) => {
+  pushStreamConfig();
+  const el = e.target;
+  if (!el || !el.id || _applyingRemote) return;
+  if (_STATE_CHECKBOXES.includes(el.id)) _patchField(el.id, el.checked);
+  else if (_STATE_FIELDS.includes(el.id)) _patchField(el.id, el.value);
+});
 document.addEventListener('input', (e) => {
-  if (e.target && (_PERSISTED_IDS.includes(e.target.id) || _PERSISTED_CHECKBOXES.includes(e.target.id))) {
-    scheduleSave();
+  const el = e.target;
+  if (!el || !el.id) return;
+  if (_STATE_FIELDS.includes(el.id) || _STATE_CHECKBOXES.includes(el.id)) {
     pushStreamConfig();
+    if (!_applyingRemote && _STATE_FIELDS.includes(el.id)) _patchField(el.id, el.value);
   }
 });
+
+// (Bootstrap is wired into the main loadSources() chain below.)
 
 // --- Init ---
 
@@ -1180,7 +1303,8 @@ $('runButton').addEventListener('click', () => {
 $('compareButton').addEventListener('click', () => compareModes().catch((e) => setStatus('Failed', e.message)));
 
 loadSources().then(async () => {
-  restoreSettings();
+  await initUIState();
+  setInterval(_pollUIState, 3000);
   updateSourceFields();
   updateModeConstraints();
   updatePipelineTypeUI();
@@ -1196,6 +1320,7 @@ loadSources().then(async () => {
       setStatus('Processing', `${s.actual_fps.toFixed(1)} fps`);
       _fpsPollTimer = setInterval(pollFps, 2000);
       if (sourceType.value === 'CAMERA') loadCameraCapabilities();
+      _startHistogramPolling();
       return;
     }
   } catch {}

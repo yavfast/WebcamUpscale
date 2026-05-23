@@ -9,7 +9,7 @@ only lists what is active and what has recently completed.
 | Task | Phase | Status | Contributors | Updated |
 |------|-------|--------|--------------|---------|
 | [task_C_CAM_v2](tasks/task_C_CAM_v2.md) — Histogram-Based Adaptive Camera Optimization | propagate | done | claude-session | 2026-05-23 |
-| [task_C_SND](tasks/task_C_SND.md) — Sensor Noise Detection & Removal | implement | in-progress | claude-session | 2026-05-23 |
+| [task_C_SND](tasks/task_C_SND.md) — Sensor Noise Detection & Removal | propagate | in-progress | claude-session, claude-fix-noise | 2026-05-23 |
 | [task_C_PO](tasks/task_C_PO.md) — Pipeline Processing Optimization | implement | in-progress | claude-session | 2026-05-21 |
 
 ## Recently Completed

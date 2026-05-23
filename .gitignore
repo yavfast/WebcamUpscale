@@ -5,3 +5,4 @@ __pycache__/
 output/
 models/
 *.egg-info/
+.ui_state.json

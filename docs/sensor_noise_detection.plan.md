@@ -45,14 +45,14 @@
 
 - [x] Phase 1 — Data models & enums
 - [x] Phase 2 — Camera identification
-- [x] Phase 3 — Noise detection & correction core (simplified: median compare+replace, ~12ms/frame)
-- [ ] Phase 4 — Calibration procedures (code exists, not wired into detect_and_correct_noise)
+- [x] Phase 3 — Noise detection & correction core (vectorized MAD-adaptive hot/dead detection per SP_SND_02_02; ~12ms/frame)
+- [x] Phase 4 — Calibration procedures (dark frame + flat-field + defect-mask wired into detect_and_correct_noise)
 - [x] Phase 5 — Profile storage (load/save/list/delete)
 - [ ] Phase 6 — Temporal profiling (code exists, not wired)
 - [x] Phase 7 — Integration with Pre-Corrector & Pipeline
 - [x] Phase 8 — API endpoints + graceful shutdown
-- [x] Phase 9 — Frontend UI panel (Defect Removal in Pre-Correction)
-- [ ] Phase 10 — Wire calibration into detection (dark frame subtraction, flat-field, banding)
+- [x] Phase 9 — Frontend UI panel (Defect Removal in Pre-Correction; banding + flat-field toggles)
+- [x] Phase 10 — Wire calibration into detection (dark frame subtraction, flat-field, row/col banding)
 - [backlog] Phase 11 — FITS export
 
 ## Phases

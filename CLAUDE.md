@@ -59,7 +59,7 @@ Camera/File → [1]CameraConfig → [2]PreCorrection → [3]MotionAnalysis → [
 | Stage | Module | Key algorithms |
 |-------|--------|---------------|
 | [1] Camera Config | `capture.py` | V4L2 adaptive: histogram-based coupled pairs (brightness+contrast, saturation+gamma) |
-| [2] Pre-Correction | `pre_correction.py`, `noise_detection.py` | Sensor defect removal (median compare+replace, ~12ms), gamma correction, white balance, auto-levels, exposure compensation |
+| [2] Pre-Correction | `pre_correction.py`, `noise_detection.py` | Sensor defect removal: MAD-relative adaptive hot/dead detection (vectorized via cv2.medianBlur on |x − local_median|), dark frame subtraction, flat-field normalization, row/column banding correction (~12 ms); plus gamma correction, white balance, auto-levels, exposure compensation |
 | [3] Motion Analysis | `motion.py` | Tri-state classification: STATIC / SHIFTED (phase correlation + overlap ROI) / LOCAL_MOTION (static pixel mask) |
 | [4] Accumulation | `accumulation.py` | Mean, median, weighted, subpixel fusion (5 strategies: Mean/Median/Geometric/MaxOfMin/IBP) |
 | [5] DeBlur | `restoration.py` | Wiener, Richardson-Lucy, blind deconvolution, neural stubs; PSF estimation (FFT/Gaussian/Disk/Blind) |
@@ -80,7 +80,8 @@ Key endpoint groups:
 - `/api/stream/start`, `/api/stream/stop`, `/api/stream/update`, `/api/stream/frame`, `/api/stream/mjpeg` — video stream mode
 - `/api/camera/frame`, `/api/camera/mjpeg`, `/api/camera/capabilities`, `/api/camera/configure`, `/api/camera/auto-tune` — camera management
 - `/api/noise/identify`, `/api/noise/calibrate/*`, `/api/noise/profiles/*` — sensor noise calibration & profiles
-- `/api/shutdown` — graceful server shutdown (releases cameras, then SIGINT)
+- `/api/ui/state` — GET full UI form state, PATCH partial update. Server is the single source of truth; state persisted to `.ui_state.json` in project root (gitignored). UI bootstraps from server, sends PATCH on field change (debounced 250 ms), polls every 3 s for external edits.
+- `/api/shutdown` — graceful server shutdown. Releases cameras in a daemon thread, sends SIGINT to itself, then `os._exit(0)` after 3 s as hard-exit fallback if cv2 is wedged inside `cap.read()`.
 - `/api/sources`, `/api/models`, `/api/logs` — discovery and diagnostics
 
 ### Camera Subsystem
@@ -95,6 +96,10 @@ Key endpoint groups:
 - `RollingAccumulator` — chroma-aware denoising: RGB→YCrCb, luma accumulated with α, chroma with α×0.25 (4× stronger smoothing)
 - Strategies: EMA, rolling mean, rolling weighted, rolling subpixel (2× SR output)
 - Hot-updatable config: stages/params change mid-stream without restart
+
+### UI State Sync
+
+`api.py` keeps the canonical UI form state in-memory (mirrored to `.ui_state.json` in project root). `static/app.js` is a thin client: on bootstrap it does `GET /api/ui/state` and applies the snapshot to the form; on every change/input it sends a debounced (250 ms) `PATCH /api/ui/state` with just the changed field(s); every 3 s it polls and re-applies if the revision advanced from another writer (e.g. an external agent like Claude). No browser localStorage. Single-client model — no session id. Useful for letting an external agent read or modify the running form state via `curl -X PATCH /api/ui/state -d '{"noiseBanding": true}'`.
 
 ### Models & Config
 
@@ -118,5 +123,5 @@ Key endpoint groups:
 - Neural upscale/deblur paths are compatibility wrappers (stubs) — validate model presence, apply deterministic enhancement without ML runtimes.
 - Test fixtures in `conftest.py` create synthetic 64×64 RGB frames with subpixel shifts and noise.
 - `output/` contains run results keyed by UUID; `test/data/` holds test images; `models/` holds pretrained weights (gitignored).
-- `noise_detection.py` — sensor defect removal (median compare+replace per channel, cv2.medianBlur), camera identification (sysfs/USB), calibration procedures (dark frame, flat-field — not yet wired to main detection). `noise_profiles.py` — profile persistence (.npy + JSON).
+- `noise_detection.py` — sensor noise compensation pipeline (`detect_and_correct_noise`): dark frame subtraction → known-defect replacement → MAD-relative adaptive hot/dead detection (vectorized) → flat-field normalization → row/column banding correction. Camera identification (sysfs serial → USB vendor+product+bus_path → fingerprint). Calibration procedures (`calibrate_dark_frame`, `calibrate_flat_field`, `update_temporal_profile`). `noise_profiles.py` — profile persistence (.npy + JSON), `get_calibration_arrays(camera_id) → (dark, mask, flat)` is the unified loader used by `pipeline.py` and `streaming.py`.
 - Spec document IDs (e.g., `[SP_WUS_01_14]`, `[C_CAM_04_01]`) are used as traceability markers in code comments.

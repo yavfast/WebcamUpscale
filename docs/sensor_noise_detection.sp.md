@@ -1081,3 +1081,4 @@ State diagram:
 |------|--------|
 | 2026-05-22 | Initial version — 12 data structures, 11 contracts, per-camera calibration, 5 noise correction methods, .badpixels export |
 | 2026-05-22 | v1.1 — Review fixes: CameraIdSource promoted to standalone enum (SP_SND_01_03a). NoiseDetectionResult counting semantics clarified (defects_found = unique positions, per_channel_defects counts per channel independently). Extension of SP_WUS PreCorrectionConfig/Result formally documented |
+| 2026-05-23 | Implementation alignment — code restored to SP_SND_02_02 (MAD-relative adaptive detection via cv2.medianBlur on |x − med|; vectorized hot+dead per channel). Row/column banding correction and flat-field normalization wired into `detect_and_correct_noise` and `pre_correct_image(flat_field=...)`. Helper `get_calibration_arrays()` returns `(dark, mask, flat)` for pipeline/streaming. No spec changes — clarification only |

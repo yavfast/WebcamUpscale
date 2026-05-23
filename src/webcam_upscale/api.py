@@ -5,6 +5,7 @@ import atexit
 import collections
 import json
 import logging
+import os
 import re
 import threading
 import time
@@ -81,6 +82,66 @@ class AutoTuneRequest(BaseModel):
     enabled: bool | None = None
     brightness: bool | None = None
     saturation: bool | None = None
+
+
+class NoiseCalibrateRequest(BaseModel):
+    camera_index: int = 0
+    frame_count: int = Field(default=32, ge=16, le=256)
+    hot_threshold_dark: float = 0.03
+    gain_threshold: float = 0.15
+    camera_alias: str | None = None
+
+
+# Whitelist of UI form fields the server will accept via PATCH /api/ui/state.
+# Keeps `.ui_state.json` from growing unbounded when a buggy or malicious
+# client posts unknown keys. Mirrors `_STATE_FIELDS` + `_STATE_CHECKBOXES`
+# in `static/app.js`.
+_UI_STATE_KEYS: frozenset[str] = frozenset({
+    "sourceType", "cameraIndex", "cameraResolution", "streamUrl", "maxFrames",
+    "fpsLimit", "timeoutSec", "pipelineType", "mode", "motionMethod",
+    "motionThreshold", "staticPixelThreshold", "minOverlapRatio",
+    "accumulationStrategy", "noiseEstimation", "subpixelFusion", "scaleFactor",
+    "upscaleMethod", "shaderRuntime", "upscaleModelPath", "deblurMethod",
+    "fftEnhance", "deblurModelPath", "fftFilterMethod", "fftBoostFactor",
+    "aiModelType", "streamStrategy", "streamAlpha", "streamWindow",
+    "streamTargetFps", "exposureComp", "aiStrength", "noiseWindowSize",
+    "noiseHotThreshold",
+    "allowShaderFallback", "preCorrectEnabled", "preCorrectGamma",
+    "preCorrectWB", "preCorrectLevels", "motionEnabled", "accumulationEnabled",
+    "upscaleEnabled", "fftFilterEnabled", "aiCorrectionEnabled", "streamEnabled",
+    "noiseEnabled", "noiseDarkFrame", "noiseBanding", "noiseFlatField",
+})
+
+
+def _ui_state_path() -> Path:
+    return _project_root_from_api() / ".ui_state.json"
+
+
+def _load_ui_state_from_disk() -> dict[str, Any]:
+    p = _ui_state_path()
+    if not p.exists():
+        return {"revision": 0, "fields": {}}
+    try:
+        data = json.loads(p.read_text())
+        return {"revision": int(data.get("revision", 0)), "fields": dict(data.get("fields", {}))}
+    except (json.JSONDecodeError, OSError):
+        return {"revision": 0, "fields": {}}
+
+
+def _save_ui_state_to_disk(state: dict[str, Any]) -> None:
+    """Atomic write: dump to a sibling temp file, then `os.replace` it into
+    place. Prevents truncated/empty `.ui_state.json` if the process exits
+    (e.g. shutdown's `os._exit(0)` fallback) mid-write."""
+    path = _ui_state_path()
+    tmp = path.with_suffix(path.suffix + ".tmp")
+    try:
+        tmp.write_text(json.dumps(state, indent=2, default=json_default))
+        os.replace(tmp, path)
+    except OSError:
+        try:
+            tmp.unlink(missing_ok=True)
+        except OSError:
+            pass
 
 
 def _project_root_from_api() -> Path:
@@ -303,15 +364,41 @@ def create_app(project_root: Path | None = None, output_root: Path | None = None
     @app.on_event("shutdown")
     def _shutdown_cameras() -> None:
         _logger.info("Shutting down — releasing all cameras")
-        cam_pool.stop_all()
+        try:
+            cam_pool.stop_all()
+        except Exception:
+            _logger.exception("cam_pool.stop_all failed")
 
     @app.post("/api/shutdown")
     async def shutdown_server() -> dict[str, str]:
-        """Graceful server shutdown: release cameras, stop streams, exit."""
-        import os, signal
+        """Graceful server shutdown: release cameras, stop streams, exit.
+
+        Uses a hard-exit fallback: if the SIGINT path stalls (e.g. cv2 stuck
+        inside `cap.read()` on a wedged USB device), `os._exit(0)` fires
+        after 3 seconds so the V4L2 device file descriptor is released by
+        the kernel and the next server start can open the camera.
+        """
+        import os
+        import signal
+        import threading
         _logger.info("Shutdown requested via API")
-        cam_pool.stop_all()
-        asyncio.get_running_loop().call_later(0.5, os.kill, os.getpid(), signal.SIGINT)
+
+        def _stop_cameras_async() -> None:
+            try:
+                cam_pool.stop_all()
+            except Exception:
+                _logger.exception("cam_pool.stop_all failed")
+
+        # Release cameras in a daemon thread so a stuck cv2.read() can't
+        # block the shutdown chain itself.
+        threading.Thread(target=_stop_cameras_async, daemon=True).start()
+
+        loop = asyncio.get_running_loop()
+        # 0.5 s: polite SIGINT — lets uvicorn drain in-flight requests.
+        loop.call_later(0.5, os.kill, os.getpid(), signal.SIGINT)
+        # 3.0 s: hard-exit fallback. Daemon threads die with the process,
+        # the V4L2 fd is released by the kernel.
+        threading.Timer(3.0, lambda: os._exit(0)).start()
         return {"status": "shutting_down"}
 
     @app.get("/api/camera/frame")
@@ -425,13 +512,6 @@ def create_app(project_root: Path | None = None, output_root: Path | None = None
 
     # --- Noise detection & calibration endpoints [SP_SND_02] ---
 
-    class NoiseCalibrateRequest(BaseModel):
-        camera_index: int = 0
-        frame_count: int = Field(default=32, ge=16, le=256)
-        hot_threshold_dark: float = 0.03
-        gain_threshold: float = 0.15
-        camera_alias: str | None = None
-
     @app.get("/api/noise/identify")
     async def noise_identify(camera_index: int = 0) -> dict[str, Any]:
         from .noise_detection import identify_camera
@@ -446,6 +526,7 @@ def create_app(project_root: Path | None = None, output_root: Path | None = None
 
     @app.post("/api/noise/calibrate/dark")
     async def noise_calibrate_dark(request: NoiseCalibrateRequest) -> dict[str, Any]:
+        from .capture import CAMERA_CONTROL_MAP, _query_v4l2_controls, COMMON_CONTROL_RANGES
         from .noise_detection import calibrate_dark_frame, identify_camera
         from .noise_profiles import save_profile, load_profile
         from .models import CalibrationProfile, CalibrationRequest, Frame
@@ -455,25 +536,62 @@ def create_app(project_root: Path | None = None, output_root: Path | None = None
             source = FrameSourceConfig(type=FrameSourceType.CAMERA, camera_index=request.camera_index)
             identity = identify_camera(source, request.camera_alias)
             svc = cam_pool.get(request.camera_index)
-            rgbs = svc.grab_frames_rgb(request.frame_count)
-            if not rgbs or len(rgbs) < request.frame_count:
-                raise WebcamUpscaleError("INSUFFICIENT_FRAMES", f"Captured {len(rgbs) if rgbs else 0} frames, need {request.frame_count}")
-            frames = [Frame.from_array(rgb, i * 0.033, f"camera:{request.camera_index}") for i, rgb in enumerate(rgbs)]
-            cal_req = CalibrationRequest(
-                calibration_type="DARK_FRAME",
-                frame_count=request.frame_count,
-                hot_threshold_dark=request.hot_threshold_dark,
-            )
-            dark_data = calibrate_dark_frame(frames, cal_req)
-            from .utils import utc_now_iso
-            existing = load_profile(identity.camera_id)
-            if existing:
-                existing.dark_frame = dark_data
-                save_profile(existing)
-            else:
-                now = utc_now_iso()
-                profile = CalibrationProfile(camera_id=identity, dark_frame=dark_data, created=now, updated=now)
-                save_profile(profile)
+
+            # Save current camera settings and autotune state
+            saved_settings: dict[str, int] = {}
+            v4l2 = _query_v4l2_controls(f"/dev/video{request.camera_index}")
+            for name, prop_id in CAMERA_CONTROL_MAP.items():
+                if prop_id is None:
+                    continue
+                value = svc.get_property(prop_id)
+                if value != -1:
+                    saved_settings[name] = int(round(value))
+            was_brightness = svc.autotune_brightness
+            was_saturation = svc.autotune_saturation
+            _logger.info("Calibration: saved %d settings, autotune=%s/%s", len(saved_settings), was_brightness, was_saturation)
+
+            # Pause autotune and reset to defaults
+            svc.set_autotune(enabled=False)
+            for name, prop_id in CAMERA_CONTROL_MAP.items():
+                if prop_id is None:
+                    continue
+                if name in v4l2:
+                    _, _, _, default = v4l2[name]
+                    svc.set_property(prop_id, default)
+                elif name in COMMON_CONTROL_RANGES:
+                    mn, mx, step = COMMON_CONTROL_RANGES[name]
+                    svc.set_property(prop_id, mn)
+            time.sleep(0.5)
+
+            try:
+                rgbs = svc.grab_frames_rgb(request.frame_count)
+                if not rgbs or len(rgbs) < request.frame_count:
+                    raise WebcamUpscaleError("INSUFFICIENT_FRAMES", f"Captured {len(rgbs) if rgbs else 0} frames, need {request.frame_count}")
+                frames = [Frame.from_array(rgb, i * 0.033, f"camera:{request.camera_index}") for i, rgb in enumerate(rgbs)]
+                cal_req = CalibrationRequest(
+                    calibration_type="DARK_FRAME",
+                    frame_count=request.frame_count,
+                    hot_threshold_dark=request.hot_threshold_dark,
+                )
+                dark_data = calibrate_dark_frame(frames, cal_req)
+                from .utils import utc_now_iso
+                existing = load_profile(identity.camera_id)
+                if existing:
+                    existing.dark_frame = dark_data
+                    save_profile(existing)
+                else:
+                    now = utc_now_iso()
+                    profile = CalibrationProfile(camera_id=identity, dark_frame=dark_data, created=now, updated=now)
+                    save_profile(profile)
+            finally:
+                # Restore camera settings
+                for name, value in saved_settings.items():
+                    prop_id = CAMERA_CONTROL_MAP.get(name)
+                    if prop_id is not None:
+                        svc.set_property(prop_id, value)
+                svc.set_autotune(brightness=was_brightness, saturation=was_saturation)
+                _logger.info("Calibration: restored settings and autotune")
+
             return {
                 "camera_id": identity.camera_id,
                 "camera_name": identity.camera_name,
@@ -852,6 +970,7 @@ def create_app(project_root: Path | None = None, output_root: Path | None = None
                 "noise_active": active,
                 "noise_defects_found": ctx.stats.noise_defects_found,
                 "noise_defects_corrected": ctx.stats.noise_defects_corrected,
+                "dark_frame_applied": ctx.stats.dark_frame_applied,
             }
 
         try:
@@ -859,6 +978,31 @@ def create_app(project_root: Path | None = None, output_root: Path | None = None
             return {"active": True, "stream_id": sid, "frame_number": frame_num, "actual_fps": fps, **_noise_info()}
         except WebcamUpscaleError:
             return {"active": True, "stream_id": sid, "frame_number": 0, "actual_fps": 0.0, **_noise_info()}
+
+    # ------------------------------------------------------------------
+    # UI state — server is the single source of truth for the form.
+    # GET returns the full state + revision; PATCH applies a partial update.
+    # State is persisted to `.ui_state.json` in the project root so it
+    # survives restarts. Single-client model — no session id.
+    # ------------------------------------------------------------------
+    ui_state_lock = threading.Lock()
+    ui_state = _load_ui_state_from_disk()
+
+    @app.get("/api/ui/state")
+    async def ui_state_get() -> dict[str, Any]:
+        with ui_state_lock:
+            return {"revision": ui_state["revision"], "fields": dict(ui_state["fields"])}
+
+    @app.patch("/api/ui/state")
+    async def ui_state_patch(patch: dict[str, Any]) -> dict[str, Any]:
+        accepted = {k: v for k, v in patch.items() if k in _UI_STATE_KEYS}
+        with ui_state_lock:
+            if not accepted:
+                return {"revision": ui_state["revision"], "fields": dict(ui_state["fields"])}
+            ui_state["fields"].update(accepted)
+            ui_state["revision"] += 1
+            _save_ui_state_to_disk(ui_state)
+            return {"revision": ui_state["revision"], "fields": dict(ui_state["fields"])}
 
     return app
 

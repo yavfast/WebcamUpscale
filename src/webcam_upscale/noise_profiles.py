@@ -381,6 +381,35 @@ def export_defect_list(defect_map: DefectMap, fmt: str = "BADPIXELS") -> str:
 # [SP_SND_02_11] Defect statistics
 # ---------------------------------------------------------------------------
 
+def get_dark_frame(camera_id: str, profile_path: str | None = None) -> tuple[np.ndarray | None, np.ndarray | None]:
+    """Load dark frame and hot pixel mask from a saved profile.
+
+    Returns (dark_frame, hot_mask) — either may be None.
+    """
+    profile = load_profile(camera_id, profile_path)
+    if profile is None or profile.dark_frame is None:
+        return None, None
+    hot_mask = profile.dark_frame.hot_pixels.mask if profile.dark_frame.hot_pixels else None
+    return profile.dark_frame.dark_frame, hot_mask
+
+
+def get_calibration_arrays(
+    camera_id: str,
+    profile_path: str | None = None,
+) -> tuple[np.ndarray | None, np.ndarray | None, np.ndarray | None]:
+    """Load (dark_frame, combined_defect_mask, flat_field) from saved profile.
+
+    Combined defect mask unions all defect sources. Any element may be None.
+    """
+    profile = load_profile(camera_id, profile_path)
+    if profile is None:
+        return None, None, None
+    dark = profile.dark_frame.dark_frame if profile.dark_frame else None
+    mask = profile.combined_defects.mask if profile.combined_defects else None
+    flat = profile.flat_field.flat_field if profile.flat_field else None
+    return dark, mask, flat
+
+
 def get_defect_statistics(profile: CalibrationProfile) -> DefectStatistics:
     """Compute defect statistics from a calibration profile."""
     per_channel: dict[str, int] = {}

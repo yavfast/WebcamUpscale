@@ -325,6 +325,31 @@ output { display: inline-block; min-width: 2.5em; text-align: right; color: var(
 .noise-section summary { cursor: pointer; }
 .badge { background: var(--accent); color: var(--bg); font-size: 0.7em; padding: 1px 5px; border-radius: 3px; font-weight: bold; vertical-align: middle; margin-left: 4px; }
 
+.calib-dialog {
+  position: fixed;
+  top: 0; left: 0; right: 0; bottom: 0;
+  background: rgba(0,0,0,0.7);
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  z-index: 100;
+}
+.calib-dialog-content {
+  background: var(--panel);
+  border: 1px solid var(--accent);
+  border-radius: 8px;
+  padding: 20px 28px;
+  max-width: 400px;
+  width: 90%;
+}
+.calib-dialog-content h4 { color: var(--accent); margin-bottom: 12px; }
+.calib-dialog-content p { margin-bottom: 14px; line-height: 1.5; }
+.calib-dialog-content .progress-bar { margin-bottom: 8px; }
+.calib-dialog-content .row2 { margin-top: 12px; }
+#calibResult { margin: 10px 0; font-size: 0.9em; }
+#calibResult.success { color: var(--accent); }
+#calibResult.error { color: #f66; }
+
 @media (max-width: 800px) {
   .workspace { grid-template-columns: 1fr; height: auto; overflow: auto; }
   .left-col { border-right: none; border-bottom: 1px solid var(--border); }

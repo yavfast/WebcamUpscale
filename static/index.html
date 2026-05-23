@@ -4,7 +4,7 @@
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
   <title>WebcamUpscale</title>
-  <link rel="stylesheet" href="/static/style.css?v=2" />
+  <link rel="stylesheet" href="/static/style.css?v=3" />
 </head>
 <body>
   <header class="toolbar">
@@ -79,12 +79,35 @@
           <label class="inline"><input id="noiseEnabled" type="checkbox" /><span>Remove Sensor Defects</span></label>
           <div class="row2">
             <label><span>Window</span>
-              <select id="noiseWindowSize"><option value="3" selected>3</option><option value="5">5</option></select>
+              <select id="noiseWindowSize"><option value="3">3</option><option value="5" selected>5</option></select>
             </label>
-            <label><span>Threshold</span><input id="noiseHotThreshold" type="range" min="10" max="200" step="1" value="80" /><output id="noiseThresholdVal">80</output></label>
+            <label><span>MAD threshold</span><input id="noiseHotThreshold" type="range" min="2" max="10" step="0.5" value="5" /><output id="noiseThresholdVal">5</output></label>
+          </div>
+          <label class="inline"><input id="noiseBanding" type="checkbox" /><span>Row/Column Banding Correction</span></label>
+          <label class="inline"><input id="noiseDarkFrame" type="checkbox" /><span>Dark Frame Subtraction</span></label>
+          <label class="inline"><input id="noiseFlatField" type="checkbox" /><span>Flat-Field Correction</span></label>
+          <div class="row2">
+            <button class="secondary small" id="calibDarkBtn" type="button">Calibrate Dark</button>
           </div>
           <div id="noiseProfileInfo" class="muted" style="font-size:0.8em"></div>
         </details>
+
+        <!-- Calibration dialog overlay -->
+        <div id="calibDialog" class="calib-dialog" style="display:none">
+          <div class="calib-dialog-content">
+            <h4>Dark Frame Calibration</h4>
+            <p id="calibMessage">Close the lens cap tightly, then click Continue.</p>
+            <div id="calibProgress" style="display:none">
+              <div class="progress-bar"><span id="calibProgressFill"></span></div>
+              <span class="muted" id="calibStatus">Capturing...</span>
+            </div>
+            <div id="calibResult" style="display:none"></div>
+            <div class="row2" id="calibActions">
+              <button id="calibContinueBtn" type="button">Continue</button>
+              <button class="secondary" id="calibCancelBtn" type="button">Cancel</button>
+            </div>
+          </div>
+        </div>
 
         <label class="inline"><input id="preCorrectGamma" type="checkbox" checked /><span>Auto Gamma</span></label>
         <label class="inline"><input id="preCorrectWB" type="checkbox" checked /><span>White Balance</span></label>
@@ -251,6 +274,6 @@
       </details>
     </section>
   </main>
-  <script type="module" src="/static/app.js?v=2"></script>
+  <script type="module" src="/static/app.js?v=3"></script>
 </body>
 </html>

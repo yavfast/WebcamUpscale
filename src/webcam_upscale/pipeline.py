@@ -172,12 +172,37 @@ def run_pipeline(
     current_image = to_float32(frames[0].pixels)
 
     # [2] Pre-correction (defect removal is first step inside pre_correct_image)
+    dark_frame = None
+    defect_mask = None
+    flat_field = None
+    nc = config.pre_correction.noise_detection if (stages.pre_correction and config.pre_correction is not None) else None
+    if (nc is not None
+            and (nc.dark_frame_subtraction or nc.flat_field_correction)
+            and config.source.type == FrameSourceType.CAMERA):
+        from .noise_detection import identify_camera
+        from .noise_profiles import get_calibration_arrays
+        try:
+            identity = identify_camera(config.source)
+            dark_frame, defect_mask, flat_field = get_calibration_arrays(identity.camera_id)
+            if not nc.dark_frame_subtraction:
+                dark_frame = None
+            if not nc.flat_field_correction:
+                flat_field = None
+            if dark_frame is not None or flat_field is not None:
+                logger.info("Calibration loaded for camera %s (dark=%s flat=%s)",
+                            identity.camera_name, dark_frame is not None, flat_field is not None)
+        except Exception:
+            logger.debug("Could not load calibration profile", exc_info=True)
+
     if stages.pre_correction and config.pre_correction is not None and config.pre_correction.enabled:
         _emit(progress_callback, "PRE_CORRECTING", "Applying software pre-correction")
         corrected_frames: list[Frame] = []
         last_pc: PreCorrectionResult | None = None
         for frame in frames:
-            last_pc = pre_correct_image(to_float32(frame.pixels), config.pre_correction)
+            last_pc = pre_correct_image(
+                to_float32(frame.pixels), config.pre_correction,
+                dark_frame, defect_mask, flat_field,
+            )
             corrected_frames.append(Frame.from_array(last_pc.image, frame.timestamp, frame.source_id))
         pre_correction_result = last_pc
         frames = corrected_frames

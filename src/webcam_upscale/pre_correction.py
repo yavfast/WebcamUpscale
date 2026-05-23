@@ -18,6 +18,9 @@ logger = logging.getLogger(__name__)
 def pre_correct_image(
     image: np.ndarray,
     config: PreCorrectionConfig,
+    dark_frame: np.ndarray | None = None,
+    defect_mask: np.ndarray | None = None,
+    flat_field: np.ndarray | None = None,
 ) -> PreCorrectionResult:
     """Apply software pre-correction: [defect removal] → WB → exposure → gamma → auto-levels."""
     start = time.perf_counter()
@@ -27,7 +30,9 @@ def pre_correct_image(
     # [0] Sensor defect removal — first step, before all other corrections
     noise_result = None
     if config.noise_detection is not None and config.noise_detection.enabled:
-        nr, _ = detect_and_correct_noise(result, config.noise_detection)
+        nr, _ = detect_and_correct_noise(
+            result, config.noise_detection, dark_frame, defect_mask, flat_field
+        )
         result = nr.image
         noise_result = nr
 

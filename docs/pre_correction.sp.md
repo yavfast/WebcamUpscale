@@ -61,6 +61,9 @@ Input:
 |-----------|------|----------|-------------|
 | image | ndarray[H, W, C] | yes | float32; значення ∈ [0.0, 1.0] |
 | config | PreCorrectionConfig | yes | enabled == true |
+| dark_frame | ndarray[H, W, C] or null | no | float32; той самий shape; пробрасується у DetectAndCorrectNoise [SP_SND_02_02] |
+| defect_mask | ndarray[H, W, C] or null | no | bool; той самий shape; пробрасується у DetectAndCorrectNoise |
+| flat_field | ndarray[H, W, C] or null | no | float32 > 0; той самий shape; пробрасується у DetectAndCorrectNoise |
 
 Output:
 | Field | Type | Description |
