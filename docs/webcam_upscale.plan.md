@@ -317,44 +317,37 @@ What to create:
 | style.css | Стилі: grid layout, image comparison, controls |
 | app.js | Логіка: API calls, SSE, image display, controls |
 
-UI sections:
+UI sections (after 2026-05-24 UI cleanup):
 
 ```
-┌─────────────────────────────────────────────────────┐
-│  Source Config  │  Pipeline Config  │  Run Controls  │
-├─────────────────┼───────────────────┼────────────────┤
-│ ○ Camera [0]    │ Mode: [dropdown]  │ [▶ Run]        │
-│ ○ IP Cam [URL]  │ Frames: [16]      │ [Compare All]  │
-│ ○ File [browse] │ Threshold: [0.02] │ Progress: ███░ │
-│ ○ Directory     │ DeBlur: [dropdown]│                │
-│ Timeout: [10s]  │ FFT: [dropdown]   │                │
-│ FPS: [auto]     │ SR: [dropdown]    │                │
-│ [Test Source]   │ Scale: [2x][4x]   │                │
-├─────────────────┴───────────────────┴────────────────┤
-│            Image Display / Comparison                 │
-│  ┌────────┐ ┌────────┐ ┌────────┐ ┌────────┐        │
-│  │Original│ │Accum'd │ │Restored│ │Upscaled│        │
-│  │ frame  │ │ frame  │ │ frame  │ │ (HR)   │        │
-│  └────────┘ └────────┘ └────────┘ └────────┘        │
-├──────────────────────────────────────────────────────┤
-│  Metrics Table                                        │
-│  Mode      │ PSNR  │ SSIM  │ LPIPS │ BRISQUE │ Time │
-│  Baseline  │ 24.1  │ 0.72  │ 0.35  │ 42.1    │ 0.1s │
-│  Hybrid    │ 28.3  │ 0.86  │ 0.18  │ 31.2    │ 2.4s │
-│  Full Rest │ 29.1  │ 0.89  │ 0.15  │ 28.7    │ 3.1s │
-└──────────────────────────────────────────────────────┘
+┌─────────────────────────────────────────────────────────────────┐
+│  [WebcamUpscale]                       Status: ███░ Progress    │
+├──────────────────────────┬──────────────────────────────────────┤
+│  Left sidebar (settings) │  Right column                        │
+│  ▸ Source                │  ┌─ Histograms ─────────────────┐    │
+│  ▸ Camera Settings       │  │ Original     │ Corrected     │    │
+│  ▸ Pipeline              │  │ Brt │ Sat    │ Brt │ Sat     │    │
+│  ▸ Pre-Correction        │  └──────────────────────────────┘    │
+│  ▸ Motion / Accum /      │  ┌─ Processed Output ───────────┐    │
+│    DeBlur / Upscale /    │  │ ┌────────┐    ┌────────┐    │    │
+│    FFT / AI / Stream     │  │ │Original│    │Corrected│   │    │
+│                          │  │ └────────┘    └────────┘    │    │
+│                          │  └──────────────────────────────┘    │
+└──────────────────────────┴──────────────────────────────────────┘
 ```
 
 Notes:
 - Vanilla JS з Fetch API для API calls
 - SSE (EventSource) для прогресу обробки
 - CSS Grid для responsive layout
-- Image comparison: side-by-side + slider для overlay порівняння
-- Зображення завантажуються як blob URLs через `/api/results/{id}/image/{stage}`
+- Pipeline запускається **автоматично** при завантаженні сторінки і повторно при зміні джерела/камери (debounce 400 ms); окремої кнопки `Run Pipeline` користувачу не показано
+- Processed Output показує лише два фрейми — `Original` (live MJPEG з камери або `stage_images.original` для batch) та `Corrected` (live MJPEG обробленого потоку або найглибший доступний етап `ai_corrected → fft_filtered → upscaled → restored → accumulated → pre_corrected`)
+- Обидва фрейми обмежуються натуральним розміром через `img.style.maxWidth = naturalWidth + 'px'` після `load`, щоб ніколи не растягуватися більше реального
+- Гістограми будуються попарно (Brightness + Saturation) для original (з `/api/camera/histograms`) та corrected (обчислюється з `imageCorrected` canvas-ом у браузері), полінг кожні 600 ms
 - Dropdown для pipeline mode автоматично показує/ховає відповідні налаштування
-- Таблиця метрик з підсвіткою найкращого значення
-- Source selector підтримує `Camera / IP Camera / File / Directory`; для `IP Camera` UI показує `stream_url`, `connection_timeout_sec`, `fps_limit` і кнопку `Test Source`, яка викликає `/api/capture` з `max_frames=1`
+- Source selector підтримує `Camera / IP Camera / File / Directory`; для `IP Camera` UI показує `stream_url`, `connection_timeout_sec`, `fps_limit` (кнопки `Test Source` більше немає — preflight smoke-check через `/api/capture?max_frames=1` залишається доступним як серверний endpoint, але викликається автозапуском пайплайну)
 - Після втрати фокусу поля `stream_url` пароль у відображенні маскується, а всі прогрес-повідомлення в UI показують лише redacted URL
+- Логи та метрики залишаються лише на сервері (`/api/logs`, фінальний payload SSE). На UI вони не виводяться
 
 ### Phase 12 — Shader-compatible backends & modes [DONE]
 
@@ -520,3 +513,4 @@ Items deferred from the current implementation cycle:
 | 2026-05-21 | v1.12 — Added phases 13-21 for C_WUS v1.9 / SP_WUS v1.12: new data models (PreCorrection, FFTFilter, AICorrection, StageFlags, Stream), 4 new processing modules, flexible stage orchestration, video stream mode with rolling accumulation, API stream endpoints, pipeline-ordered UI. Removed "Real-time preview" from backlog (now Phase 19). Linked GPU optimization backlog to C_PO concept |
 | 2026-05-21 | v1.13 — Implemented phases 13-21. CameraService architecture (camera_service.py): dedicated capture thread per camera, all consumers read from shared service. Streaming: chroma-aware RollingAccumulator (YCrCb, chroma 4× stronger smoothing), ROLLING_SUBPIXEL strategy (2× SR), hot-updatable config. API: /stream/update, /stream/mjpeg, /camera/mjpeg, /camera/auto-tune, V4L2 real ranges/framesizes. Frontend: live MJPEG preview, processed video output, pipeline-ordered stage panels with enable/disable toggles, per-stage hot-update. Backlog: GPU texture buffer accumulation, dark frame noise calibration |
 | 2026-05-22 | v2.0 — Stage-specific phases extracted to separate plan documents (PL_CAM, PL_PCR, PL_MOT, PL_TAC, PL_DBL, PL_SUP, PL_FFT, PL_AIC). Original phase sections replaced with references. Shared phases (scaffolding, capture, orchestration, API, frontend, streaming) remain inline |
+| 2026-05-24 | v2.1 — Phase 9 (web frontend) simplified per UX request: removed `Compare Modes` / `Test Source` toolbar buttons, removed Metrics and Event Log panels and intermediate stage-image grid from the UI, moved Live Preview into the right-side `Processed Output` frame as the `Original` view next to a single `Corrected` view, added the corrected-side histogram pair, pipeline now auto-runs on bootstrap and on source/camera change (server endpoints `/api/pipeline/compare`, `/api/capture`, `/api/logs` unchanged) |

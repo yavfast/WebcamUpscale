@@ -26,19 +26,9 @@ const deblurModelPath = $('deblurModelPath');
 const statusText = $('statusText');
 const statusDetail = $('statusDetail');
 const progressFill = $('progressFill');
-const eventLog = $('eventLog');
-const metricsBody = $('metricsBody');
-const compareResults = $('compareResults');
 const resultSummary = $('resultSummary');
 const imageOriginal = $('imageOriginal');
-const imageAccumulated = $('imageAccumulated');
-const imageRestored = $('imageRestored');
-const imageUpscaled = $('imageUpscaled');
-const livePreview = $('livePreview');
-
-const imagePreCorrected = $('imagePreCorrected');
-const imageFftFiltered = $('imageFftFiltered');
-const imageAiCorrected = $('imageAiCorrected');
+const imageCorrected = $('imageCorrected');
 const pipelineType = $('pipelineType');
 const exposureComp = $('exposureComp');
 const exposureVal = $('exposureVal');
@@ -85,7 +75,6 @@ const modeFFT = {
 };
 
 let _rawStreamUrl = '';
-let _liveTimer = null;
 
 function escapeHtml(text) {
   const el = document.createElement('span');
@@ -161,16 +150,19 @@ function setStatus(title, detail) {
   statusDetail.textContent = detail || '';
 }
 
-function appendLog(message) {
-  eventLog.textContent = `${message}\n${eventLog.textContent}`.slice(0, 8000);
+// Cap rendered <img> at its natural pixel dimensions so the frame never upscales.
+function capToNaturalSize(img) {
+  if (!img) return;
+  const apply = () => {
+    if (img.naturalWidth) img.style.maxWidth = img.naturalWidth + 'px';
+  };
+  if (img.complete && img.naturalWidth) apply();
+  else img.addEventListener('load', apply, { once: true });
 }
 
 function clearOutputs() {
-  metricsBody.innerHTML = '';
-  compareResults.innerHTML = '';
-  [imageOriginal, imagePreCorrected, imageAccumulated, imageRestored, imageUpscaled, imageFftFiltered, imageAiCorrected].forEach((img) => {
-    if (img) { img.removeAttribute('src'); img.closest('figure').style.display = ''; }
-  });
+  imageOriginal?.removeAttribute('src');
+  imageCorrected?.removeAttribute('src');
 }
 
 function updateSourceFields() {
@@ -191,28 +183,24 @@ function selectedValue(select) {
   return select.value || null;
 }
 
-// --- Live preview (MJPEG stream) ---
+// --- Original frame: bind to camera MJPEG when the source is a local camera. ---
 
-function startLivePreview() {
-  stopLivePreview();
-  if (sourceType.value !== 'CAMERA') return;
+function setOriginalLive() {
+  if (!imageOriginal) return;
+  if (sourceType.value !== 'CAMERA') {
+    imageOriginal.removeAttribute('src');
+    return;
+  }
   const idx = Number(cameraIndex.value || 0);
-  livePreview.src = `/api/camera/mjpeg?camera_index=${idx}&fps=10`;
-}
-
-function stopLivePreview() {
-  livePreview.removeAttribute('src');
+  imageOriginal.src = `/api/camera/mjpeg?camera_index=${idx}&fps=10`;
+  capToNaturalSize(imageOriginal);
 }
 
 sourceType.addEventListener('change', () => {
   updateSourceFields();
-  if (sourceType.value === 'CAMERA') {
-    startLivePreview();
-    loadCameraCapabilities();
-  } else {
-    stopLivePreview();
-    loadCameraCapabilities();
-  }
+  setOriginalLive();
+  loadCameraCapabilities();
+  autoRunPipeline();
 });
 
 // --- Camera settings ---
@@ -231,7 +219,7 @@ async function applySingleSetting(name, value) {
       body: JSON.stringify({ camera_index: idx, settings: { [name]: value } }),
     });
   } catch (e) {
-    appendLog(`Camera ${name} error: ${e.message}`);
+    setStatus('Camera error', e.message);
   }
 }
 
@@ -299,10 +287,7 @@ async function loadCameraCapabilities() {
         method: 'POST',
         body: JSON.stringify({ camera_index: idx, settings: resetSettings }),
       });
-      appendLog('Camera reset to defaults on connect');
-    } catch (e2) {
-      appendLog(`Auto-reset warning: ${e2.message}`);
-    }
+    } catch (_) { /* ignore — server already logged */ }
     _startControlSync(idx);
   } catch (e) {
     container.innerHTML = `<span class="muted">Failed: ${escapeHtml(e.message)}</span>`;
@@ -372,7 +357,6 @@ $('resetCameraBtn').addEventListener('click', async () => {
       body: JSON.stringify({ camera_index: idx, settings }),
     });
     setStatus('Camera reset', 'Defaults restored');
-    appendLog('Camera reset to defaults');
   } catch (e) {
     setStatus('Camera error', e.message);
   }
@@ -388,7 +372,6 @@ async function _toggleAutoTune(field, on) {
     });
     if (result.brightness !== undefined) $('autoTuneBrightnessCheckbox').checked = result.brightness;
     if (result.saturation !== undefined) $('autoTuneSaturationCheckbox').checked = result.saturation;
-    appendLog(`Auto ${field} ${on ? 'enabled' : 'disabled'}`);
     if (on && !_syncInterval) _startControlSync(idx);
   } catch (e) {
     setStatus('Auto-tune error', e.message);
@@ -414,7 +397,6 @@ $('cameraControls')?.addEventListener('input', (e) => {
       method: 'POST',
       body: JSON.stringify({ camera_index: idx, brightness: false }),
     }).catch(() => {}).finally(() => { _autoTuneToggling = false; });
-    appendLog('Auto brightness disabled (manual override)');
   }
   if (saturationControls.includes(name) && $('autoTuneSaturationCheckbox')?.checked) {
     $('autoTuneSaturationCheckbox').checked = false;
@@ -423,7 +405,6 @@ $('cameraControls')?.addEventListener('input', (e) => {
       method: 'POST',
       body: JSON.stringify({ camera_index: idx, saturation: false }),
     }).catch(() => {}).finally(() => { _autoTuneToggling = false; });
-    appendLog('Auto saturation disabled (manual override)');
   }
 });
 
@@ -438,16 +419,16 @@ $('cameraResolution')?.addEventListener('change', async () => {
       body: JSON.stringify({ camera_index: idx, settings: { resolution_width: w, resolution_height: h } }),
     });
     setStatus('Resolution', `${w}×${h}`);
-    appendLog(`Resolution set to ${w}×${h}`);
   } catch (e) {
     setStatus('Resolution error', e.message);
   }
 });
 
 cameraIndex.addEventListener('change', () => {
-  startLivePreview();
+  setOriginalLive();
   loadCameraCapabilities();
   loadNoiseProfileStatus();
+  autoRunPipeline();
 });
 
 // --- Noise calibration & profile ---
@@ -531,7 +512,6 @@ $('calibContinueBtn')?.addEventListener('click', async () => {
     btn.textContent = 'Done';
 
     setStatus('Calibrated', `${r.hot_pixels_found} hot pixels`);
-    appendLog(`Dark frame calibration: ${r.hot_pixels_found} hot pixels found`);
 
     // Auto-enable noise detection with dark frame subtraction
     const noiseEnabled = $('noiseEnabled');
@@ -557,7 +537,6 @@ $('calibContinueBtn')?.addEventListener('click', async () => {
     btn.disabled = false;
     btn.textContent = 'Retry';
     setStatus('Calibration failed', e.message);
-    appendLog(`Dark calibration error: ${e.message}`);
   }
 });
 
@@ -780,12 +759,6 @@ async function fetchJson(url, options = {}) {
 
 // --- Render ---
 
-function renderMetrics(metrics) {
-  metricsBody.innerHTML = Object.entries(metrics)
-    .map(([k, v]) => `<tr><td>${escapeHtml(k.toUpperCase())}</td><td>${v == null ? '—' : Number(v).toFixed(4)}</td></tr>`)
-    .join('');
-}
-
 function _computeHistogramFromImage(img) {
   const canvas = document.createElement('canvas');
   canvas.width = img.naturalWidth || img.width;
@@ -807,51 +780,26 @@ function _computeHistogramFromImage(img) {
   return { brightness, saturation };
 }
 
-function renderStageImages(stageImages) {
-  const stageMap = {
-    imageOriginal: 'original',
-    imagePreCorrected: 'pre_corrected',
-    imageAccumulated: 'accumulated',
-    imageRestored: 'restored',
-    imageUpscaled: 'upscaled',
-    imageFftFiltered: 'fft_filtered',
-    imageAiCorrected: 'ai_corrected',
-  };
-  Object.entries(stageMap).forEach(([imgId, key]) => {
-    const img = $(imgId);
-    if (!img) return;
-    const url = stageImages[key];
-    if (url) {
-      img.src = url;
-      img.closest('figure').style.display = '';
-      if (key === 'pre_corrected' || (key === 'original' && !stageImages.pre_corrected)) {
-        img.onload = () => {
-          const h = _computeHistogramFromImage(img);
-          if (h) setCorrectedHistograms(h.brightness, h.saturation);
-        };
-      }
-    } else {
-      img.removeAttribute('src');
-      img.closest('figure').style.display = 'none';
-    }
-  });
-}
+// Pick the most-processed stage available as "corrected". Stages are ordered
+// from latest to earliest so we surface the deepest available output.
+const CORRECTED_PRIORITY = ['ai_corrected', 'fft_filtered', 'upscaled', 'restored', 'accumulated', 'pre_corrected'];
 
-function renderCompare(report) {
-  compareResults.innerHTML = '';
-  report.entries.forEach((entry) => {
-    const card = document.createElement('article');
-    card.className = 'compare-card';
-    const title = document.createElement('strong');
-    title.textContent = entry.mode;
-    const info = document.createElement('p');
-    info.textContent = `${Number(entry.processing_time_sec).toFixed(2)}s | PSNR ${entry.metrics.psnr ?? '—'} SSIM ${entry.metrics.ssim ?? '—'}`;
-    const img = document.createElement('img');
-    img.src = entry.image_url;
-    img.alt = entry.mode;
-    card.append(title, info, img);
-    compareResults.appendChild(card);
-  });
+function renderResults(stageImages) {
+  const origUrl = stageImages.original;
+  if (origUrl && imageOriginal) {
+    imageOriginal.src = origUrl;
+    capToNaturalSize(imageOriginal);
+  }
+  const correctedKey = CORRECTED_PRIORITY.find((k) => stageImages[k]) || 'original';
+  const correctedUrl = stageImages[correctedKey];
+  if (correctedUrl && imageCorrected) {
+    imageCorrected.src = correctedUrl;
+    capToNaturalSize(imageCorrected);
+    imageCorrected.onload = () => {
+      const h = _computeHistogramFromImage(imageCorrected);
+      if (h) setCorrectedHistograms(h.brightness, h.saturation);
+    };
+  }
 }
 
 function updateProgress(stage) {
@@ -883,20 +831,11 @@ async function loadSources() {
   }
 }
 
-async function testSource() {
-  setStatus('Testing...', '');
-  appendLog('Testing source...');
-  const r = await fetchJson('/api/capture', { method: 'POST', body: JSON.stringify({ ...buildSourceConfig(), max_frames: 1 }) });
-  setStatus('Source OK', `${r.source} ${r.width}x${r.height}`);
-  appendLog(`Source OK: ${r.source}`);
-}
-
 async function waitForResult(runId) {
   const es = new EventSource(`/api/pipeline/status?run_id=${runId}`);
   return new Promise((resolve, reject) => {
     es.onmessage = (event) => {
       const p = JSON.parse(event.data);
-      appendLog(`[${p.stage}] ${p.message || ''}`);
       updateProgress(p.stage);
       if (p.stage === 'FINAL') {
         es.close();
@@ -910,21 +849,18 @@ async function waitForResult(runId) {
 
 let _processingStreamId = null;
 let _fpsPollTimer = null;
+let _autoRunDebounce = null;
 
 async function runPipeline() {
   const isCamera = sourceType.value === 'CAMERA' || sourceType.value === 'IP_CAMERA';
-  if (isCamera) {
-    return startProcessingStream();
-  }
+  if (isCamera) return startProcessingStream();
   // Batch mode for file/directory
   clearOutputs();
-  eventLog.textContent = '';
   progressFill.style.width = '0%';
   setStatus('Running...', '');
   const start = await fetchJson('/api/pipeline/run', { method: 'POST', body: JSON.stringify(buildPipelineConfig()) });
   const result = await waitForResult(start.run_id);
-  renderMetrics(result.metrics);
-  renderStageImages(result.stage_images);
+  renderResults(result.stage_images);
   const upInfo = result.upscale ? `${result.upscale.method} ${result.upscale.scale_factor}x` : 'no upscale';
   let summary = `${result.source} | ${result.frame_count}fr | ${upInfo}`;
   if (result.pre_correction?.noise) {
@@ -933,12 +869,6 @@ async function runPipeline() {
   }
   resultSummary.textContent = summary;
   setStatus('Done', upInfo);
-  const resultsPanel = document.querySelector('.results-panel');
-  if (resultsPanel) {
-    resultsPanel.scrollIntoView({ behavior: 'smooth', block: 'start' });
-    resultsPanel.classList.add('flash');
-    setTimeout(() => resultsPanel.classList.remove('flash'), 1500);
-  }
 }
 
 async function stopActiveServerStream() {
@@ -955,7 +885,6 @@ async function startProcessingStream() {
     await stopProcessingStream();
   }
   await stopActiveServerStream();
-  stopLivePreview();
   setStatus('Starting stream...', '');
   const config = buildPipelineConfig();
   if (!config.stream) config.stream = { enabled: true };
@@ -963,22 +892,20 @@ async function startProcessingStream() {
   try {
     const res = await fetchJson('/api/stream/start', { method: 'POST', body: JSON.stringify(config) });
     _processingStreamId = res.stream_id;
-    $('processedVideoContainer').style.display = '';
-    $('stageGrid').style.display = 'none';
-    $('processedVideo').src = `/api/stream/mjpeg?stream_id=${_processingStreamId}`;
-    $('runButton').textContent = 'Stop';
+    setOriginalLive();
+    imageCorrected.src = `/api/stream/mjpeg?stream_id=${_processingStreamId}`;
+    capToNaturalSize(imageCorrected);
     setStatus('Processing', _processingStreamId);
     _fpsPollTimer = setInterval(pollFps, 2000);
   } catch (e) {
     setStatus('Stream error', e.message);
-    startLivePreview();
   }
 }
 
 async function stopProcessingStream() {
   if (!_processingStreamId) return;
   clearInterval(_fpsPollTimer);
-  $('processedVideo').removeAttribute('src');
+  imageCorrected.removeAttribute('src');
   try {
     const res = await fetchJson(`/api/stream/stop?stream_id=${_processingStreamId}`, { method: 'POST' });
     setStatus('Stopped', `${res.stats.frame_number} frames, ${res.stats.actual_fps.toFixed(1)} fps`);
@@ -986,10 +913,6 @@ async function stopProcessingStream() {
     setStatus('Stop error', e.message);
   }
   _processingStreamId = null;
-  $('processedVideoContainer').style.display = 'none';
-  $('stageGrid').style.display = '';
-  $('runButton').textContent = 'Run Pipeline';
-  setTimeout(startLivePreview, 500);
 }
 
 async function pollFps() {
@@ -1003,7 +926,6 @@ async function pollFps() {
         if (s.dark_frame_applied) info += ' | DF';
       }
       $('processedFps').textContent = info;
-      // Update noise info panel
       const noiseInfo = $('noiseProfileInfo');
       if (noiseInfo && s.noise_active) {
         let status = `Active — ${s.noise_defects_found} defects`;
@@ -1013,8 +935,6 @@ async function pollFps() {
     }
   } catch {}
 }
-
-$('stopProcessingBtn')?.addEventListener('click', () => stopProcessingStream());
 
 let _streamUpdateDebounce = null;
 function pushStreamConfig() {
@@ -1026,52 +946,17 @@ function pushStreamConfig() {
       if (!config.stream) config.stream = { enabled: true };
       config.stream.enabled = true;
       await fetchJson('/api/stream/update', { method: 'POST', body: JSON.stringify(config) });
-    } catch (e) {
-      appendLog(`Stream update: ${e.message}`);
-    }
+    } catch (_) { /* server logged */ }
   }, 200);
 }
 
-function availableCompareModes() {
-  const m = ['BASELINE', 'SHADER_ONLY', 'TEMPORAL_ONLY', 'TEMPORAL_SHADER', 'MFSR'];
-  if (selectedValue(upscaleModelPath)) m.push('NEURAL_ONLY', 'HYBRID', 'MFSR_NEURAL', 'DEBLUR_UPSCALE', 'FFT_UPSCALE', 'FULL_RESTORE');
-  return m;
-}
-
-function configForMode(name) {
-  if (name === 'BASELINE') return buildPipelineConfig('BASELINE', 'BICUBIC');
-  if (name === 'TEMPORAL_ONLY') return buildPipelineConfig('TEMPORAL_ONLY', 'BICUBIC');
-  if (name === 'SHADER_ONLY') return buildPipelineConfig('SHADER_ONLY', selectedShaderMethod());
-  if (name === 'TEMPORAL_SHADER') return buildPipelineConfig('TEMPORAL_SHADER', selectedShaderMethod());
-  if (name === 'MFSR') { const c = buildPipelineConfig('MFSR', 'MFSR'); c.accumulation.strategy = 'SUBPIXEL'; return c; }
-
-  const neural = shaderMethods.includes(upscaleMethod.value) || upscaleMethod.value === 'BICUBIC' ? 'REAL_ESRGAN' : upscaleMethod.value;
-  const c = buildPipelineConfig(name, neural);
-  if (!c.accumulation && !singleFrameModes.includes(name))
-    c.accumulation = { strategy: accumulationStrategy.value, frame_count: Number(maxFrames.value || 8), noise_estimation: noiseEstimation.value, subpixel_fusion: $('subpixelFusion').value };
-  if (name === 'MFSR_NEURAL') c.accumulation.strategy = 'SUBPIXEL';
-  if (['DEBLUR_UPSCALE', 'FULL_RESTORE'].includes(name) && deblurMethod.value === 'NONE') {
-    const r = buildRestorationConfig() || {};
-    c.restoration = { ...r, enabled: true, deblur_method: 'WIENER', fft_enhance: name === 'FULL_RESTORE' ? 'HIGH_BOOST' : 'NONE', psf_estimation: 'GAUSSIAN' };
-  }
-  if (name === 'FFT_UPSCALE' && fftEnhance.value === 'NONE') {
-    const r = buildRestorationConfig() || {};
-    c.restoration = { ...r, enabled: true, deblur_method: 'NONE', fft_enhance: 'HIGH_BOOST' };
-  }
-  return c;
-}
-
-async function compareModes() {
-  clearOutputs();
-  eventLog.textContent = '';
-  progressFill.style.width = '0%';
-  setStatus('Comparing...', '');
-  const payload = { modes: availableCompareModes().map(configForMode), primary_metric: 'BRISQUE' };
-  const start = await fetchJson('/api/pipeline/compare', { method: 'POST', body: JSON.stringify(payload) });
-  const result = await waitForResult(start.run_id);
-  renderCompare(result.report);
-  setStatus('Compare done', `Best: ${result.report.best_mode}`);
-  resultSummary.textContent = `Compare: ${result.report.input_description}`;
+// Auto-start the pipeline on init or when the source changes. Debounced so
+// rapid form mutations during bootstrap don't trigger overlapping starts.
+function autoRunPipeline() {
+  clearTimeout(_autoRunDebounce);
+  _autoRunDebounce = setTimeout(() => {
+    runPipeline().catch((e) => setStatus('Failed', e.message));
+  }, 400);
 }
 
 // --- UI state — server is the single source of truth ---
@@ -1292,15 +1177,6 @@ streamUrl.addEventListener('blur', maskStreamInput);
 mode.addEventListener('change', updateModeConstraints);
 upscaleMethod.addEventListener('change', updateModeConstraints);
 accumulationStrategy.addEventListener('change', updateModeConstraints);
-$('testSourceButton').addEventListener('click', () => testSource().catch((e) => setStatus('Error', e.message)));
-$('runButton').addEventListener('click', () => {
-  if (_processingStreamId) {
-    stopProcessingStream().catch((e) => setStatus('Failed', e.message));
-  } else {
-    runPipeline().catch((e) => setStatus('Failed', e.message));
-  }
-});
-$('compareButton').addEventListener('click', () => compareModes().catch((e) => setStatus('Failed', e.message)));
 
 loadSources().then(async () => {
   await initUIState();
@@ -1308,15 +1184,14 @@ loadSources().then(async () => {
   updateSourceFields();
   updateModeConstraints();
   updatePipelineTypeUI();
-  // Reconnect to active stream if server has one running
+  // Reconnect to an already-running server-side stream, if any.
   try {
     const s = await fetchJson('/api/stream/stats');
     if (s.active && s.stream_id) {
       _processingStreamId = s.stream_id;
-      $('processedVideoContainer').style.display = '';
-      $('stageGrid').style.display = 'none';
-      $('processedVideo').src = `/api/stream/mjpeg?stream_id=${s.stream_id}`;
-      $('runButton').textContent = 'Stop';
+      setOriginalLive();
+      imageCorrected.src = `/api/stream/mjpeg?stream_id=${s.stream_id}`;
+      capToNaturalSize(imageCorrected);
       setStatus('Processing', `${s.actual_fps.toFixed(1)} fps`);
       _fpsPollTimer = setInterval(pollFps, 2000);
       if (sourceType.value === 'CAMERA') loadCameraCapabilities();
@@ -1326,10 +1201,13 @@ loadSources().then(async () => {
   } catch {}
   setStatus('Ready', '');
   if (sourceType.value === 'CAMERA') {
-    loadCameraCapabilities().then(() => startLivePreview());
+    loadCameraCapabilities();
     loadNoiseProfileStatus();
   }
+  setOriginalLive();
   _startHistogramPolling();
+  // Auto-run the pipeline on bootstrap per UX requirement.
+  autoRunPipeline();
 }).catch((e) => setStatus('Init failed', e.message));
 
 // --- Histogram rendering ---
@@ -1421,13 +1299,20 @@ let _correctedHistograms = null;
 function _startHistogramPolling() {
   if (_histInterval) clearInterval(_histInterval);
   _histInterval = setInterval(async () => {
-    if (sourceType.value !== 'CAMERA') return;
-    const idx = Number(cameraIndex.value || 0);
-    try {
-      const h = await fetchJson(`/api/camera/histograms?camera_index=${idx}`);
-      if (h.brightness) _drawHistogram('histBrightnessOrig', h.brightness, 0);
-      if (h.saturation) _drawHistogram('histSaturationOrig', h.saturation, 280);
-    } catch { /* ignore */ }
+    if (sourceType.value === 'CAMERA') {
+      const idx = Number(cameraIndex.value || 0);
+      try {
+        const h = await fetchJson(`/api/camera/histograms?camera_index=${idx}`);
+        if (h.brightness) _drawHistogram('histBrightnessOrig', h.brightness, 0);
+        if (h.saturation) _drawHistogram('histSaturationOrig', h.saturation, 280);
+      } catch { /* ignore */ }
+    }
+    // While processing, derive the corrected histogram from the live MJPEG
+    // frame rendered in the right-side <img>. Same-origin canvas read is safe.
+    if (_processingStreamId && imageCorrected?.naturalWidth) {
+      const h = _computeHistogramFromImage(imageCorrected);
+      if (h) _correctedHistograms = h;
+    }
     if (_correctedHistograms) {
       if (_correctedHistograms.brightness) _drawHistogram('histBrightnessCorrected', _correctedHistograms.brightness, 140);
       if (_correctedHistograms.saturation) _drawHistogram('histSaturationCorrected', _correctedHistograms.saturation, 200);

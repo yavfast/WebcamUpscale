@@ -9,9 +9,7 @@
 <body>
   <header class="toolbar">
     <strong class="app-title">WebcamUpscale</strong>
-    <button id="runButton" type="button">Run Pipeline</button>
-    <button class="secondary" id="compareButton" type="button">Compare Modes</button>
-    <button class="secondary" id="testSourceButton" type="button">Test Source</button>
+    <button id="runButton" type="button" style="display:none">Run Pipeline</button>
     <div class="toolbar-status">
       <span id="statusText">Loading...</span>
       <span class="muted" id="statusDetail"></span>
@@ -21,11 +19,6 @@
 
   <main class="workspace">
     <aside class="left-col">
-      <section class="panel">
-        <h3>Live Preview</h3>
-        <img id="livePreview" alt="Camera preview" />
-      </section>
-
       <details class="panel" open>
         <summary><h3>Source</h3></summary>
         <label><span>Type</span>
@@ -240,38 +233,17 @@
       </div>
       <div class="panel results-panel">
         <h3>Processed Output <span class="muted" id="resultSummary"></span></h3>
-        <div id="processedVideoContainer" class="processed-video" style="display:none">
-          <img id="processedVideo" alt="Processed video stream" />
-          <div class="processed-overlay">
-            <span id="processedFps" class="fps-badge">-- fps</span>
-            <button class="secondary small" id="stopProcessingBtn" type="button">Stop</button>
-          </div>
-        </div>
-        <div class="stage-grid" id="stageGrid">
-          <figure><img id="imageOriginal" alt="Original" /><figcaption>Original</figcaption></figure>
-          <figure><img id="imagePreCorrected" alt="Pre-Corrected" /><figcaption>Pre-Corrected</figcaption></figure>
-          <figure><img id="imageAccumulated" alt="Accumulated" /><figcaption>Accumulated</figcaption></figure>
-          <figure><img id="imageRestored" alt="Restored" /><figcaption>Restored</figcaption></figure>
-          <figure><img id="imageUpscaled" alt="Upscaled" /><figcaption>Upscaled</figcaption></figure>
-          <figure><img id="imageFftFiltered" alt="FFT Filtered" /><figcaption>FFT Filtered</figcaption></figure>
-          <figure><img id="imageAiCorrected" alt="AI Corrected" /><figcaption>AI Corrected</figcaption></figure>
+        <div class="output-grid">
+          <figure class="output-frame">
+            <img id="imageOriginal" alt="Original" />
+            <figcaption>Original</figcaption>
+          </figure>
+          <figure class="output-frame">
+            <img id="imageCorrected" alt="Corrected" />
+            <figcaption>Corrected <span id="processedFps" class="fps-badge">-- fps</span></figcaption>
+          </figure>
         </div>
       </div>
-
-      <div class="panel">
-        <h3>Metrics</h3>
-        <table>
-          <thead><tr><th>Metric</th><th>Value</th></tr></thead>
-          <tbody id="metricsBody"></tbody>
-        </table>
-      </div>
-
-      <div id="compareResults" class="compare-results"></div>
-
-      <details class="panel">
-        <summary><h3>Event Log</h3></summary>
-        <pre id="eventLog"></pre>
-      </details>
     </section>
   </main>
   <script type="module" src="/static/app.js?v=3"></script>
