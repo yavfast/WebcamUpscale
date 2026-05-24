@@ -2,9 +2,9 @@
 
 - Task ID: C_MOT_stream_gate
 - Created: 2026-05-24
-- Last updated: 2026-05-24 (v1.5: dead-zone composite mask + chroma EMA mask-aware + detector blur perf)
-- Status: in-progress
-- Contributors: claude-session, claude-block-motion-rework, claude-emaref-fix, claude-deadzone-composite
+- Last updated: 2026-05-24 (v1.5 committed as 238b154; 7 non-blocking follow-ups recorded)
+- Status: done
+- Contributors: claude-session, claude-block-motion-rework, claude-emaref-fix, claude-deadzone-composite, claude-reviewer-clean
 
 ## Current Work Item
 
