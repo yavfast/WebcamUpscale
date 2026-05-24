@@ -298,6 +298,7 @@ Fields:
 | ema_alpha | float | no | 0.1 | ∈ (0.0, 1.0) | Коефіцієнт EMA (більше = більша вага нового кадру) |
 | input_queue_capacity | int | no | 3 | 1..10 | Ємність черги між capture та processing threads |
 | target_fps | float | no | 15.0 | ≥ 5.0 | Цільова частота виведення (для діагностики) |
+| motion_gate | MotionGateConfig | no | MotionGateConfig() (all NONE) | — | Опціональний motion-gate для RollingAccumulator. Детальна структура — [SP_MOT_01_02](./motion_analysis.sp.md#SP_MOT_01_02) |
 
 Invariants:
 - `enabled == false` → batch mode, всі інші поля ігноруються
@@ -305,6 +306,7 @@ Invariants:
 - `ema_alpha` використовується лише при `accumulation_strategy == EMA`
 - `accumulation_strategy == ROLLING_SUBPIXEL` → вихідне зображення 2× від вхідного (subpixel SR fusion), потребує `accumulation_window ≥ 2`
 - Всі стратегії використовують **chroma-aware denoising**: RGB → YCrCb, luma (Y) акумулюється з α, chroma (Cr, Cb) з α × 0.25 (в 4× сильніше згладжування кольоровості), результат конвертується назад у RGB
+- `motion_gate` за замовчуванням has `zone_method=NONE, global_method=NONE` — поведінка не змінюється для існуючих користувачів. Поведінка з активним gate описана в [SP_TAC_02_02](./temporal_accumulation.sp.md#SP_TAC_02_02)
 
 ## 02. Contracts  {#SP_WUS_02}
 

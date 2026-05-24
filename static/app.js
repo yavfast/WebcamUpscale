@@ -163,6 +163,7 @@ function capToNaturalSize(img) {
 function clearOutputs() {
   imageOriginal?.removeAttribute('src');
   imageCorrected?.removeAttribute('src');
+  setCorrectedPlaceholder();
 }
 
 function updateSourceFields() {
@@ -189,18 +190,93 @@ function setOriginalLive() {
   if (!imageOriginal) return;
   if (sourceType.value !== 'CAMERA') {
     imageOriginal.removeAttribute('src');
+    setCorrectedPlaceholder();
+    return;
+  }
+  // Camera availability unknown or known-bad — don't bind MJPEG (the browser
+  // would otherwise hammer reconnects and the server would spam V4L2 opens).
+  if (_cameraAvailable !== true) {
+    setOriginalPlaceholder();
+    setCorrectedPlaceholder();
     return;
   }
   const idx = Number(cameraIndex.value || 0);
   imageOriginal.src = `/api/camera/mjpeg?camera_index=${idx}&fps=10`;
   capToNaturalSize(imageOriginal);
+  // Update placeholder once we know the original's natural size.
+  imageOriginal.addEventListener('load', setCorrectedPlaceholder, { once: true });
 }
 
-sourceType.addEventListener('change', () => {
+// --- Idle-state placeholders for both video frames ----------------------------
+// Inline SVG data-URLs keep the frame's physical footprint while no pipeline
+// is running. Original and Corrected use the same generator, different labels.
+function _makePlaceholderSrc(label, w, h) {
+  const fontSize = Math.max(12, Math.round(h * 0.04));
+  const svg =
+    `<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 ${w} ${h}' width='${w}' height='${h}'>` +
+      `<rect width='100%' height='100%' fill='#0a0a1a'/>` +
+      `<text x='50%' y='50%' fill='#556' text-anchor='middle' dominant-baseline='middle' ` +
+            `font-family='system-ui, sans-serif' font-size='${fontSize}'>` +
+        label +
+      `</text>` +
+    `</svg>`;
+  return 'data:image/svg+xml;utf8,' + encodeURIComponent(svg);
+}
+
+function setCorrectedPlaceholder() {
+  if (!imageCorrected) return;
+  if (_processingStreamId || _batchRunId) return; // active — don't clobber live output
+  const w = imageOriginal?.naturalWidth || 640;
+  const h = imageOriginal?.naturalHeight || 480;
+  imageCorrected.src = _makePlaceholderSrc('No correction — press Start', w, h);
+  capToNaturalSize(imageCorrected);
+}
+
+function setOriginalPlaceholder() {
+  if (!imageOriginal) return;
+  if (_processingStreamId || _batchRunId) return;
+  // Use last-known natural size if available, else default to 640x480.
+  const w = imageOriginal.naturalWidth || 640;
+  const h = imageOriginal.naturalHeight || 480;
+  imageOriginal.src = _makePlaceholderSrc('Camera idle — press Start', w, h);
+  capToNaturalSize(imageOriginal);
+}
+
+// Snapshot the last decoded frame of <img> into a static data URL so the
+// preview freezes on Stop for post-mortem inspection instead of being
+// replaced with the idle placeholder. Same-origin MJPEG → no canvas taint.
+function freezeLastFrame(img, fallbackLabel) {
+  if (!img) return;
+  const w = img.naturalWidth;
+  const h = img.naturalHeight;
+  if (!w || !h || !img.complete) {
+    img.src = _makePlaceholderSrc(fallbackLabel, w || 640, h || 480);
+    capToNaturalSize(img);
+    return;
+  }
+  try {
+    const canvas = document.createElement('canvas');
+    canvas.width = w;
+    canvas.height = h;
+    canvas.getContext('2d').drawImage(img, 0, 0, w, h);
+    img.src = canvas.toDataURL('image/jpeg', 0.92);
+    capToNaturalSize(img);
+  } catch (_) {
+    img.src = _makePlaceholderSrc(fallbackLabel, w, h);
+    capToNaturalSize(img);
+  }
+}
+
+sourceType.addEventListener('change', async () => {
   updateSourceFields();
+  _cameraAvailable = null;
+  clearTimeout(_cameraRetryTimer);
+  if (sourceType.value === 'CAMERA' && isUiRunning()) {
+    await loadCameraCapabilities();
+  } else {
+    _stopControlSync();
+  }
   setOriginalLive();
-  loadCameraCapabilities();
-  autoRunPipeline();
 });
 
 // --- Camera settings ---
@@ -210,6 +286,29 @@ let _applyDebounce = null;
 let _syncInterval = null;
 let _syncPaused = false;
 let _autoTuneToggling = false;
+
+// Camera availability: null = unknown (not yet probed), true = open OK,
+// false = probe failed (device missing / V4L2 locked / wrong index).
+// While not strictly `true`, ALL camera-resource requests (capabilities,
+// histograms, MJPEG, auto-tune) are suppressed to avoid hammering a wedged
+// V4L2 device and flooding the server log.
+let _cameraAvailable = null;
+let _cameraRetryTimer = null;
+
+function isCameraReady() {
+  return sourceType.value === 'CAMERA' && _cameraAvailable === true;
+}
+
+function _scheduleCameraRetry(ms = 10000) {
+  clearTimeout(_cameraRetryTimer);
+  _cameraRetryTimer = setTimeout(() => {
+    // Don't auto-retry probing the camera when the user has stopped — they
+    // explicitly don't want camera traffic right now.
+    if (isUiRunning() && sourceType.value === 'CAMERA' && _cameraAvailable !== true) {
+      loadCameraCapabilities();
+    }
+  }, ms);
+}
 
 async function applySingleSetting(name, value) {
   const idx = Number(cameraIndex.value || 0);
@@ -229,11 +328,21 @@ async function loadCameraCapabilities() {
     container.innerHTML = '<span class="muted">Camera controls available only for local cameras</span>';
     _cameraControls = [];
     _stopControlSync();
+    _cameraAvailable = null;  // not applicable for non-camera sources
+    clearTimeout(_cameraRetryTimer);
     return;
   }
   const idx = Number(cameraIndex.value || 0);
   try {
     const caps = await fetchJson(`/api/camera/capabilities?camera_index=${idx}`);
+    // Probe succeeded — mark camera as ready; this unblocks histogram polling,
+    // MJPEG binding, control sync.
+    const wasUnready = _cameraAvailable !== true;
+    _cameraAvailable = true;
+    clearTimeout(_cameraRetryTimer);
+    if (wasUnready) {
+      setOriginalLive();  // now safe to bind MJPEG
+    }
     // Populate resolution selector
     const resSel = $('cameraResolution');
     if (resSel && caps.resolutions) {
@@ -290,9 +399,16 @@ async function loadCameraCapabilities() {
     } catch (_) { /* ignore — server already logged */ }
     _startControlSync(idx);
   } catch (e) {
-    container.innerHTML = `<span class="muted">Failed: ${escapeHtml(e.message)}</span>`;
+    container.innerHTML = `<span class="muted">Camera unavailable — ${escapeHtml(e.message)}</span>`;
     _cameraControls = [];
     _stopControlSync();
+    _cameraAvailable = false;
+    // Release any open MJPEG handle so the browser stops reconnecting.
+    if (imageOriginal) imageOriginal.removeAttribute('src');
+    setOriginalPlaceholder();
+    setCorrectedPlaceholder();
+    setStatus('Camera unavailable', '');
+    _scheduleCameraRetry();  // try again in ~10s
   }
 }
 
@@ -325,9 +441,10 @@ async function _pollAutoTuneState(cameraIdx) {
 
 function _startControlSync(cameraIdx) {
   _stopControlSync();
+  if (!isCameraReady()) return;  // don't even start the timer
   const SYNC_MS = 500;
   _syncInterval = setInterval(async () => {
-    if (_syncPaused || sourceType.value !== 'CAMERA') { _stopControlSync(); return; }
+    if (_syncPaused || !isCameraReady()) { _stopControlSync(); return; }
     try {
       const caps = await fetchJson(`/api/camera/capabilities?camera_index=${cameraIdx}`);
       if (caps.controls) _updateSlidersFromControls(caps.controls);
@@ -424,11 +541,14 @@ $('cameraResolution')?.addEventListener('change', async () => {
   }
 });
 
-cameraIndex.addEventListener('change', () => {
+cameraIndex.addEventListener('change', async () => {
+  _cameraAvailable = null;
+  clearTimeout(_cameraRetryTimer);
+  if (isUiRunning()) {
+    await loadCameraCapabilities();
+    if (_cameraAvailable === true) loadNoiseProfileStatus();
+  }
   setOriginalLive();
-  loadCameraCapabilities();
-  loadNoiseProfileStatus();
-  autoRunPipeline();
 });
 
 // --- Noise calibration & profile ---
@@ -440,6 +560,14 @@ async function loadNoiseProfileStatus() {
   const badge = $('noiseProfileBadge');
   if (!info || !badge) return;
   if (sourceType.value !== 'CAMERA') {
+    info.textContent = '';
+    badge.style.display = 'none';
+    _noiseProfileCameraId = null;
+    return;
+  }
+  // /api/noise/identify opens the camera under the hood — skip while
+  // availability is unknown or known-bad to avoid V4L2 retry spam.
+  if (_cameraAvailable !== true) {
     info.textContent = '';
     badge.style.display = 'none';
     _noiseProfileCameraId = null;
@@ -643,29 +771,41 @@ function buildAICorrectionConfig() {
   };
 }
 
+// Always returns a populated stream config so block_motion (and other
+// stream knobs) survive the very first /api/stream/start after a server
+// restart. The caller decides whether to attach it (or force enabled=true).
 function buildStreamConfig() {
-  const explicit = $('streamEnabled')?.checked;
-  if (!explicit && !_processingStreamId) return null;
   return {
-    enabled: true,
+    enabled: $('streamEnabled')?.checked || false,
     accumulation_strategy: $('streamStrategy')?.value || 'EMA',
     ema_alpha: Number($('streamAlpha')?.value || 0.1),
     accumulation_window: Number($('streamWindow')?.value || 6),
     target_fps: Number($('streamTargetFps')?.value || 15),
+    block_motion: buildBlockMotionConfig(),
+  };
+}
+
+function buildBlockMotionConfig() {
+  return {
+    enabled: $('blockMotionEnabled')?.checked || false,
+    block_size: Number($('blockMotionBlockSize')?.value || 8),
+    downscale: Number($('blockMotionDownscale')?.value || 4),
+    diff_threshold: Number($('blockMotionDiffThreshold')?.value || 0.04),
+    blur_sigma: Number($('blockMotionBlurSigma')?.value || 1.0),
+    dilate_blocks: Number($('blockMotionDilateBlocks')?.value || 1),
   };
 }
 
 function buildFlexibleConfig() {
   const method = upscaleMethod.value;
   const isMFSR = method === 'MFSR';
-  const motionOn = $('motionEnabled')?.checked ?? true;
   const accumOn = $('accumulationEnabled')?.checked ?? true;
   const upscaleOn = $('upscaleEnabled')?.checked ?? true;
   const noiseOn = $('noiseEnabled')?.checked || false;
   const stages = {
     camera_config: sourceType.value === 'CAMERA',
     pre_correction: $('preCorrectEnabled')?.checked || noiseOn,
-    motion_analysis: motionOn,
+    motion_analysis: accumOn,
     accumulation: accumOn,
     deblur: deblurMethod.value !== 'NONE',
     upscale: upscaleOn,
@@ -849,26 +989,88 @@ async function waitForResult(runId) {
 
 let _processingStreamId = null;
 let _fpsPollTimer = null;
-let _autoRunDebounce = null;
+let _batchRunId = null;  // active batch pipeline run, null when idle
+
+function _setRunningUI(running) {
+  const btn = $('runButton');
+  if (!btn) return;
+  btn.textContent = running ? 'Stop' : 'Start';
+  btn.dataset.state = running ? 'running' : 'idle';
+  // Persist the running intent server-side so a page reload restores it.
+  const chk = $('uiRunning');
+  if (chk && chk.checked !== running) {
+    chk.checked = running;
+    if (!_applyingRemote) _patchField('uiRunning', running);
+  }
+}
+
+function isUiRunning() {
+  return $('uiRunning')?.checked === true;
+}
+
+function isPipelineRunning() {
+  return _processingStreamId !== null || _batchRunId !== null;
+}
 
 async function runPipeline() {
   const isCamera = sourceType.value === 'CAMERA' || sourceType.value === 'IP_CAMERA';
-  if (isCamera) return startProcessingStream();
+  if (isCamera) {
+    // Set uiRunning=true so the camera probe + subsequent histogram polling
+    // are unblocked. Revert if probe fails.
+    _setRunningUI(true);
+    if (sourceType.value === 'CAMERA') {
+      await loadCameraCapabilities();
+      if (_cameraAvailable !== true) {
+        setStatus('Camera unavailable', 'Connect a camera and press Start again');
+        _setRunningUI(false);
+        return;
+      }
+      loadNoiseProfileStatus();
+    }
+    return startProcessingStream();
+  }
   // Batch mode for file/directory
   clearOutputs();
   progressFill.style.width = '0%';
   setStatus('Running...', '');
   const start = await fetchJson('/api/pipeline/run', { method: 'POST', body: JSON.stringify(buildPipelineConfig()) });
-  const result = await waitForResult(start.run_id);
-  renderResults(result.stage_images);
-  const upInfo = result.upscale ? `${result.upscale.method} ${result.upscale.scale_factor}x` : 'no upscale';
-  let summary = `${result.source} | ${result.frame_count}fr | ${upInfo}`;
-  if (result.pre_correction?.noise) {
-    const n = result.pre_correction.noise;
-    summary += ` | noise: ${n.defects_corrected}/${n.defects_found} px (${n.processing_time_sec.toFixed(3)}s)`;
+  _batchRunId = start.run_id;
+  _setRunningUI(true);
+  try {
+    const result = await waitForResult(start.run_id);
+    renderResults(result.stage_images);
+    const upInfo = result.upscale ? `${result.upscale.method} ${result.upscale.scale_factor}x` : 'no upscale';
+    let summary = `${result.source} | ${result.frame_count}fr | ${upInfo}`;
+    if (result.pre_correction?.noise) {
+      const n = result.pre_correction.noise;
+      summary += ` | noise: ${n.defects_corrected}/${n.defects_found} px (${n.processing_time_sec.toFixed(3)}s)`;
+    }
+    resultSummary.textContent = summary;
+    setStatus('Done', upInfo);
+  } finally {
+    _batchRunId = null;
+    _setRunningUI(false);
+    // After batch run finishes, if no corrected output is shown, fall back to placeholder.
+    if (!imageCorrected?.src || imageCorrected.src === window.location.href) {
+      setCorrectedPlaceholder();
+    }
   }
-  resultSummary.textContent = summary;
-  setStatus('Done', upInfo);
+}
+
+// User-initiated stop: cancels any active stream and any in-flight batch run.
+async function stopPipeline() {
+  if (_processingStreamId) {
+    await stopProcessingStream();
+  }
+  if (_batchRunId) {
+    try {
+      await fetchJson(`/api/pipeline/cancel?run_id=${_batchRunId}`, { method: 'POST' });
+      setStatus('Cancelling...', _batchRunId);
+    } catch (e) {
+      setStatus('Cancel failed', e.message);
+    }
+  }
+  _setRunningUI(false);
 }
 
 async function stopActiveServerStream() {
@@ -887,7 +1089,9 @@ async function startProcessingStream() {
   await stopActiveServerStream();
   setStatus('Starting stream...', '');
   const config = buildPipelineConfig();
-  if (!config.stream) config.stream = { enabled: true };
+  // buildStreamConfig() always populates the full payload (incl. block_motion);
+  // we only need to force enabled=true regardless of the checkbox.
+  if (!config.stream) config.stream = buildStreamConfig();
   config.stream.enabled = true;
   try {
     const res = await fetchJson('/api/stream/start', { method: 'POST', body: JSON.stringify(config) });
@@ -897,15 +1101,21 @@ async function startProcessingStream() {
     capToNaturalSize(imageCorrected);
     setStatus('Processing', _processingStreamId);
     _fpsPollTimer = setInterval(pollFps, 2000);
+    _setRunningUI(true);
   } catch (e) {
     setStatus('Stream error', e.message);
+    _setRunningUI(false);
   }
 }
 
 async function stopProcessingStream() {
   if (!_processingStreamId) return;
   clearInterval(_fpsPollTimer);
-  imageCorrected.removeAttribute('src');
+  // Snapshot last visible frames BEFORE tearing down MJPEG, so the previews
+  // freeze on the final received frame for post-stop diagnostics instead of
+  // going blank.
+  freezeLastFrame(imageOriginal, 'Camera idle — press Start');
+  freezeLastFrame(imageCorrected, 'No correction — press Start');
   try {
     const res = await fetchJson(`/api/stream/stop?stream_id=${_processingStreamId}`, { method: 'POST' });
     setStatus('Stopped', `${res.stats.frame_number} frames, ${res.stats.actual_fps.toFixed(1)} fps`);
@@ -913,6 +1123,7 @@ async function stopProcessingStream() {
     setStatus('Stop error', e.message);
   }
   _processingStreamId = null;
+  _setRunningUI(false);
 }
 
 async function pollFps() {
@@ -950,14 +1161,6 @@ function pushStreamConfig() {
   }, 200);
 }
 
-// Auto-start the pipeline on init or when the source changes. Debounced so
-// rapid form mutations during bootstrap don't trigger overlapping starts.
-function autoRunPipeline() {
-  clearTimeout(_autoRunDebounce);
-  _autoRunDebounce = setTimeout(() => {
-    runPipeline().catch((e) => setStatus('Failed', e.message));
-  }, 400);
-}
 
 // --- UI state — server is the single source of truth ---
 //
@@ -974,12 +1177,17 @@ const _STATE_FIELDS = [
   'fftFilterMethod', 'fftBoostFactor', 'aiModelType', 'streamStrategy', 'streamAlpha',
   'streamWindow', 'streamTargetFps', 'exposureComp', 'aiStrength',
   'noiseWindowSize', 'noiseHotThreshold',
+  'blockMotionBlockSize', 'blockMotionDownscale',
+  'blockMotionDiffThreshold', 'blockMotionBlurSigma', 'blockMotionDilateBlocks',
 ];
 const _STATE_CHECKBOXES = [
   'allowShaderFallback', 'preCorrectEnabled', 'preCorrectGamma',
-  'preCorrectWB', 'preCorrectLevels', 'motionEnabled', 'accumulationEnabled', 'upscaleEnabled',
+  'preCorrectWB', 'preCorrectLevels', 'accumulationEnabled', 'upscaleEnabled',
   'fftFilterEnabled', 'aiCorrectionEnabled', 'streamEnabled',
   'noiseEnabled', 'noiseDarkFrame', 'noiseBanding', 'noiseFlatField',
+  'blockMotionEnabled',
+  // Persisted Start/Stop intent — survives page reload.
+  'uiRunning',
 ];
 // Compatibility aliases for code that still references the old names
 const _PERSISTED_IDS = _STATE_FIELDS;
@@ -1134,7 +1342,7 @@ let _streamPollTimer = null;
 async function startStream() {
   try {
     const config = buildPipelineConfig();
-    if (!config.stream) config.stream = buildStreamConfig() || { enabled: true };
+    if (!config.stream) config.stream = buildStreamConfig();
     config.stream.enabled = true;
     const res = await fetchJson('/api/stream/start', { method: 'POST', body: JSON.stringify(config) });
     _activeStreamId = res.stream_id;
@@ -1184,31 +1392,47 @@ loadSources().then(async () => {
   updateSourceFields();
   updateModeConstraints();
   updatePipelineTypeUI();
-  // Reconnect to an already-running server-side stream, if any.
+  // Histogram polling timer is always set up; the per-tick gate checks
+  // both isUiRunning() and isCameraReady(), so a stopped session emits zero
+  // GETs until Start is pressed.
+  _startHistogramPolling();
+  setOriginalPlaceholder();
+  setCorrectedPlaceholder();
+
+  // Reconnect to an already-running server-side stream, if any. The stream
+  // surviving page reload is authoritative: if it exists, restore running UI.
   try {
     const s = await fetchJson('/api/stream/stats');
     if (s.active && s.stream_id) {
       _processingStreamId = s.stream_id;
+      if (sourceType.value === 'CAMERA') await loadCameraCapabilities();
       setOriginalLive();
       imageCorrected.src = `/api/stream/mjpeg?stream_id=${s.stream_id}`;
       capToNaturalSize(imageCorrected);
       setStatus('Processing', `${s.actual_fps.toFixed(1)} fps`);
       _fpsPollTimer = setInterval(pollFps, 2000);
-      if (sourceType.value === 'CAMERA') loadCameraCapabilities();
-      _startHistogramPolling();
+      _setRunningUI(true);  // syncs uiRunning checkbox via _patchField
       return;
     }
   } catch {}
-  setStatus('Ready', '');
-  if (sourceType.value === 'CAMERA') {
-    loadCameraCapabilities();
-    loadNoiseProfileStatus();
+
+  // No active server stream. If the user's last persisted intent was
+  // "running" but the server lost the stream (e.g., browser closed) — reset
+  // to idle. Otherwise stay in whichever state was persisted (typically Stop).
+  if (isUiRunning()) {
+    _setRunningUI(false);  // clears stale "running" flag in server state
   }
-  setOriginalLive();
-  _startHistogramPolling();
-  // Auto-run the pipeline on bootstrap per UX requirement.
-  autoRunPipeline();
+  setStatus('Ready', '');
 }).catch((e) => setStatus('Init failed', e.message));
+
+// Toolbar Start/Stop click — single button toggles based on current state.
+$('runButton')?.addEventListener('click', () => {
+  if (isPipelineRunning()) {
+    stopPipeline().catch((e) => setStatus('Failed', e.message));
+  } else {
+    runPipeline().catch((e) => setStatus('Failed', e.message));
+  }
+});
 
 // --- Histogram rendering ---
 
@@ -1299,7 +1523,10 @@ let _correctedHistograms = null;
 function _startHistogramPolling() {
   if (_histInterval) clearInterval(_histInterval);
   _histInterval = setInterval(async () => {
-    if (sourceType.value === 'CAMERA') {
+    // Poll camera histograms only when the user has the pipeline started AND
+    // the camera is confirmed available. Stop click → uiRunning=false → ticks
+    // become no-ops. Reload while stopped → ticks also no-op until Start.
+    if (isUiRunning() && isCameraReady()) {
       const idx = Number(cameraIndex.value || 0);
       try {
         const h = await fetchJson(`/api/camera/histograms?camera_index=${idx}`);

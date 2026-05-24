@@ -1,0 +1,29 @@
+[Unit]
+Description=WebcamUpscale dev server (FastAPI + uvicorn)
+Documentation=https://github.com/yavfast/WebcamUpscale
+After=network.target
+
+[Service]
+Type=simple
+WorkingDirectory=/home/yavfast/Projects/My_projects/WebcamUpscale
+ExecStart=/home/yavfast/.pyenv/versions/3.12.9/bin/uvicorn webcam_upscale.api:app --host 127.0.0.1 --port 8000
+
+# uvicorn handles SIGINT as Ctrl+C → graceful shutdown → app.on_event("shutdown")
+# (see src/webcam_upscale/api.py) → cam_pool.stop_all() releases V4L2 fds.
+KillSignal=SIGINT
+TimeoutStopSec=10
+# SIGINT to the main process, then SIGKILL the whole cgroup after the timeout.
+# Cgroup tracking guarantees that multiprocessing-fork orphans (which used to
+# survive bare SIGKILL of the supervisor and keep /dev/video0 open) are reaped
+# along with the main process — see .dev_flow/skills/runtime/camera-and-server-lifecycle.md.
+KillMode=mixed
+
+# Auto-restart on crash only — `systemctl --user stop` exits cleanly.
+Restart=on-failure
+RestartSec=2
+
+# No --reload: bulk source edits no longer trigger watchfiles wedges, since
+# restarts are now explicit via `systemctl --user restart webcam-upscale`.
+
+[Install]
+WantedBy=default.target

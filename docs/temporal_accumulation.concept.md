@@ -3,7 +3,7 @@
 > **Code:** C_TAC
 > **Status:** active
 > **Created:** 2026-05-22
-> **Updated:** 2026-05-22 (v1.0 — extracted from C_WUS)
+> **Updated:** 2026-05-24 (v1.5 — composite uses dead-zone for rolling strategies; chroma EMA mask-aware)
 > **Author:** Claude (concept phase)
 > **Owner:** yavfast
 > **Complexity:** medium
@@ -34,6 +34,13 @@
 як LOCAL_MOTION, Accumulator використовує маски статичних пікселів для накопичення
 лише стабільних областей, ігноруючи зони руху.
 
+У streaming-режимі (live RollingAccumulator) діє той самий принцип, але через
+простий блочний motion-gate з [C_MOT_03_02](./motion_analysis.concept.md#C_MOT_03_02):
+`BlockMotionDetector` порівнює поточний grayscale-blurred-downscaled кадр з
+попереднім блок-за-блоком; блоки з diff вище порогу маркуються як motion. У таких
+блоках акумулятор тимчасово вимикається — показуємо raw поточні пікселі. Це
+ортогональний механізм; за замовчуванням вимкнений (`enabled=False`).
+
 ### 1.2. Design Constraints  {#C_TAC_01_02}
 
 **Scope:**
@@ -59,7 +66,9 @@
 | FrameBuffer | [SP_TAC_01_01](./temporal_accumulation.sp.md#SP_TAC_01_01) | Буфер кадрів для часового накопичення (FIFO) |
 | AccumulationConfig | [SP_TAC_01_02](./temporal_accumulation.sp.md#SP_TAC_01_02) | Конфігурація стратегії накопичення |
 | AccumulationResult | [SP_TAC_01_03](./temporal_accumulation.sp.md#SP_TAC_01_03) | Результат накопичення: зображення та метадані |
-| MotionResult | [SP_MOT_01_01](./motion_analysis.sp.md#SP_MOT_01_01) | Результат аналізу руху (маски для mask-aware accumulation) |
+| MotionResult | [SP_MOT_01_01](./motion_analysis.sp.md#SP_MOT_01_01) | Batch-результат аналізу руху (маски для mask-aware accumulation) |
+| BlockMotionConfig | [SP_MOT_01_02](./motion_analysis.sp.md#SP_MOT_01_02) | Streaming block-motion-gate конфіг — споживається `RollingAccumulator` |
+| BlockMaskResult | [SP_MOT_01_03](./motion_analysis.sp.md#SP_MOT_01_03) | Per-frame блочна маска руху для streaming mask-aware blending |
 
 ## 3. Mechanisms  {#C_TAC_03}
 
@@ -97,7 +106,69 @@ HR grid fusion: розміщення пікселів на сітці 2x або 
 | **Max-of-min** | Максимум з попарних мінімумів | Зберігає і темні, і світлі деталі одночасно | Вищий шум у результаті |
 | **IBP (Iterative Back-Projection)** | Ітеративна мінімізація помилки реконструкції | Найвища якість | Обчислювально найдорожчий |
 
-### 3.3. Edge Cases  {#C_TAC_03_03}
+### 3.3. Streaming Block-Motion-Gated Blending  {#C_TAC_03_03_STREAM}
+
+`RollingAccumulator.update(frame)` отримує опціональний `BlockMotionConfig`. Логіка:
+
+```
+input frame
+   │
+   ▼
+zone_mask = block_detector.apply(frame)   // None if detector disabled / warmup
+   │
+   ▼
+dead_zone = zone_mask  ∨  (OR усіх мaсок, що зберігаються в буфері — _window_masks)
+   │   // dead_zone — це «всі блоки, що рухалися протягом життя буфера»
+   ▼
+для кожного past_i в _window:
+    past_i[dead_zone] := frame[dead_zone]   // перезаписуємо старі позиції рухомих блоків
+                                            // у всіх кадрах буфера на поточні
+   │
+   ▼
+blended = base_strategy.update(frame, _window)   // mean / weighted / subpixel на чистих кадрах
+   │
+   ▼
+// v1.5: composite_mask = dead_zone для rolling-стратегій
+//       (а не лише zone_mask — щоб «згасаюча» історія руху так само
+//       перекривалася сирим current frame; інакше chroma-EMA в MEAN/WEIGHTED
+//       або subpixel-warp в SUBPIXEL залишають ghost у тих пікселях.)
+composite_mask = dead_zone IF rolling ELSE zone_mask
+if composite_mask is not None:
+    np.copyto(blended, frame, where=mask3)         // in-place; motion-history → raw current
+    return blended
+else:
+    return blended
+
+// Після обробки: zone_mask додається в _window_masks паралельно з frame у _window
+// (FIFO; маска евіктується разом з відповідним кадром).
+```
+
+**Інваріанти:**
+- Якщо `BlockMotionConfig.enabled == false` (default) → поведінка біт-у-біт така ж, як до v1.1.
+- На першому кадрі `block_detector.apply` повертає `is_warmup=True` + empty mask;
+  акумулятор бленить нормально без блочних втручань.
+- Глобальний рух (вся сцена змінилася) природно покривається тим самим механізмом
+  без окремого детектора: усі блоки маркуються як motion → composite-фаза віддає
+  raw поточний кадр для всіх пікселів.
+- **Sticky history**: блок, маркований як motion у будь-якому з кадрів буфера,
+  залишається в dead_zone доти, доки відповідну маску не евіктовано FIFO. Це
+  усуває ghost trails не лише на поточному кадрі, а й у композиті, коли блок
+  щойно перестав бути motion: blended у тій позиції тепер містить лише дані,
+  записані з current frame (а не залишки старих позицій об'єкта).
+- EMA-стратегія не має багатокадрового буфера, тому sticky-history не застосовна;
+  EMA очищує свій стан лише в поточних motion-блоках і покладається на власний
+  експоненціальний розпад для забування старих позицій.
+- **(v1.5)** Composite-фаза для rolling-стратегій бере `dead_zone` як маску
+  накладання, а не лише `zone_mask`. Без цього на пікселях, які щойно вийшли з
+  motion (але ще не евіктовані з `_window_masks`), залишався ghost від двох
+  різних шляхів: chroma-EMA (`MEAN`/`WEIGHTED`) має τ ≈ 24 кадри, а тому довго
+  «тримає» стару кольорову інформацію; `SUBPIXEL` warp'ить purged-пікселі за
+  субпіксельним оффсетом кожного кадра, через що однакові значення опиняються
+  на різних HR-grid позиціях і MEAN-fuse їх розмиває. Використання `dead_zone`
+  у composite повертає raw current для всіх мolokих-history пікселів і обходить
+  обидва дефекти одним кроком.
+
+### 3.4. Edge Cases  {#C_TAC_03_03}
 
 | Scenario | Behaviour |
 |----------|-----------|
@@ -150,3 +221,8 @@ HR grid fusion: розміщення пікселів на сітці 2x або 
 | Date | Change |
 |------|--------|
 | 2026-05-22 | v1.0 — Extracted from [C_WUS](./webcam_upscale.concept.md) as standalone stage document |
+| 2026-05-24 | v1.1 — Streaming RollingAccumulator now consumes optional MotionGateConfig from [C_MOT_03_02](./motion_analysis.concept.md#C_MOT_03_02): zone mask for per-pixel blending bypass, global-motion flag for whole-frame bypass. Both independent, default off (zero-change for existing users) |
+| 2026-05-24 | v1.2 — Streaming RollingAccumulator now consumes the v1.2 `BlockMotionConfig` / `BlockMaskResult` from [C_MOT_03_02](./motion_analysis.concept.md#C_MOT_03_02). Old `MotionGateConfig` / `ZoneMaskResult` / `GlobalMotionFlag` references replaced. Internal blending purges history per-pixel where the block mask flags motion, so old-position ghosts no longer survive in the buffer. Default still off; global-motion is now subsumed by the same block detector |
+| 2026-05-24 | v1.3 — Rolling buffer now retains a parallel `_window_masks` deque of per-frame motion masks (sticky for the buffer's lifetime). Dead-zone for each purge cycle is the union of all in-buffer masks plus the current one — so a block flagged as motion in any of the last `window_size` frames stays purged until its originating mask is FIFO-evicted. Eliminates residual ghosts in `blended` when a block transitions back from motion to static |
+| 2026-05-24 | v1.4 — Detector dependency upgraded to [C_MOT v1.3](./motion_analysis.concept.md): EMA-reference detector catches slow sub-threshold drift. No accumulator code change |
+| 2026-05-24 | v1.5 — Composite phase for **rolling** strategies (MEAN, WEIGHTED, SUBPIXEL) now uses the buffer-lifetime `dead_zone` as the override mask (not just the current-frame mask). Fixes chroma-EMA ghost in MEAN/WEIGHTED (chroma had τ ≈ 24-frame time constant and was not mask-aware) and subpixel-fusion smearing in SUBPIXEL (purged frames warped to fractional positions → MEAN-fuse blur). Chroma EMA is also mask-aware now. EMA strategy unchanged. Latency-side: buffer purge + composite both switched to `np.copyto` in-place to drop one (H,W,3) float32 alloc per past frame per call |

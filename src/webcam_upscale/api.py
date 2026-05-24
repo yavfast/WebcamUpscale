@@ -65,6 +65,7 @@ class RunRecord:
     result: dict[str, Any] | None = None
     error: dict[str, Any] | None = None
     output_dir: str | None = None
+    cancel_requested: bool = False
 
 
 class CompareRequest(BaseModel):
@@ -90,27 +91,6 @@ class NoiseCalibrateRequest(BaseModel):
     hot_threshold_dark: float = 0.03
     gain_threshold: float = 0.15
     camera_alias: str | None = None
-
-
-# Whitelist of UI form fields the server will accept via PATCH /api/ui/state.
-# Keeps `.ui_state.json` from growing unbounded when a buggy or malicious
-# client posts unknown keys. Mirrors `_STATE_FIELDS` + `_STATE_CHECKBOXES`
-# in `static/app.js`.
-_UI_STATE_KEYS: frozenset[str] = frozenset({
-    "sourceType", "cameraIndex", "cameraResolution", "streamUrl", "maxFrames",
-    "fpsLimit", "timeoutSec", "pipelineType", "mode", "motionMethod",
-    "motionThreshold", "staticPixelThreshold", "minOverlapRatio",
-    "accumulationStrategy", "noiseEstimation", "subpixelFusion", "scaleFactor",
-    "upscaleMethod", "shaderRuntime", "upscaleModelPath", "deblurMethod",
-    "fftEnhance", "deblurModelPath", "fftFilterMethod", "fftBoostFactor",
-    "aiModelType", "streamStrategy", "streamAlpha", "streamWindow",
-    "streamTargetFps", "exposureComp", "aiStrength", "noiseWindowSize",
-    "noiseHotThreshold",
-    "allowShaderFallback", "preCorrectEnabled", "preCorrectGamma",
-    "preCorrectWB", "preCorrectLevels", "motionEnabled", "accumulationEnabled",
-    "upscaleEnabled", "fftFilterEnabled", "aiCorrectionEnabled", "streamEnabled",
-    "noiseEnabled", "noiseDarkFrame", "noiseBanding", "noiseFlatField",
-})
 
 
 def _ui_state_path() -> Path:
@@ -737,6 +717,10 @@ def create_app(project_root: Path | None = None, output_root: Path | None = None
             pre_frames = _capture_via_service(config.source)
 
         def callback(event: dict[str, Any]) -> None:
+            # Honor cancellation flag at every stage boundary; raises so the
+            # outer try/except marks the record as cancelled.
+            if record.cancel_requested:
+                raise WebcamUpscaleError("RUN_CANCELLED", f"Pipeline run {run_id} cancelled by client")
             source = event.get("source")
             if isinstance(source, str):
                 event = dict(event)
@@ -754,11 +738,23 @@ def create_app(project_root: Path | None = None, output_root: Path | None = None
             record.status = "completed"
             _logger.info("Pipeline %s completed: mode=%s", run_id, config.mode.value if config.mode else "flexible")
             _append_event(record, "COMPLETED", "Pipeline run completed", result=payload)
+        except WebcamUpscaleError as exc:
+            if exc.code == "RUN_CANCELLED":
+                record.status = "cancelled"
+                record.error = exc.to_dict()
+                _logger.info("Pipeline %s cancelled", run_id)
+                _append_event(record, "CANCELLED", str(exc), error=exc.to_dict())
+            else:
+                error = exc.to_dict()
+                record.error = error
+                record.status = "failed"
+                _logger.error("Pipeline %s failed: %s — %s", run_id, error["code"], error["message"])
+                _append_event(record, "FAILED", error["message"], error=error)
         except Exception as exc:  # noqa: BLE001
-            error = exc.to_dict() if isinstance(exc, WebcamUpscaleError) else {"code": "INTERNAL_ERROR", "message": str(exc), "details": {}}
+            error = {"code": "INTERNAL_ERROR", "message": str(exc), "details": {}}
             record.error = error
             record.status = "failed"
-            _logger.error("Pipeline %s failed: %s — %s", run_id, error["code"], error["message"], exc_info=not isinstance(exc, WebcamUpscaleError))
+            _logger.error("Pipeline %s failed: %s — %s", run_id, error["code"], error["message"], exc_info=True)
             _append_event(record, "FAILED", error["message"], error=error)
 
     def _execute_compare(run_id: str, request: CompareRequest) -> None:
@@ -804,6 +800,53 @@ def create_app(project_root: Path | None = None, output_root: Path | None = None
         thread.start()
         return {"run_id": run_id, "status": "started"}
 
+    @app.post("/api/pipeline/cancel")
+    async def cancel_pipeline_endpoint(run_id: str | None = None) -> dict[str, Any]:
+        """Cancel an in-flight pipeline run.
+
+        Without `run_id`, cancels every currently-running pipeline/compare record
+        and stops the active stream (if any). With `run_id`, cancels that
+        specific record. Returns the list of run IDs that were marked
+        cancelled and a flag indicating whether the active stream was stopped.
+
+        Note: setting `cancel_requested` flags the record; the actual mid-run
+        abort only takes effect at the next stage boundary in `_execute_pipeline`.
+        For live streams the cancellation is immediate via stream_manager.stop().
+        """
+        cancelled: list[str] = []
+        stream_stopped = False
+        runs = app.state.runs
+
+        targets = (
+            [run_id] if run_id else [rid for rid, rec in runs.items() if rec.status == "running"]
+        )
+        for rid in targets:
+            rec = runs.get(rid)
+            if rec is None:
+                if run_id is not None:
+                    raise HTTPException(status_code=404, detail=f"Unknown run_id: {rid}")
+                continue
+            if rec.status == "running":
+                rec.cancel_requested = True
+                cancelled.append(rid)
+
+        # Also stop the active stream — UI's "Stop" expects everything to halt.
+        # Offload to executor: stream_manager.stop joins capture+processing
+        # threads with up to ~10 s timeout and must not block the event loop.
+        active_stream_id = stream_manager.active_stream_id
+        if active_stream_id is not None:
+            loop = asyncio.get_running_loop()
+            try:
+                await loop.run_in_executor(None, stream_manager.stop, active_stream_id)
+                stream_stopped = True
+            except WebcamUpscaleError:
+                pass
+
+        return {
+            "cancelled_run_ids": cancelled,
+            "stream_stopped": stream_stopped,
+        }
+
     @app.get("/api/pipeline/status")
     async def pipeline_status(run_id: str) -> StreamingResponse:
         if run_id not in app.state.runs:
@@ -817,7 +860,7 @@ def create_app(project_root: Path | None = None, output_root: Path | None = None
                     event = record.events[last_index]
                     last_index += 1
                     yield f"data: {json.dumps(event, default=json_default)}\n\n"
-                if record.status in {"completed", "failed"}:
+                if record.status in {"completed", "failed", "cancelled"}:
                     final_payload = record.result or {"status": record.status, "error": record.error}
                     yield f"data: {json.dumps({'stage': 'FINAL', 'payload': final_payload}, default=json_default)}\n\n"
                     break
@@ -866,6 +909,7 @@ def create_app(project_root: Path | None = None, output_root: Path | None = None
 
     # --- Stream endpoints ---
     stream_manager = StreamManager()
+    app.state.stream_manager = stream_manager  # exposed for diagnostics + tests
 
     @app.post("/api/stream/start")
     async def stream_start(config: PipelineConfig) -> dict[str, Any]:
@@ -995,11 +1039,10 @@ def create_app(project_root: Path | None = None, output_root: Path | None = None
 
     @app.patch("/api/ui/state")
     async def ui_state_patch(patch: dict[str, Any]) -> dict[str, Any]:
-        accepted = {k: v for k, v in patch.items() if k in _UI_STATE_KEYS}
         with ui_state_lock:
-            if not accepted:
+            if not patch:
                 return {"revision": ui_state["revision"], "fields": dict(ui_state["fields"])}
-            ui_state["fields"].update(accepted)
+            ui_state["fields"].update(patch)
             ui_state["revision"] += 1
             _save_ui_state_to_disk(ui_state)
             return {"revision": ui_state["revision"], "fields": dict(ui_state["fields"])}

@@ -11,9 +11,23 @@
 Камера стає недоступною до фізичного reconnect USB. Це незворотня
 проблема без root-доступу.
 
-## Як зупиняти сервер
+## Як зупиняти / перезапускати сервер
 
-Єдиний дозволений спосіб:
+### Preferred: через systemd --user юніт
+
+Якщо встановлено `~/.config/systemd/user/webcam-upscale.service` (див.
+[server-auto-restart](./server-auto-restart.md) для деталей):
+
+```bash
+systemctl --user stop webcam-upscale       # graceful stop
+systemctl --user restart webcam-upscale    # graceful restart (~0.3s)
+```
+
+Юніт надсилає `SIGINT` (= Ctrl+C path uvicorn), `on_event("shutdown")` звільняє
+камеру, через 10 s якщо ще живий — SIGKILL усій cgroup юніта (orphans
+multiprocessing-fork нащадків теж приберуться автоматично).
+
+### Fallback: HTTP-endpoint (якщо юніта немає)
 
 ```bash
 curl -s -X POST http://127.0.0.1:8000/api/shutdown
@@ -26,9 +40,17 @@ Endpoint `POST /api/shutdown`:
 
 ## Як запускати сервер
 
-1. Перевірити: `curl -s http://127.0.0.1:8000/api/sources` — якщо відповідає, сервер вже працює
-2. Якщо сервер вже є — зупинити через `POST /api/shutdown`, дочекатись завершення
-3. Запустити: `uvicorn webcam_upscale.api:app --reload --port 8000`
+### Preferred:
+
+```bash
+systemctl --user start webcam-upscale
+```
+
+### Fallback:
+
+1. Перевірити: `curl -s -m 2 http://127.0.0.1:8000/api/sources` — якщо відповідає, сервер вже працює.
+2. Якщо сервер вже є — зупинити через `POST /api/shutdown`, дочекатись завершення.
+3. Запустити: `uvicorn webcam_upscale.api:app --host 127.0.0.1 --port 8000` (без `--reload` для bulk-edit сесій).
 
 ## Якщо порт зайнятий мертвим процесом
 

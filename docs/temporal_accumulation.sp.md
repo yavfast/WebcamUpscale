@@ -3,10 +3,10 @@
 > **Code:** SP_TAC
 > **Status:** active
 > **Created:** 2026-05-22
-> **Updated:** 2026-05-22 (v1.0 — extracted from SP_WUS)
+> **Updated:** 2026-05-24 (v1.5 — composite uses buffer-lifetime dead-zone for rolling strategies; chroma EMA mask-aware)
 >
 > **Concept:** [C_TAC](./temporal_accumulation.concept.md)
-> **Depends on specs:** [SP_WUS](./webcam_upscale.sp.md) (shared types: Frame, PipelineConfig)
+> **Depends on specs:** [SP_WUS](./webcam_upscale.sp.md) (shared types: Frame, PipelineConfig), [SP_MOT](./motion_analysis.sp.md) (BlockMotionConfig, BlockMaskResult)
 > **Used by specs:** [SP_WUS](./webcam_upscale.sp.md)
 > **Plan:** [temporal_accumulation.plan.md](./temporal_accumulation.plan.md)
 >
@@ -88,6 +88,85 @@ Invariants:
 - `offsets` заповнений тільки при `strategy == SUBPIXEL`
 
 ## 02. Contracts  {#SP_TAC_02}
+
+### 02_02. UpdateRollingAccumulator  {#SP_TAC_02_02}
+
+Streaming-режимний контракт (per-frame). На відміну від [SP_TAC_02_01](#SP_TAC_02_01),
+кадри обробляються одиночно. Опціональний block-motion-gate з
+[SP_MOT_01_02](./motion_analysis.sp.md#SP_MOT_01_02) визначає, у яких блоках
+змішування акумулятором тимчасово вимикається.
+
+Input (per-frame):
+| Parameter | Type | Required | Default | Constraints | Description |
+|-----------|------|----------|---------|-------------|-------------|
+| frame | ndarray[H, W, C] | yes | — | uint8 RGB; стабільний (H, W, C) протягом стріму | Поточний кадр |
+| block_detector | BlockMotionDetector or null | no | null | per-stream stateful instance from [SP_MOT_02_02](./motion_analysis.sp.md#SP_MOT_02_02) | Якщо задано — викликати `apply(frame)` для отримання блочної маски |
+
+Output:
+| Field | Type | Description |
+|-------|------|-------------|
+| accumulated | ndarray[H, W, C] | Результат: blended або mask-blended (motion-блоки = raw current frame) |
+
+Processing logic (pseudocode):
+
+    FUNCTION update(frame, block_detector?):
+        zone_mask = None
+        IF block_detector IS NOT NULL:
+            result = block_detector.apply(frame)
+            IF NOT result.is_warmup:
+                zone_mask = result.mask
+
+        // base strategy receives the mask. For rolling buffer strategies
+        // (MEAN/WEIGHTED/SUBPIXEL) it builds a dead_zone = OR(zone_mask,
+        // every mask still in _window_masks) and overwrites all in-buffer
+        // frames at dead_zone with `frame` before computing the blend.
+        // Then it appends `frame` to _window AND `zone_mask` to _window_masks
+        // in lockstep (both FIFO with maxlen = window_size). The strategy
+        // also stashes dead_zone on self._last_dead_zone for the composite
+        // phase below.
+        blended = base_strategy.update(frame, zone_mask)
+
+        // [SP_TAC_02_02 v1.5] Composite mask selection:
+        //   - EMA: current-frame mask only (no buffer history to mind).
+        //   - Rolling: buffer-lifetime dead_zone — overrides EVERY pixel
+        //     that has been flagged motion within the last window_size
+        //     frames. Fixes chroma ghost (chroma-EMA carries old colour
+        //     for ~24 frames in MEAN/WEIGHTED) and subpixel-fusion
+        //     smearing (purged-but-warped pixels in SUBPIXEL).
+        composite_mask = self._last_dead_zone IF rolling ELSE zone_mask
+
+        IF composite_mask IS NOT NULL:
+            mask_3d = composite_mask[:, :, NEWAXIS]
+            np.copyto(blended, frame, where=mask_3d)  // in-place
+            RETURN blended
+        RETURN blended
+
+Invariants:
+- Якщо `block_detector` is null → результат побітово такий же, як
+  `base_strategy.update(frame)` (zero-change for existing users).
+- На першому кадрі (`is_warmup=True`) маска ігнорується, працює лише base strategy.
+- Глобальний рух (вся сцена змінилася) природно дає mask ≈ all-True; composite
+  поверне `frame` як є — окремий global-shift детектор не потрібен.
+- **Buffer-lifetime mask history**: `_window_masks` is a deque parallel to
+  `_window` with identical `maxlen`. A motion block stays in the dead-zone of
+  every subsequent purge until its mask falls out of `_window_masks` via FIFO.
+  This eliminates residual ghosts in `blended` after a block returns from motion
+  to static — its buffer entries have already been overwritten with successive
+  current frames.
+- EMA strategy has no multi-frame buffer; mask history does not apply. EMA
+  relies on its exponential decay to forget pre-motion state.
+- **Composite mask is dead-zone for rolling strategies (v1.5)**: rolling
+  strategies stash `_last_dead_zone` after each call; `update()` uses it
+  (not just the current-frame mask) so motion-history pixels show the raw
+  current frame. Required because: (a) chroma EMA in MEAN/WEIGHTED has a
+  ~24-frame time constant and would leak old colour onto pixels that just
+  exited motion; (b) SUBPIXEL fusion warps purged frames by their estimated
+  subpixel shift, smearing the "frame N value at slightly different HR-grid
+  positions" — bypassing fused output at the dead-zone removes the smear.
+- **Chroma EMA mask-aware reset (v1.5)**: rolling-mean and rolling-weighted
+  apply `np.copyto(result_cr, cr_cur, where=dead_zone)` on each update, so
+  the chroma state at history pixels never drifts away from current frame
+  chroma. Matches EMA strategy's existing mask-aware reset semantics.
 
 ### 02_01. AccumulateFrames  {#SP_TAC_02_01}
 
@@ -236,3 +315,8 @@ Processing logic (pseudocode):
 | Date | Change |
 |------|--------|
 | 2026-05-22 | v1.0 — Extracted from [SP_WUS](./webcam_upscale.sp.md) as standalone stage specification |
+| 2026-05-24 | v1.1 — Added streaming-mode contract UpdateRollingAccumulator [SP_TAC_02_02] consuming optional ZoneMotionDetector/GlobalMotionDetector from [SP_MOT](./motion_analysis.sp.md). Backwards-compatible: both detectors default null |
+| 2026-05-24 | v1.2 — UpdateRollingAccumulator [SP_TAC_02_02] reworked to consume a single optional `BlockMotionDetector` (replaces ZoneMotionDetector + GlobalMotionDetector). Same contract shape (returns ndarray); composite phase replaces motion blocks with raw current frame |
+| 2026-05-24 | v1.3 — UpdateRollingAccumulator [SP_TAC_02_02] now maintains a parallel `_window_masks` deque (FIFO of per-frame motion masks). Purge dead-zone is the union of every mask still in the buffer plus the current one — so motion is sticky for the buffer's lifetime. Composite phase unchanged |
+| 2026-05-24 | v1.4 — Detector dependency upgraded to [SP_MOT v1.3](./motion_analysis.sp.md): `BlockMotionDetector` now tracks scene via self-maintained EMA reference (catches slow sub-threshold drift). No accumulator code change — contract surface stable, ghost-reduction is purely a detector-side fix |
+| 2026-05-24 | v1.5 — `UpdateRollingAccumulator` composite now uses the buffer-lifetime `dead_zone` (not just the current frame's mask) for **rolling** strategies (MEAN, WEIGHTED, SUBPIXEL). Fixes chroma-EMA ghost on MEAN/WEIGHTED (chroma had a ~24-frame time constant and was not mask-aware) and subpixel-fusion smearing on SUBPIXEL (warped past frames' purged pixels landed at fractional positions, blurring after MEAN fuse). Chroma EMA in MEAN/WEIGHTED is also mask-aware now (`np.copyto(result_cr, cr_cur, where=dead_zone)`). Latency-side optimizations included: buffer purge uses `np.copyto` in-place instead of `np.where`-with-alloc, and composite likewise — eliminates one (H,W,3) float32 allocation per past frame per call. EMA strategy unchanged. Contract surface unchanged |

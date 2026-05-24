@@ -29,6 +29,8 @@ from .pre_correction import pre_correct_image
 TYPE_CHECKING = False
 if TYPE_CHECKING:
     from .camera_service import CameraService
+    from .models import BlockMotionConfig
+    from .motion import BlockMotionDetector
 from .upscale import upscale_image
 from .utils import to_float32
 
@@ -47,7 +49,11 @@ class StreamStats:
 
 
 class RollingAccumulator:
-    """Incremental accumulation for stream mode with chroma-aware denoising."""
+    """Incremental accumulation for stream mode with chroma-aware denoising.
+
+    Optionally gated by a streaming block-motion detector (see [SP_TAC_02_02]):
+    motion blocks output the raw current frame; static blocks accumulate.
+    """
 
     CHROMA_FACTOR = 0.25
 
@@ -60,7 +66,77 @@ class RollingAccumulator:
         self._result_cr: np.ndarray | None = None
         self._result_cb: np.ndarray | None = None
         self._window: deque[np.ndarray] = deque(maxlen=self._window_size)
+        # Parallel deque of motion masks (bool ndarray (H, W)) for each frame
+        # stored in `_window`. `None` slots mean "no mask was active when this
+        # frame was added". Used to build a union-of-masks dead zone across the
+        # full buffer lifetime — see _make_dead_zone().
+        self._window_masks: deque["np.ndarray | None"] = deque(maxlen=self._window_size)
         self._running_sum: np.ndarray | None = None
+        # [SP_TAC_02_02 v1.5] Dead-zone snapshot from the most recent rolling
+        # strategy call — used by `update()` for the final composite so
+        # buffer-history motion pixels show the raw current frame (bypassing
+        # the smeared subpixel-fused / chroma-EMA blended output entirely).
+        # EMA strategy doesn't populate this (no buffer history).
+        self._last_dead_zone: np.ndarray | None = None
+        # [SP_TAC_02_02] Block-motion gate state — default None (no gating)
+        self._block_motion_config: "BlockMotionConfig | None" = None
+        self._block_detector: "BlockMotionDetector | None" = None
+        self.apply_block_motion(config.block_motion)
+
+    def _make_dead_zone(
+        self, current_mask: "np.ndarray | None", shape_hw: tuple[int, int],
+    ) -> "np.ndarray | None":
+        """Union of the current-frame motion mask with every motion mask still
+        living in `_window_masks`. Returns None when there is nothing to purge.
+
+        This makes motion detection **sticky for the buffer's lifetime**: once
+        a block is marked motion in any frame currently in the buffer, that
+        position keeps getting overwritten with the latest current frame in
+        every past entry until the originating mask is evicted via FIFO.
+        """
+        parts: list[np.ndarray] = []
+        for m in self._window_masks:
+            if m is not None and m.shape == shape_hw:
+                parts.append(m)
+        if current_mask is not None and current_mask.shape == shape_hw:
+            parts.append(current_mask)
+        if not parts:
+            return None
+        out = parts[0].copy()
+        for m in parts[1:]:
+            out |= m
+        return out
+
+    def _push_mask(self, mask: "np.ndarray | None") -> None:
+        """Append a mask slot in sync with `_window.append`. Must be called
+        immediately after each `self._window.append(frame)` to keep the two
+        deques aligned."""
+        self._window_masks.append(mask)
+
+    def apply_block_motion(self, block_motion: "BlockMotionConfig | None") -> None:
+        """(Re)build the block-motion detector from config. Called on init and
+        on hot config update — any change in any knob rebuilds the detector
+        from scratch (warmup restarts)."""
+        from .motion import create_block_motion_detector
+        prev = self._block_motion_config
+        if prev is not None and block_motion is not None and prev == block_motion:
+            return  # no change, keep state
+        self._block_motion_config = block_motion
+        if block_motion is None or not block_motion.enabled:
+            self._block_detector = None
+            # Drop stored masks so they stop influencing future purges.
+            self._window_masks.clear()
+            # Repopulate parallel slots with None so the deques stay aligned
+            # with `_window` (length-wise).
+            for _ in range(len(self._window)):
+                self._window_masks.append(None)
+            return
+        self._block_detector = create_block_motion_detector(block_motion)
+        # When (re)enabling, reset accumulated mask history: any previous
+        # state would be from a different config and stale.
+        self._window_masks.clear()
+        for _ in range(len(self._window)):
+            self._window_masks.append(None)
 
     @staticmethod
     def _rgb_to_ycrcb(rgb: np.ndarray) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
@@ -74,21 +150,87 @@ class RollingAccumulator:
 
     def update(self, frame: np.ndarray) -> np.ndarray:
         f = to_float32(frame)
-        if self._strategy == StreamAccumulationStrategy.EMA:
-            return self._update_ema(f)
-        elif self._strategy == StreamAccumulationStrategy.ROLLING_MEAN:
-            return self._update_rolling_mean(f)
-        elif self._strategy == StreamAccumulationStrategy.ROLLING_SUBPIXEL:
-            return self._update_rolling_subpixel(f)
-        else:
-            return self._update_rolling_weighted(f)
 
-    def _update_ema(self, frame: np.ndarray) -> np.ndarray:
+        # [SP_TAC_02_02] Streaming block-motion gate (single detector, optional)
+        zone_mask: np.ndarray | None = None
+        if self._block_detector is not None:
+            # Detector expects uint8 RGB; reconstruct from the float32 input.
+            frame_uint8 = (np.clip(f, 0.0, 1.0) * 255.0).astype(np.uint8)
+            zone = self._block_detector.apply(frame_uint8)
+            # Skip the mask on the first frame (no reference yet — empty mask).
+            if not zone.is_warmup and zone.mask.shape == f.shape[:2]:
+                zone_mask = zone.mask
+
+        # Reset the dead-zone snapshot — only rolling strategies populate it.
+        self._last_dead_zone = None
+
+        # Base strategy blending — pass zone_mask so internal state at motion
+        # pixels is reset/purged rather than carrying ghost data forward.
+        if self._strategy == StreamAccumulationStrategy.EMA:
+            blended = self._update_ema(f, zone_mask)
+        elif self._strategy == StreamAccumulationStrategy.ROLLING_MEAN:
+            blended = self._update_rolling_mean(f, zone_mask)
+        elif self._strategy == StreamAccumulationStrategy.ROLLING_SUBPIXEL:
+            blended = self._update_rolling_subpixel(f, zone_mask)
+        else:
+            blended = self._update_rolling_weighted(f, zone_mask)
+
+        # [SP_TAC_02_02 v1.5] Composite mask selection:
+        #   - EMA: just the current-frame mask (no buffer history to mind).
+        #   - Rolling strategies: the buffer-lifetime dead_zone — purged past
+        #     frames still influence the blended output for window_size frames
+        #     after they hit, so we need to override those pixels with the
+        #     raw current frame, not just pixels flagged in this frame.
+        #     This fixes chroma ghost (MEAN/WEIGHTED) and subpixel smearing
+        #     (SUBPIXEL warps purged pixels to fractional positions → blur).
+        composite_mask = (
+            self._last_dead_zone
+            if self._last_dead_zone is not None
+            else zone_mask
+        )
+
+        # Final compositing: composite_mask pixels take the current raw frame.
+        # ROLLING_SUBPIXEL produces a 2× upscaled output, so the mask is
+        # upsampled via NEAREST and `f` is bicubic-upscaled to match.
+        if composite_mask is not None:
+            if blended.shape[:2] == f.shape[:2]:
+                mask3 = (
+                    composite_mask[:, :, np.newaxis]
+                    if blended.ndim == 3
+                    else composite_mask
+                )
+                # In-place copy where True — avoids a fresh 3-channel float32
+                # alloc per frame.
+                np.copyto(blended, f, where=mask3)
+                return blended
+            bh, bw = blended.shape[:2]
+            mh, mw = composite_mask.shape
+            if bh % mh == 0 and bw % mw == 0 and bh // mh == bw // mw:
+                mask_hr = cv2.resize(
+                    composite_mask.astype(np.uint8), (bw, bh),
+                    interpolation=cv2.INTER_NEAREST,
+                ).astype(bool)
+                f_hr = cv2.resize(f, (bw, bh), interpolation=cv2.INTER_CUBIC)
+                mask3 = mask_hr[:, :, np.newaxis] if blended.ndim == 3 else mask_hr
+                np.copyto(blended, f_hr, where=mask3)
+                return blended
+
+        return blended
+
+    def _update_ema(self, frame: np.ndarray, mask: np.ndarray | None = None) -> np.ndarray:
+        """EMA blend with optional motion-mask state purge.
+
+        Where ``mask`` is True, the EMA state is reset to the current frame's
+        value rather than blended — this prevents ghost trails from carrying
+        forward when the moving object leaves the zone.
+        """
         if frame.ndim < 3 or frame.shape[2] != 3:
             if self._result is None:
                 self._result = frame.copy()
             else:
                 self._result = self._alpha * frame + (1.0 - self._alpha) * self._result
+                if mask is not None and mask.shape == frame.shape[:2]:
+                    self._result = np.where(mask, frame, self._result)
             return self._result
 
         y, cr, cb = self._rgb_to_ycrcb(frame)
@@ -102,10 +244,43 @@ class RollingAccumulator:
             self._result_y = self._alpha * y + (1.0 - self._alpha) * self._result_y
             self._result_cr = chroma_alpha * cr + (1.0 - chroma_alpha) * self._result_cr
             self._result_cb = chroma_alpha * cb + (1.0 - chroma_alpha) * self._result_cb
+            if mask is not None and mask.shape == y.shape:
+                self._result_y = np.where(mask, y, self._result_y)
+                self._result_cr = np.where(mask, cr, self._result_cr)
+                self._result_cb = np.where(mask, cb, self._result_cb)
 
         return self._ycrcb_to_rgb(self._result_y, self._result_cr, self._result_cb)
 
-    def _update_rolling_mean(self, frame: np.ndarray) -> np.ndarray:
+    def _purge_window_dead_zone(
+        self, dead_zone: np.ndarray, frame: np.ndarray,
+    ) -> None:
+        """In-place overwrite of every buffered past frame at the dead_zone
+        pixels with the current frame's values. Uses np.copyto to avoid the
+        per-iteration (H, W, 3) allocation that np.where would do."""
+        mask_b = dead_zone[:, :, np.newaxis] if frame.ndim == 3 else dead_zone
+        for past in self._window:
+            if past.shape == frame.shape:
+                np.copyto(past, frame, where=mask_b)
+
+    def _update_rolling_mean(
+        self, frame: np.ndarray, mask: np.ndarray | None = None,
+    ) -> np.ndarray:
+        """Rolling-mean blend with buffer-lifetime motion-mask purge.
+
+        The dead zone is the union of every motion mask still in the buffer
+        plus the current frame's mask. All buffered frames have their
+        dead-zone pixels overwritten with the current frame before the new
+        mean is computed — so a block flagged as motion in any of the last
+        ``window_size`` frames stays purged until that mask is evicted.
+        """
+        dead_zone = self._make_dead_zone(mask, frame.shape[:2])
+        if dead_zone is not None and self._window:
+            self._purge_window_dead_zone(dead_zone, frame)
+            # Buffer mutated — running_sum must be rebuilt from scratch.
+            self._running_sum = None
+        # Stash for the composite step in update().
+        self._last_dead_zone = dead_zone
+
         if self._running_sum is None:
             self._running_sum = sum(
                 (f.astype(np.float64) for f in self._window),
@@ -115,6 +290,7 @@ class RollingAccumulator:
         if len(self._window) == self._window.maxlen:
             self._running_sum -= self._window[0]
         self._window.append(frame)
+        self._push_mask(mask)
         self._running_sum += frame
         rgb_mean = (self._running_sum / len(self._window)).astype(np.float32)
 
@@ -122,19 +298,37 @@ class RollingAccumulator:
             return rgb_mean
 
         y_mean, _, _ = self._rgb_to_ycrcb(rgb_mean)
-        y_cur, cr_cur, cb_cur = self._rgb_to_ycrcb(frame)
+        _y_cur, cr_cur, cb_cur = self._rgb_to_ycrcb(frame)
         chroma_alpha = 1.0 / max(len(self._window) / self.CHROMA_FACTOR, 1.0)
-        if self._result_cr is None:
-            self._result_cr = cr_cur.copy()
-            self._result_cb = cb_cur.copy()
+        prev_cr, prev_cb = self._result_cr, self._result_cb
+        if prev_cr is None or prev_cb is None:
+            cr_new, cb_new = cr_cur.copy(), cb_cur.copy()
         else:
-            self._result_cr = chroma_alpha * cr_cur + (1.0 - chroma_alpha) * self._result_cr
-            self._result_cb = chroma_alpha * cb_cur + (1.0 - chroma_alpha) * self._result_cb
+            cr_new = chroma_alpha * cr_cur + (1.0 - chroma_alpha) * prev_cr
+            cb_new = chroma_alpha * cb_cur + (1.0 - chroma_alpha) * prev_cb
+            # [SP_TAC_02_02 v1.5] Chroma EMA is mask-aware. Reset to current
+            # chroma at every dead-zone pixel — otherwise the long chroma
+            # time-constant (~1/(window/CHROMA_FACTOR) ≈ 0.04 / 24 frames)
+            # carries the old colour forward, producing a visible chroma
+            # ghost after motion ends.
+            if dead_zone is not None and dead_zone.shape == cr_cur.shape:
+                np.copyto(cr_new, cr_cur, where=dead_zone)
+                np.copyto(cb_new, cb_cur, where=dead_zone)
+        self._result_cr, self._result_cb = cr_new, cb_new
 
-        return self._ycrcb_to_rgb(y_mean, self._result_cr, self._result_cb)
+        return self._ycrcb_to_rgb(y_mean, cr_new, cb_new)
 
-    def _update_rolling_weighted(self, frame: np.ndarray) -> np.ndarray:
+    def _update_rolling_weighted(
+        self, frame: np.ndarray, mask: np.ndarray | None = None,
+    ) -> np.ndarray:
+        # Purge buffer-lifetime motion zones from past entries — see _update_rolling_mean.
+        dead_zone = self._make_dead_zone(mask, frame.shape[:2])
+        if dead_zone is not None and self._window:
+            self._purge_window_dead_zone(dead_zone, frame)
+        self._last_dead_zone = dead_zone
+
         self._window.append(frame)
+        self._push_mask(mask)
         n = len(self._window)
         weights = np.arange(1, n + 1, dtype=np.float32)
         weights /= weights.sum()
@@ -147,19 +341,34 @@ class RollingAccumulator:
             return rgb_w
 
         y_w, _, _ = self._rgb_to_ycrcb(rgb_w)
-        y_cur, cr_cur, cb_cur = self._rgb_to_ycrcb(frame)
+        _y_cur, cr_cur, cb_cur = self._rgb_to_ycrcb(frame)
         chroma_alpha = weights[-1] * self.CHROMA_FACTOR
-        if self._result_cr is None:
-            self._result_cr = cr_cur.copy()
-            self._result_cb = cb_cur.copy()
+        prev_cr, prev_cb = self._result_cr, self._result_cb
+        if prev_cr is None or prev_cb is None:
+            cr_new, cb_new = cr_cur.copy(), cb_cur.copy()
         else:
-            self._result_cr = chroma_alpha * cr_cur + (1.0 - chroma_alpha) * self._result_cr
-            self._result_cb = chroma_alpha * cb_cur + (1.0 - chroma_alpha) * self._result_cb
+            cr_new = chroma_alpha * cr_cur + (1.0 - chroma_alpha) * prev_cr
+            cb_new = chroma_alpha * cb_cur + (1.0 - chroma_alpha) * prev_cb
+            # [SP_TAC_02_02 v1.5] Chroma EMA mask-aware reset (see rolling-mean comment).
+            if dead_zone is not None and dead_zone.shape == cr_cur.shape:
+                np.copyto(cr_new, cr_cur, where=dead_zone)
+                np.copyto(cb_new, cb_cur, where=dead_zone)
+        self._result_cr, self._result_cb = cr_new, cb_new
 
-        return self._ycrcb_to_rgb(y_w, self._result_cr, self._result_cb)
+        return self._ycrcb_to_rgb(y_w, cr_new, cb_new)
 
-    def _update_rolling_subpixel(self, frame: np.ndarray) -> np.ndarray:
+    def _update_rolling_subpixel(
+        self, frame: np.ndarray, mask: np.ndarray | None = None,
+    ) -> np.ndarray:
+        # Purge buffer-lifetime motion zones from past entries before fusion —
+        # see _update_rolling_mean.
+        dead_zone = self._make_dead_zone(mask, frame.shape[:2])
+        if dead_zone is not None and self._window:
+            self._purge_window_dead_zone(dead_zone, frame)
+        self._last_dead_zone = dead_zone
+
         self._window.append(frame)
+        self._push_mask(mask)
         if len(self._window) < 2:
             return frame
         from .accumulation import _fuse_on_hr_grid
@@ -431,9 +640,16 @@ class _StreamContext:
                     new_win = sc.accumulation_window
                     if accumulator._window.maxlen != new_win:
                         old = list(accumulator._window)
+                        old_masks = list(accumulator._window_masks)
                         accumulator._window = deque(old[-new_win:], maxlen=new_win)
+                        accumulator._window_masks = deque(
+                            old_masks[-new_win:], maxlen=new_win,
+                        )
                         accumulator._window_size = new_win
                         accumulator._running_sum = None
+                    # Hot-update block-motion gate on config change (rebuilds detector only
+                    # if BlockMotionConfig differs from the previously applied one).
+                    accumulator.apply_block_motion(sc.block_motion)
                     current = accumulator.update(current)
 
                 # Upscale

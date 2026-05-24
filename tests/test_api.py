@@ -88,3 +88,70 @@ def test_api_capture_preview_url_is_routable(root_dir: Path, synthetic_directory
 
     preview_response = client.get(preview_url)
     assert preview_response.status_code == 200
+
+
+def test_api_pipeline_cancel_empty_state(root_dir: Path, tmp_path: Path) -> None:
+    app = create_app(project_root=root_dir, output_root=tmp_path / "output")
+    client = TestClient(app)
+
+    r = client.post("/api/pipeline/cancel")
+    assert r.status_code == 200
+    body = r.json()
+    assert body == {"cancelled_run_ids": [], "stream_stopped": False}
+
+
+def test_api_pipeline_cancel_unknown_run_id(root_dir: Path, tmp_path: Path) -> None:
+    app = create_app(project_root=root_dir, output_root=tmp_path / "output")
+    client = TestClient(app)
+
+    r = client.post("/api/pipeline/cancel", params={"run_id": "missing"})
+    assert r.status_code == 404
+    assert "missing" in r.json()["detail"]
+
+
+def test_api_pipeline_cancel_marks_running_run(root_dir: Path, tmp_path: Path) -> None:
+    app = create_app(project_root=root_dir, output_root=tmp_path / "output")
+    client = TestClient(app)
+    # Seed a fake running record (real run would race the cancellation).
+    from webcam_upscale.api import RunRecord
+    app.state.runs["seed"] = RunRecord(kind="pipeline", status="running")
+
+    r = client.post("/api/pipeline/cancel", params={"run_id": "seed"})
+    assert r.status_code == 200
+    assert r.json()["cancelled_run_ids"] == ["seed"]
+    assert app.state.runs["seed"].cancel_requested is True
+
+
+def test_api_pipeline_cancel_stops_stream_via_executor(
+    root_dir: Path, tmp_path: Path, monkeypatch
+) -> None:
+    """Patch StreamManager before create_app so the endpoint's closure binds
+    to our fake. Verifies that cancel offloads stop() to executor (non-blocking)
+    and reports stream_stopped=True.
+    """
+    from webcam_upscale import api as api_module
+
+    class _FakeStreamManager:
+        def __init__(self) -> None:
+            self.stop_calls: list[str] = []
+            self._sid: str | None = "fake-sid"
+
+        @property
+        def active_stream_id(self) -> str | None:
+            return self._sid
+
+        def stop(self, stream_id: str) -> dict[str, str]:
+            self.stop_calls.append(stream_id)
+            self._sid = None
+            return {"stream_id": stream_id}
+
+    monkeypatch.setattr(api_module, "StreamManager", _FakeStreamManager)
+    app = api_module.create_app(project_root=root_dir, output_root=tmp_path / "output")
+    client = TestClient(app)
+
+    r = client.post("/api/pipeline/cancel")
+    assert r.status_code == 200
+    assert r.json()["stream_stopped"] is True
+    assert app.state.stream_manager.stop_calls == ["fake-sid"]
+
+

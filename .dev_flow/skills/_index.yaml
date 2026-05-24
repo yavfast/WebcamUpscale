@@ -1,0 +1,6 @@
+updated: 2026-05-24
+
+domains:
+  - path: runtime/
+    description: Camera (V4L2) ownership, uvicorn dev-server lifecycle, graceful shutdown, recovery from wedged states
+    topics: [camera, V4L2, uvicorn, reload, shutdown, kill, fuser, uvcvideo, dev-server, lifecycle]

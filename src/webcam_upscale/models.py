@@ -1193,6 +1193,33 @@ class PipelineStageFlags(ModelBase):
         return self
 
 
+# [SP_MOT_01_02] BlockMotionConfig — streaming block frame-diff motion gate
+class BlockMotionConfig(ModelBase):
+    enabled: bool = False
+    block_size: int = 8
+    downscale: int = 4
+    diff_threshold: float = 0.04
+    blur_sigma: float = 1.0
+    dilate_blocks: int = 1
+    ref_alpha: float = 0.1
+
+    @model_validator(mode="after")
+    def validate_block_motion(self) -> "BlockMotionConfig":
+        if self.block_size not in (4, 8, 16, 32):
+            raise ValueError("block_size must be 4, 8, 16 or 32")
+        if self.downscale not in (1, 2, 4, 8):
+            raise ValueError("downscale must be 1, 2, 4 or 8")
+        if not 0.001 <= self.diff_threshold <= 0.5:
+            raise ValueError("diff_threshold must be in [0.001, 0.5]")
+        if not 0.0 <= self.blur_sigma <= 3.0:
+            raise ValueError("blur_sigma must be in [0.0, 3.0]")
+        if not 0 <= self.dilate_blocks <= 4:
+            raise ValueError("dilate_blocks must be in [0, 4]")
+        if not 0.001 <= self.ref_alpha <= 1.0:
+            raise ValueError("ref_alpha must be in [0.001, 1.0]")
+        return self
+
+
 # [SP_WUS_01_28] StreamConfig — video stream mode configuration
 class StreamConfig(ModelBase):
     enabled: bool = False
@@ -1201,6 +1228,7 @@ class StreamConfig(ModelBase):
     ema_alpha: float = 0.3
     input_queue_capacity: int = 3
     target_fps: float = 15.0
+    block_motion: BlockMotionConfig = Field(default_factory=BlockMotionConfig)
 
     @model_validator(mode="after")
     def validate_stream_config(self) -> "StreamConfig":

@@ -1,9 +1,9 @@
 # Implementation Plan: Motion Analysis  {#PL_MOT}
 
 > **Code:** PL_MOT
-> **Status:** completed
+> **Status:** in-progress
 > **Created:** 2026-05-22
-> **Updated:** 2026-05-22 (v1.0 — extracted from PL_WUS)
+> **Updated:** 2026-05-24 (v1.3 — Phase 2 detector reference upgraded to self-maintained EMA; dilate_blocks default 0 → 1)
 >
 > **Concept:** [C_MOT](./motion_analysis.concept.md)
 > **Specification:** [SP_MOT](./motion_analysis.sp.md)
@@ -29,6 +29,7 @@
 ## Progress
 
 - [x] Phase 1 — Motion detection (AnalyzeMotion contract)
+- [ ] Phase 2 — Streaming block-motion gate (`BlockMotionDetector`)
 
 ## Phases
 
@@ -63,14 +64,59 @@ Notes:
 - Static mask: `np.abs(a - b).mean(axis=2) < static_pixel_threshold`
 - Конвертація BGR → RGB при захопленні (OpenCV за замовчуванням BGR)
 
+### Phase 2 — Streaming block-motion gate (`motion.py`)
+
+**Depends on:** Phase 1; PL_TAC Phase 2 consumes the output.
+**Implements:** [SP_MOT_02_02](./motion_analysis.sp.md#SP_MOT_02_02) CreateBlockMotionDetector,
+[SP_MOT_01_02](./motion_analysis.sp.md#SP_MOT_01_02) BlockMotionConfig,
+[SP_MOT_01_03](./motion_analysis.sp.md#SP_MOT_01_03) BlockMaskResult.
+
+What to implement:
+| Class | Module | Backend |
+|-------|--------|---------|
+| `BlockMotionDetector` | motion.py | `cv2.cvtColor` + `cv2.GaussianBlur` + `cv2.resize` + NumPy abs/where + (default) `cv2.dilate` |
+| `create_block_motion_detector(config) -> BlockMotionDetector \| None` | motion.py | factory; returns None when `enabled=False` |
+
+Pseudocode sketch — see [SP_MOT_02_02](./motion_analysis.sp.md#SP_MOT_02_02).
+
+Notes (v1.3):
+- Single stateful field: `small_ref` (**float32** (Hs, Ws) — downscaled+blurred grayscale EMA reference).
+- On first frame, `small_ref is None` → initialize with the current frame (as float32), return empty mask + `is_warmup=True`; from the second frame onwards `is_warmup=False`.
+- Reference update lives in the detector (not the accumulator) — keeps the
+  accumulator decoupled from detector internals; detector is fully self-contained.
+- Reference update rule per frame:
+  - Compute `mask_small = upscale(block_mask, NEAREST → (Hs, Ws))`.
+  - `small_ref = where(mask_small, small_curr_float, (1 − α) * small_ref + α * small_curr_float)`.
+  - Hard-reset at motion blocks prevents the moving-object pixels from
+    contaminating the reference; EMA at static blocks slowly tracks scene drift.
+- Threshold operates on float diff `|small_curr − small_ref|` compared to
+  `diff_threshold * 255` (uint8 pixel scale, so the user-facing knob stays in
+  normalized `[0, 1]` units).
+- All compute on float32 / OpenCV core paths — no `cv2.bgsegm`, no
+  `opencv-contrib-python` requirement.
+- Detector instance is **stateful** and **per-stream**; pipeline must recreate it on
+  any config change (warmup restarts) — simple and safe, no caching across edits.
+
+### Phase 2.removed — old bg-subtractor stack (deprecated)
+
+The previous Phase 2 (v1.1) wired six OpenCV background subtractors
+(MOG2/KNN/GMG/LSBP/CNT/GSOC) plus a separate global-shift detector
+(PHASE_CORRELATE / MAE) into the streaming pipeline. That stack has been
+**deleted** in v1.2 along with `cv2.bgsegm` detection and the
+`opencv-contrib-python-headless` runtime requirement. The replacement (above)
+is intentionally cruder; if real-world artifacts emerge we re-evaluate then.
+
 ## Implementation Notes
 
 | Module | Source file | Description |
 |--------|-----------|-------------|
-| motion | `src/webcam_upscale/motion.py` | Аналіз руху: AnalyzeMotion contract |
+| motion | `src/webcam_upscale/motion.py` | Аналіз руху: AnalyzeMotion (batch) + streaming detectors |
 
 ## Changelog
 
 | Date | Change |
 |------|--------|
 | 2026-05-22 | v1.0 — Extracted from [PL_WUS](./webcam_upscale.plan.md) as standalone stage plan |
+| 2026-05-24 | v1.1 — Added Phase 2 (Streaming Motion Gate). Status moved completed → in-progress. Requires `opencv-contrib-python-headless` for GMG/LSBP/CNT/GSOC (graceful fallback to MOG2 if missing) |
+| 2026-05-24 | v1.2 — Phase 2 reworked: replaced ZoneMotionDetector (6 bg-subtractors) + GlobalMotionDetector with a single `BlockMotionDetector` (gray→blur→downscale→block-MAD vs previous frame). Drops `opencv-contrib-python` dependency. Old wiring removed entirely (research-mode, no backwards compatibility). |
+| 2026-05-24 | v1.3 — Phase 2 detector reference upgraded from previous-frame to self-maintained EMA reference (`small_ref`); state field renamed `small_prev` → `small_ref`. New `BlockMotionConfig.ref_alpha` (default 0.1). `dilate_blocks` default 0 → 1. Root-cause fix for residual accumulator ghosting from slow sub-threshold drift |

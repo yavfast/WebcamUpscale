@@ -1,9 +1,9 @@
 # Implementation Plan: Temporal Accumulation  {#PL_TAC}
 
 > **Code:** PL_TAC
-> **Status:** completed
+> **Status:** in-progress
 > **Created:** 2026-05-22
-> **Updated:** 2026-05-22 (v1.0 — extracted from PL_WUS)
+> **Updated:** 2026-05-24 (v1.2 — Phase 2 reworked to consume BlockMotionDetector)
 >
 > **Concept:** [C_TAC](./temporal_accumulation.concept.md)
 > **Specification:** [SP_TAC](./temporal_accumulation.sp.md)
@@ -31,6 +31,7 @@
 ## Progress
 
 - [x] Phase 1 — Temporal accumulation (4 strategies + mask-aware)
+- [ ] Phase 2 — Motion-gated streaming accumulator (consumes [PL_MOT](./motion_analysis.plan.md) Phase 2 detectors)
 
 ## Phases
 
@@ -72,14 +73,46 @@ Notes:
   валідні (masked=true) пікселі; `sum(pixel * mask) / sum(mask)` для MEAN
 - FrameBuffer lifecycle керується pipeline orchestrator
 
+### Phase 2 — Block-motion-gated streaming accumulator (`streaming.py`)
+
+**Depends on:** [PL_MOT](./motion_analysis.plan.md) Phase 2 (`create_block_motion_detector` factory).
+**Implements:** [SP_TAC_02_02](./temporal_accumulation.sp.md#SP_TAC_02_02) UpdateRollingAccumulator.
+
+What to implement:
+- `RollingAccumulator.__init__` приймає `StreamConfig` (як зараз) і будує детектор
+  через `motion.create_block_motion_detector(stream_cfg.block_motion)`. Якщо
+  `enabled=False` — детектор `None`, поведінка незмінна.
+- `RollingAccumulator.apply_block_motion(cfg)` — hot-update; повна пересоздаваність
+  детектора при будь-якій зміні `BlockMotionConfig`.
+- `RollingAccumulator.update(frame)`:
+  - Виклик `block_detector.apply(frame)` (якщо задано) → отримання `zone_mask`
+    (або None при warmup / disabled).
+  - Виклик base strategy з опціональною маскою (вже існує); base strategy очищує
+    історію в позиціях маски, щоб уникнути ghost trails.
+  - Якщо `zone_mask` не None і не warmup → `np.where(mask[:, :, None], frame, blended)`.
+
+Pseudocode sketch — див. [SP_TAC_02_02](./temporal_accumulation.sp.md#SP_TAC_02_02).
+
+Notes:
+- Detector lifetime = тривалість stream. При `stop()` детектор GC-ується разом
+  з `_StreamContext`.
+- Mask broadcasting: вхід `(H, W) bool`, кадр `(H, W, C) uint8` →
+  `np.where(mask[..., None], frame, blended)`.
+- Single detector (no separate global/zone). Глобальний рух природно дає
+  motion_ratio ≈ 1.0 → composite поверне frame.
+
 ## Implementation Notes
 
 | Module | Source file | Description |
 |--------|-----------|-------------|
-| accumulation | `src/webcam_upscale/accumulation.py` | Часове накопичення: AccumulateFrames contract |
+| accumulation | `src/webcam_upscale/accumulation.py` | Batch часове накопичення: AccumulateFrames contract |
+| streaming | `src/webcam_upscale/streaming.py` | Streaming RollingAccumulator з опціональним motion-gate (Phase 2) |
 
 ## Changelog
 
 | Date | Change |
 |------|--------|
 | 2026-05-22 | v1.0 — Extracted from [PL_WUS](./webcam_upscale.plan.md) as standalone stage plan |
+| 2026-05-24 | v1.1 — Added Phase 2 (motion-gated streaming accumulator). Status moved completed → in-progress. Depends on PL_MOT Phase 2 detector factories |
+| 2026-05-24 | v1.2 — Phase 2 reworked: RollingAccumulator now consumes a single `BlockMotionDetector` (replaces zone + global detector pair). Mask-aware history purge logic moved into base strategy implementations to eliminate buffer ghosting on fast motion |
+| 2026-05-24 | v1.3 — RollingAccumulator gained `_window_masks` (parallel FIFO of per-frame masks) and `_make_dead_zone(current_mask)` helper computing the union of every in-buffer mask. Rolling strategies (mean/weighted/subpixel) purge using this union — motion blocks stay sticky for the buffer's lifetime, eliminating residual ghosts in `blended` after a block transitions back to static |

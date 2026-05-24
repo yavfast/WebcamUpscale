@@ -9,7 +9,9 @@
 <body>
   <header class="toolbar">
     <strong class="app-title">WebcamUpscale</strong>
-    <button id="runButton" type="button" style="display:none">Run Pipeline</button>
+    <!-- Hidden — persisted via /api/ui/state so the Start/Stop choice survives page reload. -->
+    <input id="uiRunning" type="checkbox" hidden />
+    <button id="runButton" type="button">Start</button>
     <div class="toolbar-status">
       <span id="statusText">Loading...</span>
       <span class="muted" id="statusDetail"></span>
@@ -108,21 +110,8 @@
         <label><span>Exposure EV</span><input id="exposureComp" type="range" min="-2" max="2" step="0.1" value="0" /><output id="exposureVal">0</output></label>
       </details>
 
-      <details class="panel stage-panel" data-stage="3">
-        <summary><h3>[3] Motion Analysis</h3></summary>
-        <label class="inline"><input id="motionEnabled" type="checkbox" checked /><span>Enable</span></label>
-        <div class="row2">
-          <label><span>Method</span><select id="motionMethod"><option value="MAE">MAE</option><option value="SSIM">SSIM</option></select></label>
-          <label><span>Threshold</span><input id="motionThreshold" type="number" step="0.01" value="0.02" /></label>
-        </div>
-        <div class="row2">
-          <label><span>Static px</span><input id="staticPixelThreshold" type="number" step="0.01" value="0.05" /></label>
-          <label><span>Overlap</span><input id="minOverlapRatio" type="number" min="0.1" max="1" step="0.05" value="0.5" /></label>
-        </div>
-      </details>
-
       <details class="panel stage-panel" data-stage="4">
-        <summary><h3>[4] Accumulation</h3></summary>
+        <summary><h3>[3+4] Accumulation</h3></summary>
         <label class="inline"><input id="accumulationEnabled" type="checkbox" checked /><span>Enable</span></label>
         <label><span>Strategy</span>
           <select id="streamStrategy">
@@ -136,6 +125,49 @@
           <label><span>EMA &alpha;</span><input id="streamAlpha" type="range" min="0.01" max="0.99" step="0.01" value="0.1" /><output id="streamAlphaVal">0.1</output></label>
           <label><span>Window</span><input id="streamWindow" type="number" min="2" max="30" value="6" /></label>
         </div>
+
+        <details class="motion-section" open>
+          <summary><span class="muted">Motion Analysis</span> <span class="muted" style="font-size:0.85em">— always on with Accumulation</span></summary>
+
+          <span class="muted" style="font-size:0.8em">Batch mode (frame-pair classification)</span>
+          <div class="row2">
+            <label><span>Method</span><select id="motionMethod"><option value="MAE">MAE</option><option value="SSIM">SSIM</option></select></label>
+            <label><span>Threshold</span><input id="motionThreshold" type="number" step="0.01" value="0.02" /></label>
+          </div>
+          <div class="row2">
+            <label><span>Static px</span><input id="staticPixelThreshold" type="number" step="0.01" value="0.05" /></label>
+            <label><span>Overlap</span><input id="minOverlapRatio" type="number" min="0.1" max="1" step="0.05" value="0.5" /></label>
+          </div>
+
+          <details class="motion-block-opts" style="margin-top:6px">
+            <summary><span class="muted">Stream block-motion gate</span> <span class="muted" style="font-size:0.85em">— bypass accumulator in blocks that changed since previous frame</span></summary>
+            <label class="inline"><input id="blockMotionEnabled" type="checkbox" /><span>Enabled</span></label>
+            <div class="row2">
+              <label><span>Block size</span>
+                <select id="blockMotionBlockSize">
+                  <option value="4">4 px</option>
+                  <option value="8" selected>8 px</option>
+                  <option value="16">16 px</option>
+                  <option value="32">32 px</option>
+                </select>
+              </label>
+              <label><span>Downscale</span>
+                <select id="blockMotionDownscale">
+                  <option value="1">1×</option>
+                  <option value="2">2×</option>
+                  <option value="4" selected>4×</option>
+                  <option value="8">8×</option>
+                </select>
+              </label>
+            </div>
+            <div class="row2">
+              <label><span>Diff threshold</span><input id="blockMotionDiffThreshold" type="number" min="0.001" max="0.5" step="0.005" value="0.04" /></label>
+              <label><span>Blur σ</span><input id="blockMotionBlurSigma" type="number" min="0" max="3" step="0.1" value="1.0" /></label>
+            </div>
+            <label><span>Dilate blocks</span><input id="blockMotionDilateBlocks" type="number" min="0" max="4" value="1" /></label>
+          </details>
+        </details>
+
         <details class="batch-accum-opts">
           <summary><span class="muted">Batch mode options</span></summary>
           <div class="row2">

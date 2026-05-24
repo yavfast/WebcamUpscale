@@ -1,0 +1,10 @@
+domain: runtime
+description: Camera (V4L2) device ownership and uvicorn dev-server lifecycle in this project
+updated: 2026-05-24
+
+skills:
+  - file: camera-and-server-lifecycle.md
+    skill: CameraAndServerLifecycle
+    topics: [camera, V4L2, uvicorn, reload, shutdown, kill, fuser, uvcvideo, dev-server, orphan, multiprocessing-fork]
+    source: implementation
+    updated: 2026-05-24
