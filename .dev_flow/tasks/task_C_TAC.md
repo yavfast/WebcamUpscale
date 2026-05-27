@@ -1,0 +1,107 @@
+# Task: C_TAC — Document EMA streaming accumulation strategy
+
+| Field | Value |
+|-------|-------|
+| **Task ID** | C_TAC |
+| **Created** | 2026-05-27 |
+| **Last updated** | 2026-05-27 |
+| **Status** | in-progress |
+| **Contributors** | claude-session |
+
+## Current Work Item
+
+| Field | Value |
+|-------|-------|
+| **Document** | `docs/temporal_accumulation.{concept,sp,plan}.md` |
+| **Phase** | review |
+| **Traceable ID** | C_TAC / SP_TAC / PL_TAC |
+
+## Description
+
+Документ C_TAC описував batch-стратегії (MEAN/MEDIAN/WEIGHTED/SUBPIXEL),
+subpixel fusion та streaming block-motion gate, але **EMA** — дефолтну
+streaming-стратегію накопичення (`RollingAccumulator._update_ema`,
+`StreamAccumulationStrategy.EMA`, контракт SP_TAC_02_02) — у концепті не
+описано. Ця задача заповнює прогалину: додає опис EMA-фільтра (рекурсивне
+IIR-згладжування для компенсації дрібного залишкового шуму сенсора, chroma-aware,
+mask-aware). Documentation-only — код і контракт не змінюються.
+
+— *claude-session*
+
+## Subtasks
+
+### Subtask: Add EMA description to C_TAC concept
+
+- **Author:** claude-session
+- **Status:** in-progress
+- **Goal:** Document the existing EMA streaming accumulation strategy in §3 Mechanisms
+
+**Progress:**
+- [x] Read C_TAC concept + SP_TAC + streaming.py EMA implementation
+- [x] Confirm gap: EMA implemented + in SP_TAC_02_02 but absent from concept §3.1 strategy list
+- [x] Add §3.3 "Streaming Accumulation Strategies — EMA" + §1.1 lead + metadata/changelog (v1.6)
+- [x] Resolve scope contradiction: §1.2 IS-NOT "temporal filtering" was stale vs streaming EMA
+- [x] Add proposed adaptive-threshold EMA gate §3.3.1 + Design Decisions §5 (DEC_01) — forks settled via interview (v1.7)
+- [ ] Review (clean-context subagent) + commit approval
+
+**Activity:**
+- 2026-05-27: Refined threshold model after user challenge (shadows noisier despite shot-noise √luma): pure √luma → `k·√(a+b·y)` (read-noise floor `a` keeps shadow threshold non-zero). Updated §3.3.1 + DEC_01 + changelog
+- 2026-05-27: Interview Mode settled 3 forks (apply mode = hard|soft selectable; threshold = √luma→√(a+b·y); gate relation = independent option). Added §3.3.1 (proposed) + §5 DEC_01, v1.7 metadata+changelog
+- 2026-05-27: Added §3.3 EMA section (IIR formula, chroma α×0.25, mask reset, IIR-vs-FIR table), §1.1 lead, v1.6 metadata+changelog. Renumbered block-motion→§3.4 / edge-cases→§3.5 (anchors kept immutable). Fixed stale §1.2 IS-NOT boundary
+- 2026-05-27: Gap confirmed via grep — concept §3.1 lists only batch strategies; EMA only appears in invariants/chroma mentions
+
+### Subtask: Spec adaptive-threshold EMA (SP_TAC)
+
+- **Author:** claude-session
+- **Status:** in-progress
+- **Goal:** Carry C_TAC §3.3.1 + DEC_01 into SP_TAC contracts/data structures
+
+**Progress:**
+- [x] Add `AdaptiveEmaThresholdConfig` data structure (SP_TAC_01_04)
+- [x] Update UpdateRollingAccumulator contract (SP_TAC_02_02): EMA adaptive pseudocode + invariant
+- [x] Validation rules (SP_TAC_03_02) + verification (SP_TAC_04_01/04_03)
+- [x] Design Decisions §05 (SP_TAC_DEC_01: nested config + k+(a,b))
+- [x] Embed `ema_adaptive_threshold` into StreamConfig (SP_WUS_01_28); SP_WUS → v2.1
+- [ ] Review + commit approval
+
+**Activity:**
+- 2026-05-27: SP_TAC → v1.6 (adaptive threshold config + contract + §05 DEC); SP_WUS → v2.1 (StreamConfig field). Flagged pre-existing SP_WUS drift (motion_gate→block_motion stale)
+
+### Subtask: Plan adaptive-threshold EMA (PL_TAC)
+
+- **Author:** claude-session
+- **Status:** in-progress
+- **Goal:** Break SP_TAC_01_04 + EMA contract change into implementation phases
+
+**Progress:**
+- [x] Add PL_TAC Phase 3 (3.1 model, 3.2 `_update_ema` gate, 3.3 hot-update, 3.4 UI, 3.5 tests)
+- [x] Technology Decisions rows (vectorized NumPy, per-pixel α arrays, Pydantic validator) — no contested fork → no interview
+- [x] Reconcile PL_TAC Phase 2 → done (block-motion gate landed); PL_TAC → v1.4
+- [ ] Implement (next phase) — review + commit approval
+
+**Activity:**
+- 2026-05-27: PL_TAC v1.4 — Phase 3 authored (models.py + streaming.py + static/ + tests), tech decisions, Phase 2 marked done. Touchpoints: streaming.py:236-252/638, models.py StreamConfig, index.html:125, app.js:777
+
+## Coordination Notes
+
+*(empty)*
+
+## Blocking Issues
+
+*(none)*
+
+## Relevant Context
+
+| Item | Source | Contributor |
+|------|--------|-------------|
+| EMA impl: result=α·cur+(1−α)·prev, chroma α×0.25, mask reset | `streaming.py:220-252` | claude-session |
+| EMA is default streaming strategy; ema_alpha=0.3 | `models.py:1227-1228` | claude-session |
+| StreamAccumulationStrategy: EMA, ROLLING_MEAN/WEIGHTED/SUBPIXEL | `models.py:136-140` | claude-session |
+| Streaming contract references EMA semantics | `SP_TAC_02_02` | claude-session |
+
+## Shared Activity Log
+
+- 2026-05-27: Review (clean-context subagent) — PASS WITH WARNINGS, no blockers. Fixed W1 (SOFT thr→0 ÷0 guard: floor thr at ε, in SP_TAC+PL_TAC) and W3 (SP_WUS ema_alpha default 0.1→0.3 to match code). W4 (motion_gate drift) / W5 (cosmetic anchors) left flagged — claude-session
+- 2026-05-27: Plan phase — PL_TAC v1.4 Phase 3 (adaptive-threshold EMA: models/streaming/UI/tests); Phase 2 reconciled to done — claude-session
+- 2026-05-27: Spec phase — SP_TAC v1.6 (AdaptiveEmaThresholdConfig SP_TAC_01_04, contract, §05 DEC_01) + SP_WUS v2.1 (StreamConfig field) — claude-session
+- 2026-05-27: Task created — concept phase to document EMA strategy in C_TAC — claude-session

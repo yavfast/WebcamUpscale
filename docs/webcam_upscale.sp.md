@@ -3,7 +3,7 @@
 > **Code:** SP_WUS
 > **Status:** draft
 > **Created:** 2026-05-20
-> **Updated:** 2026-05-22 (v2.0 — stage-specific data structures and contracts extracted to separate spec documents)
+> **Updated:** 2026-05-27 (v2.1 — StreamConfig: ema_adaptive_threshold field [SP_TAC_01_04])
 >
 > **Concept:** [C_WUS](./webcam_upscale.concept.md)
 > **Depends on specs:** none
@@ -295,10 +295,11 @@ Fields:
 | enabled | bool | yes | false | — | Video stream mode (false = batch mode) |
 | accumulation_window | int | no | 6 | 2..30 | Розмір ковзного вікна для stream accumulation |
 | accumulation_strategy | enum(EMA, ROLLING_MEAN, ROLLING_WEIGHTED, ROLLING_SUBPIXEL) | no | EMA | — | Стратегія інкрементального накопичення |
-| ema_alpha | float | no | 0.1 | ∈ (0.0, 1.0) | Коефіцієнт EMA (більше = більша вага нового кадру) |
+| ema_alpha | float | no | 0.3 | ∈ (0.0, 1.0) | Коефіцієнт EMA (більше = більша вага нового кадру) |
 | input_queue_capacity | int | no | 3 | 1..10 | Ємність черги між capture та processing threads |
 | target_fps | float | no | 15.0 | ≥ 5.0 | Цільова частота виведення (для діагностики) |
 | motion_gate | MotionGateConfig | no | MotionGateConfig() (all NONE) | — | Опціональний motion-gate для RollingAccumulator. Детальна структура — [SP_MOT_01_02](./motion_analysis.sp.md#SP_MOT_01_02) |
+| ema_adaptive_threshold | AdaptiveEmaThresholdConfig | no | AdaptiveEmaThresholdConfig() (enabled=false) | — | Per-pixel адаптивний поріг для EMA-стратегії. Детальна структура — [SP_TAC_01_04](./temporal_accumulation.sp.md#SP_TAC_01_04) |
 
 Invariants:
 - `enabled == false` → batch mode, всі інші поля ігноруються
@@ -307,6 +308,7 @@ Invariants:
 - `accumulation_strategy == ROLLING_SUBPIXEL` → вихідне зображення 2× від вхідного (subpixel SR fusion), потребує `accumulation_window ≥ 2`
 - Всі стратегії використовують **chroma-aware denoising**: RGB → YCrCb, luma (Y) акумулюється з α, chroma (Cr, Cb) з α × 0.25 (в 4× сильніше згладжування кольоровості), результат конвертується назад у RGB
 - `motion_gate` за замовчуванням has `zone_method=NONE, global_method=NONE` — поведінка не змінюється для існуючих користувачів. Поведінка з активним gate описана в [SP_TAC_02_02](./temporal_accumulation.sp.md#SP_TAC_02_02)
+- `ema_adaptive_threshold` застосовується лише при `accumulation_strategy == EMA`; за замовчуванням `enabled=false` (EMA побітово незмінна). Деталі — [SP_TAC_01_04](./temporal_accumulation.sp.md#SP_TAC_01_04)
 
 ## 02. Contracts  {#SP_WUS_02}
 
@@ -955,3 +957,4 @@ State diagram (video stream mode):
 | 2026-05-21 | v1.12 — Video stream mode + flexible pipeline stages. New data structures: PreCorrectionConfig/Result (01_21-22), FFTFilterConfig/Result (01_23-24), AICorrectionConfig/Result (01_25-26), PipelineStageFlags (01_27), StreamConfig (01_28). New contracts: PreCorrectImage (02_13), ApplyFFTFilter (02_14), AICorrectImage (02_15), StartStream (02_16), StopStream (02_17), GetStreamFrame (02_18). CameraConfig: added adaptive mode with target_brightness, adaptation_interval, brightness_change_threshold. PipelineConfig: dual mechanism (legacy PipelineMode + flexible PipelineStageFlags), added stream/pre_correction/fft_filter/ai_correction configs. RunPipeline: updated with pre-correction [2], FFT filter [7], AI correction [8] stages and flexible routing. Pipeline lifecycle: added PRE_CORRECTING, FFT_FILTERING, AI_CORRECTING states and video stream state machine |
 | 2026-05-21 | v1.13 — StreamConfig: added ROLLING_SUBPIXEL strategy (2× SR output via rolling phaseCorrelate + HR grid fusion), default ema_alpha changed 0.3→0.1. All stream accumulation strategies now use chroma-aware denoising (YCrCb separation, chroma smoothed 4× stronger than luma). CameraService/CameraPool architecture: dedicated capture thread per camera, thread-safe frame distribution to all consumers (MJPEG preview, pipeline, auto-tune, streaming). Hot-updatable stream config via UpdateStream contract. New API endpoints: /stream/update, /stream/mjpeg, /camera/mjpeg, /camera/auto-tune. V4L2 real control ranges and frame sizes via v4l2-ctl |
 | 2026-05-22 | v2.0 — Stage-specific data structures and contracts extracted to separate spec documents (SP_CAM, SP_PCR, SP_MOT, SP_TAC, SP_DBL, SP_SUP, SP_FFT, SP_AIC). Original sections replaced with references. Shared types (Frame, PipelineConfig, QualityMetrics, etc.) and orchestration contracts (RunPipeline, CompareModes, Stream) remain inline |
+| 2026-05-27 | v2.1 — StreamConfig [SP_WUS_01_28]: added `ema_adaptive_threshold` field (AdaptiveEmaThresholdConfig, default off) embedding the per-pixel adaptive EMA threshold defined in [SP_TAC_01_04](./temporal_accumulation.sp.md#SP_TAC_01_04). Additive, backward-compatible. Also corrected stale `ema_alpha` default 0.1→0.3 to match code (`models.py`) and C_TAC §3.3 |

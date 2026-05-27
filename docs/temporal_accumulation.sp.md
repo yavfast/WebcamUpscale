@@ -3,7 +3,7 @@
 > **Code:** SP_TAC
 > **Status:** active
 > **Created:** 2026-05-22
-> **Updated:** 2026-05-24 (v1.5 — composite uses buffer-lifetime dead-zone for rolling strategies; chroma EMA mask-aware)
+> **Updated:** 2026-05-27 (v1.6 — adaptive-threshold EMA config SP_TAC_01_04 + Design Decisions §05)
 >
 > **Concept:** [C_TAC](./temporal_accumulation.concept.md)
 > **Depends on specs:** [SP_WUS](./webcam_upscale.sp.md) (shared types: Frame, PipelineConfig), [SP_MOT](./motion_analysis.sp.md) (BlockMotionConfig, BlockMaskResult)
@@ -87,6 +87,47 @@ Invariants:
 - Для SUBPIXEL: `image` може мати розміри (H×scale, W×scale) якщо виконано SR-fusion
 - `offsets` заповнений тільки при `strategy == SUBPIXEL`
 
+### 01_04. AdaptiveEmaThresholdConfig  {#SP_TAC_01_04}
+
+> Implements: [C_TAC_03_04_ADAPT](./temporal_accumulation.concept.md#C_TAC_03_04_ADAPT), [C_TAC DEC_01](./temporal_accumulation.concept.md#C_TAC_DEC_01)
+
+Per-pixel адаптивний поріг для EMA-стратегії: коли зміна яскравості пікселя
+перевищує поріг, EMA-згладжування обходиться (реакція на справжню зміну швидша за
+«хвіст» EMA). Споживається `RollingAccumulator` через вбудовування у
+[StreamConfig](./webcam_upscale.sp.md#SP_WUS_01_28) (`ema_adaptive_threshold`).
+
+Fields:
+| Field | Type | Required | Default | Constraints | Description |
+|-------|------|----------|---------|-------------|-------------|
+| enabled | bool | no | false | — | Вмикає адаптивний поріг (false = звичайна EMA, bit-exact) |
+| mode | enum(HARD, SOFT) | no | HARD | — | HARD: при Δ>thr брати raw + reset стану; SOFT: плавне посилення α |
+| sensitivity_k | float | no | 1.0 | > 0 | Коефіцієнт чутливості k — множник порога (більший k → вищий поріг → менше спрацювань) |
+| noise_floor | float | no | 1.0e-4 | ≥ 0 | a — read-noise² підлога у нормованих luma² одиницях; тримає поріг у тінях ненульовим |
+| shot_slope | float | no | 2.0e-3 | ≥ 0 | b — нахил shot-noise; поріг росте з яскравістю |
+
+Invariants:
+- Застосовується **лише** до `accumulation_strategy == EMA`. Rolling-стратегії
+  мають власний buffer-lifetime dead-zone ([SP_TAC_02_02](#SP_TAC_02_02)) і це поле ігнорують.
+- `enabled == false` → EMA працює побітово як без порога (zero-change).
+- Поріг (per-pixel): `thr(y_prev) = sensitivity_k · √(noise_floor + shot_slope · y_prev)`,
+  де `y_prev` — попередня згладжена luma пікселя (Y з YCrCb, ∈ [0,1]). Дельта:
+  `Δ = |y_curr − y_prev|`. У тінях `thr → k·√a` (>0), у світлах `thr ∝ √(b·y)`.
+- Обидва режими через коефіцієнт `g ∈ [0,1]`: **HARD** → `g = 1 if Δ>thr else 0`
+  (ступінь); **SOFT** → `g = clamp(Δ/thr − 1, 0, 1)` (рампа: r≤1→0, r≥2→1).
+  Підсилення: `α_eff_Y = α + (1−α)·g`, `α_eff_chroma = α_c + (1−α_c)·g` (α_c = α·0.25).
+  При `g=1` піксель фактично бере raw (стан скидається); при `g=0` — звичайний EMA.
+- **Захист `thr→0`:** поріг обмежується знизу малою `ε` (напр. 1e-6) перед діленням
+  у SOFT: `thr = max(thr, ε)`. Уникає ділення на нуль, коли `noise_floor=0` і
+  `y_prev=0` (чорний піксель); на рівні `ε` будь-яка `Δ>0` дає `g→1` (≡ HARD).
+- При `enabled == true`: `noise_floor + shot_slope > 0` (інакше `thr ≡ 0` і gate
+  спрацьовував би на кожному пікселі) — reject як `ADAPTIVE_THRESHOLD_DEGENERATE`.
+- Незалежний від block-motion gate: коли увімкнені обидва, піксель EMA скидається,
+  якщо його позначила блочна маска **АБО** `g→1` за порогом. Спільного маскового стану немає.
+- **C_SND-калібрування (майбутнє):** коли буде зашито C_SND Phase 6,
+  `√(noise_floor + shot_slope·y)` може замінюватися per-pixel σ із каліброваної
+  карти варіації [C_SND](./sensor_noise_detection.concept.md); `sensitivity_k`
+  лишається користувацьким множником. Див. [SP_TAC_DEC_01](#SP_TAC_DEC_01).
+
 ## 02. Contracts  {#SP_TAC_02}
 
 ### 02_02. UpdateRollingAccumulator  {#SP_TAC_02_02}
@@ -141,6 +182,24 @@ Processing logic (pseudocode):
             RETURN blended
         RETURN blended
 
+    // EMA base strategy with adaptive threshold ([SP_TAC_01_04]); cfg = ema_adaptive_threshold
+    FUNCTION ema_update(frame, α, cfg):
+        (y, cr, cb) = RGB_TO_YCRCB(frame)             // y ∈ [0,1]
+        IF state IS NULL: state = (y, cr, cb); RETURN frame
+        αc = α · 0.25                                 // chroma 4× stronger smoothing
+        IF cfg.enabled:
+            thr   = MAX(cfg.sensitivity_k · SQRT(cfg.noise_floor + cfg.shot_slope · state.y), EPS)  // floor → avoid ÷0
+            delta = ABS(y − state.y)
+            g = (delta > thr ? 1 : 0) IF cfg.mode == HARD ELSE CLAMP(delta/thr − 1, 0, 1)
+        ELSE:
+            g = 0
+        αy_eff = α  + (1 − α )·g
+        αc_eff = αc + (1 − αc)·g
+        state = ( αy_eff·y  + (1 − αy_eff)·state.y,
+                  αc_eff·cr + (1 − αc_eff)·state.cr,
+                  αc_eff·cb + (1 − αc_eff)·state.cb )
+        RETURN YCRCB_TO_RGB(state)
+
 Invariants:
 - Якщо `block_detector` is null → результат побітово такий же, як
   `base_strategy.update(frame)` (zero-change for existing users).
@@ -155,6 +214,13 @@ Invariants:
   current frames.
 - EMA strategy has no multi-frame buffer; mask history does not apply. EMA
   relies on its exponential decay to forget pre-motion state.
+- **Adaptive-threshold EMA ([SP_TAC_01_04](#SP_TAC_01_04))**: коли EMA-стратегію
+  сконфігуровано з `ema_adaptive_threshold.enabled == true`, кожне оновлення рахує
+  per-pixel `Δ = |y_curr − y_prev|` і поріг `thr = k·√(a + b·y_prev)` на luma, і
+  піднімає підсилення EMA через коефіцієнт `g` (HARD: ступінь; SOFT: рампа) до
+  `α_eff` (формули — SP_TAC_01_04). **Незалежно** від блочного gate: при обох
+  увімкнених піксель скидається, якщо його позначила блочна маска **АБО** `Δ>thr`;
+  спільної маски немає. Default off → EMA bit-exact.
 - **Composite mask is dead-zone for rolling strategies (v1.5)**: rolling
   strategies stash `_last_dead_zone` after each call; `update()` uses it
   (not just the current-frame mask) so motion-history pixels show the raw
@@ -280,6 +346,11 @@ Processing logic (pseudocode):
 | stages.accumulation == true → accumulation config обов'язковий | PipelineConfig (flexible) | must |
 | mode з накопиченням → accumulation обов'язковий | PipelineConfig | must |
 | mode ∈ {MFSR, MFSR_NEURAL} → accumulation.strategy == SUBPIXEL | PipelineConfig | must |
+| ema_adaptive_threshold застосовується лише при accumulation_strategy == EMA | AdaptiveEmaThresholdConfig | must |
+| sensitivity_k > 0 | AdaptiveEmaThresholdConfig | must |
+| noise_floor ≥ 0 AND shot_slope ≥ 0 | AdaptiveEmaThresholdConfig | must |
+| enabled == true → noise_floor + shot_slope > 0 (ADAPTIVE_THRESHOLD_DEGENERATE) | AdaptiveEmaThresholdConfig | must |
+| mode ∈ {HARD, SOFT} | AdaptiveEmaThresholdConfig | must |
 
 ## 04. Verification Criteria  {#SP_TAC_04}
 
@@ -291,6 +362,10 @@ Processing logic (pseudocode):
 | AccumulateFrames | Median strategy | 16 кадрів, 2 з hot pixels | Hot pixels видалені |
 | AccumulateFrames | Subpixel strategy | Кадри з мікрозміщеннями | Зображення з більшою кількістю деталей + offsets != null |
 | AccumulateFrames | Too few frames | 1 кадр | INSUFFICIENT_FRAMES |
+| UpdateRollingAccumulator | EMA adaptive — static noise | EMA + adaptive enabled, статична шумна сцена | Шум згладжено як без порога (не тригериться на шумі); PSNR ≈ як у чистого EMA |
+| UpdateRollingAccumulator | EMA adaptive — step change | різкий стрибок яскравості пікселя | HARD: вихід пікселя = raw негайно; SOFT: швидке сходження без довгого хвоста |
+| UpdateRollingAccumulator | EMA adaptive — shadow | темний піксель + шум | thr = k·√a (>0) → шум тіней не тригерить gate (немає хибних спрацювань) |
+| UpdateRollingAccumulator | EMA adaptive — disabled | enabled=false | Вихід EMA побітово незмінний |
 
 ### 04_02. Invariant Checks  {#SP_TAC_04_02}
 
@@ -309,6 +384,42 @@ Processing logic (pseudocode):
 | Мінімальний вхід | 2 кадри для accumulation | Працює (мінімальний frame_count) |
 | Максимальний вхід | 1000 кадрів | FrameBuffer утримує max_size, зайві відкидаються FIFO |
 | Нульовий рух (ідентичні кадри) | Копії одного кадру | Accumulation працює; MEAN = вхідний кадр; SUBPIXEL може знайти offsets (0,0) |
+| EMA adaptive + both gates | EMA, block_motion + adaptive enabled | Піксель скидається за об'єднанням критеріїв (блочна маска OR Δ>thr) |
+| Degenerate threshold | enabled=true, noise_floor=0, shot_slope=0 | reject (ADAPTIVE_THRESHOLD_DEGENERATE) |
+| SOFT black pixel | mode=SOFT, noise_floor=0, y_prev=0 | thr floored at ε → без ділення на нуль; Δ>0 → g→1 (raw) |
+
+## 05. Design Decisions  {#SP_TAC_DEC}
+
+### DEC_01 — Adaptive-threshold config shape & threshold model  {#SP_TAC_DEC_01}
+
+> **Status:** resolved
+> **Date:** 2026-05-27
+>
+> Concept-level forks (apply mode, threshold type, gate relation) resolved in
+> [C_TAC DEC_01](./temporal_accumulation.concept.md#C_TAC_DEC_01). This record
+> pins the **contract shape**.
+
+**Question:** Як змоделювати конфіг адаптивного порога — де він живе і як параметризувати поріг?
+
+**Options considered:**
+| Fork | Options | Chosen |
+|------|---------|--------|
+| Розміщення | вкладений `AdaptiveEmaThresholdConfig` (як `BlockMotionConfig`) / пласкі поля в StreamConfig | **вкладений config** |
+| Параметризація порога | `k·√(a+b·y)` (k + модель шуму) / `√(A+B·y)` (2 параметри) | **k + (a,b)** |
+
+**Decision:** Окрема структура `AdaptiveEmaThresholdConfig` ([SP_TAC_01_04](#SP_TAC_01_04)), вбудована у `StreamConfig` ([SP_WUS_01_28](./webcam_upscale.sp.md#SP_WUS_01_28)) як `ema_adaptive_threshold` (дзеркалить `BlockMotionConfig`). Поріг `thr = sensitivity_k · √(noise_floor + shot_slope·y)`.
+
+**Rationale:**
+- Вкладений config — консистентно з `BlockMotionConfig`, групує 5 пов'язаних knob'ів, не засмічує StreamConfig.
+- `k` окремо від `(a,b)` — `sensitivity_k` лишається користувацьким множником, а `(noise_floor, shot_slope)` (або per-pixel карта C_SND) — моделлю шуму. Коли зашиють C_SND Phase 6, `√(a+b·y)` → калібрована σ, а `k` не змінюється: `k` має довговічну роль попри формальну надлишковість із (a,b).
+
+**Rejected because:**
+- *Пласкі поля* — засмічують StreamConfig, ламають патерн `BlockMotionConfig`.
+- *`√(A+B·y)` (2 параметри)* — мінімальніше, але прибирає окремий «sensitivity» knob, який переживає заміну (a,b) на калібровану карту.
+
+**Rollback:** Фіча additive і default-off; відкат = прибрати `AdaptiveEmaThresholdConfig` + поле `ema_adaptive_threshold` зі StreamConfig. Без міграції даних, без впливу на наявні контракти.
+
+**Resolution trigger:** — (resolved)
 
 ## Changelog
 
@@ -320,3 +431,4 @@ Processing logic (pseudocode):
 | 2026-05-24 | v1.3 — UpdateRollingAccumulator [SP_TAC_02_02] now maintains a parallel `_window_masks` deque (FIFO of per-frame motion masks). Purge dead-zone is the union of every mask still in the buffer plus the current one — so motion is sticky for the buffer's lifetime. Composite phase unchanged |
 | 2026-05-24 | v1.4 — Detector dependency upgraded to [SP_MOT v1.3](./motion_analysis.sp.md): `BlockMotionDetector` now tracks scene via self-maintained EMA reference (catches slow sub-threshold drift). No accumulator code change — contract surface stable, ghost-reduction is purely a detector-side fix |
 | 2026-05-24 | v1.5 — `UpdateRollingAccumulator` composite now uses the buffer-lifetime `dead_zone` (not just the current frame's mask) for **rolling** strategies (MEAN, WEIGHTED, SUBPIXEL). Fixes chroma-EMA ghost on MEAN/WEIGHTED (chroma had a ~24-frame time constant and was not mask-aware) and subpixel-fusion smearing on SUBPIXEL (warped past frames' purged pixels landed at fractional positions, blurring after MEAN fuse). Chroma EMA in MEAN/WEIGHTED is also mask-aware now (`np.copyto(result_cr, cr_cur, where=dead_zone)`). Latency-side optimizations included: buffer purge uses `np.copyto` in-place instead of `np.where`-with-alloc, and composite likewise — eliminates one (H,W,3) float32 allocation per past frame per call. EMA strategy unchanged. Contract surface unchanged |
+| 2026-05-27 | v1.6 — Added **AdaptiveEmaThresholdConfig** ([SP_TAC_01_04]) — per-pixel adaptive threshold for the EMA strategy: `thr = k·√(noise_floor + shot_slope·y)` (read-noise floor + shot), `HARD`\|`SOFT` apply modes via gain `g`, independent of the block-motion gate, default off (bit-exact EMA). Updated [SP_TAC_02_02] (EMA adaptive pseudocode + invariant), validation [SP_TAC_03_02], verification [SP_TAC_04_01/04_03]; added §05 Design Decisions ([SP_TAC_DEC_01]: nested config + k+(a,b) parametrization). Embedded into StreamConfig [SP_WUS_01_28] as `ema_adaptive_threshold`. Spec-only — implementation pending plan |

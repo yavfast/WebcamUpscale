@@ -3,7 +3,7 @@
 > **Code:** C_PO
 > **Status:** draft
 > **Created:** 2026-05-21
-> **Updated:** 2026-05-21
+> **Updated:** 2026-05-27
 > **Author:** Claude (concept phase)
 > **Owner:** yavfast
 > **Complexity:** high
@@ -11,8 +11,8 @@
 > **Depends on:** [C_WUS](./webcam_upscale.concept.md)
 > **Used by:** —
 > **Spike:** —
-> **Specification:** [SP_PO](./pipeline_optimization.sp.md)
-> **Plan:** [pipeline_optimization.plan.md](./pipeline_optimization.plan.md)
+> **Specification:** — (SP_PO not yet created — concept is still `draft`)
+> **Plan:** — (PL_PO not yet created — concept is still `draft`)
 >
 > Оптимізація обчислювального піпелайну [C_WUS] з метою підвищення якості
 > результату та скорочення часу обробки. Три напрямки: перенос важких
@@ -466,3 +466,4 @@ C_PO не змінює зовнішній API піпелайну. Оптиміз
 |------|--------|
 | 2026-05-21 | Initial version — GPU acceleration, data path optimization, mpv/libplacebo patterns |
 | 2026-05-21 | v1.1 — Two-level optimization: Level 1 (OpenCV UMat/OpenCL, cross-vendor, minimal changes) + Level 2 (GPU-resident shader_runtime pipeline). Removed CUDA dependency — cross-vendor only |
+| 2026-05-27 | Fixed dangling cross-references: SP_PO / PL_PO were linked as if they existed; concept remains `draft` (spec/plan not yet authored) |

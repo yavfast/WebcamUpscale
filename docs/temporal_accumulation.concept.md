@@ -3,7 +3,7 @@
 > **Code:** C_TAC
 > **Status:** active
 > **Created:** 2026-05-22
-> **Updated:** 2026-05-24 (v1.5 — composite uses dead-zone for rolling strategies; chroma EMA mask-aware)
+> **Updated:** 2026-05-27 (v1.7 — proposed adaptive-threshold EMA gate §3.3.1 + Design Decisions §5)
 > **Author:** Claude (concept phase)
 > **Owner:** yavfast
 > **Complexity:** medium
@@ -41,6 +41,10 @@
 блоках акумулятор тимчасово вимикається — показуємо raw поточні пікселі. Це
 ортогональний механізм; за замовчуванням вимкнений (`enabled=False`).
 
+Базова інкрементна стратегія накопичення в live-режимі — **EMA** (експоненційне
+ковзне середнє), орієнтована на компенсацію дрібного залишкового шуму сенсора;
+її та інші streaming-стратегії описано в [§3.3](#C_TAC_03_04_STREAM_STRAT).
+
 ### 1.2. Design Constraints  {#C_TAC_01_02}
 
 **Scope:**
@@ -48,7 +52,7 @@
 | IS | IS NOT |
 |----|--------|
 | Pixel-wise накопичення N кадрів (mean, median, weighted, subpixel) | Neural denoising або AI-based super-resolution |
-| Mask-aware accumulation для кадрів з локальним рухом | Часова фільтрація відеопотоку (temporal filtering) |
+| Mask-aware accumulation для кадрів з локальним рухом; інкрементне rolling/EMA накопичення в live-стрімі | Motion-compensated temporal filtering (вирівнювання в часі через оптичний потік) |
 | Субпіксельна реєстрація через phase correlation | Оптичний потік або dense alignment |
 | Fusion на HR-сітці з 5 стратегіями злиття | Генеративне заповнення (inpainting) пропущених пікселів |
 
@@ -106,7 +110,108 @@ HR grid fusion: розміщення пікселів на сітці 2x або 
 | **Max-of-min** | Максимум з попарних мінімумів | Зберігає і темні, і світлі деталі одночасно | Вищий шум у результаті |
 | **IBP (Iterative Back-Projection)** | Ітеративна мінімізація помилки реконструкції | Найвища якість | Обчислювально найдорожчий |
 
-### 3.3. Streaming Block-Motion-Gated Blending  {#C_TAC_03_03_STREAM}
+### 3.3. Streaming Accumulation Strategies — EMA (default)  {#C_TAC_03_04_STREAM_STRAT}
+
+У live-режимі кадри надходять по одному, тож batch-стратегії §3.1 (які потребують
+повного набору N кадрів) непридатні. `RollingAccumulator` пропонує чотири
+інкрементні стратегії (`StreamAccumulationStrategy`): **EMA** (за замовчуванням),
+`ROLLING_MEAN`, `ROLLING_WEIGHTED`, `ROLLING_SUBPIXEL`. Три rolling-варіанти —
+це streaming-аналоги відповідних batch-стратегій над FIFO-вікном останніх N
+кадрів (FIR-фільтр з рівними вагами, стан O(N)). EMA натомість — рекурсивний
+фільтр без буфера.
+
+**Призначення EMA.** Експоненційне ковзне середнє компенсує **дрібний залишковий
+шум сенсора** (фотонний / шум читання) на статичній сцені в реальному часі. Воно
+НЕ відповідає за гарячі/мертві пікселі та дефекти — їх уже усунено раніше на
+етапі [2] Pre-Correction / [C_SND](./sensor_noise_detection.concept.md). Тому EMA
+працює в режимі «сцена майже не змінюється, лишається тільки слабкий шум».
+
+**Принцип.** Стан оновлюється рекурсивно:
+
+```
+result_t = α · current_t + (1 − α) · result_{t−1}
+```
+
+де α = `ema_alpha` ∈ (0, 1), за замовчуванням 0.3. На першому кадрі стан
+ініціалізується самим кадром (passthrough — без згладжування).
+
+Це IIR-фільтр з нескінченною експоненційно-згасаючою пам'яттю: кадр віком k
+входить з вагою α·(1−α)^k. Ефективна «глибина» пам'яті ≈ 1/α кадрів (для α=0.3 —
+близько 3.3). Для білого шуму дисперсія стаціонарного виходу = σ²·α/(2−α): при
+α=0.3 шум зменшується приблизно у 2.4 рази (std ×0.42).
+
+**Чим відрізняється від rolling-стратегій:**
+
+| Властивість | EMA (IIR) | ROLLING_* (FIR, вікно N) |
+|-------------|-----------|--------------------------|
+| Пам'ять | нескінченна, ваги згасають | рівні ваги на останніх N кадрах |
+| Стан | O(1) — лише поточний результат | O(N) — буфер кадрів |
+| Реакція на зміну | плавна, з «хвостом» ~1/α | різкий вихід кадру після N |
+| Sticky-history масок | непридатна (немає буфера) | так (§3.4) |
+
+**Chroma-aware згладжування.** Кадр розкладається на яскравість і кольоровість
+(Y / Cr / Cb). Яскравість оновлюється з α, а **обидва канали кольоровості — з
+α×0.25**, тобто згладжуються вчетверо сильніше (повільніший ефективний α).
+Обґрунтування: хроматичний шум сенсора сильніший, а око менш чутливе до різкості
+кольору — сильніше пригнічення хроми прибирає кольоровий шум без втрати
+яскравісної деталізації.
+
+**Mask-aware скидання.** Якщо ввімкнено блочний motion-gate (§3.4), у пікселях,
+маркованих як motion, стан EMA **жорстко скидається** до поточного значення (а не
+блендиться) — це не дає «привидам» рухомого об'єкта тягнутися шлейфом. Оскільки в
+EMA немає багатокадрового буфера, sticky-history (§3.4) до неї не застосовна:
+старі позиції забуваються природним експоненційним розпадом.
+
+**Параметр α — компроміс.** Малий α → сильніше згладжування шуму, але повільніша
+реакція на справжні зміни (довший «хвіст»/ghost при русі). Великий α → жвавіша
+реакція, слабше пригнічення шуму. Єдиний глобальний α застосовується до всіх
+пікселів однаково.
+
+#### 3.3.1. Adaptive-threshold gate — proposed  {#C_TAC_03_04_ADAPT}
+
+> **Status:** proposed — ще не реалізовано (очікує SP_TAC + plan + implement).
+> Решта §3.3 описує наявну поведінку; цей підрозділ — затверджене розширення.
+> Дизайн-рішення: [DEC_01](#C_TAC_DEC_01).
+
+Глобальний α (вище) однаково згладжує і шум, і справжні зміни. Для статичної
+сцени, де EMA компенсує лише дрібний залишковий шум, доцільно реагувати на
+**суттєву** зміну пікселя швидше, ніж дозволяє «хвіст» EMA. Механізм: перед
+блендингом порівнюємо поточну яскравість пікселя з його попереднім згладженим
+значенням; якщо |Δ| перевищує адаптивний поріг — звичайне згладжування обходиться.
+
+**Поріг — модель сенсорного шуму (read-noise floor + shot).** Залишковий шум має
+дві складові: постійну підлогу (read noise, dark current, квантування) і
+сигнал-залежну shot-компоненту (σ²_shot ∝ яскравість). Повна модель порога:
+`thr(y) = k·√(a + b·y)`, де `a` ≈ read-noise² (підлога), `b` — нахил shot-члена,
+`k` — єдиний налаштовуваний коефіцієнт чутливості. У світлах домінує shot-член
+(`thr ∝ √y`), у тінях — підлога (`thr → k·√a`).
+
+Чому з адитивною підлогою, а не чиста `k·√y`: абсолютний σ справді росте з
+яскравістю (shot-noise), але *видимий* шум у тінях більший — там низький SNR,
+домінує постійна підлога, а гамма-крива підсилює темний діапазон. Чиста `k·√y`
+дала б поріг ≈ 0 саме в тінях, тож gate спрацьовував би на шумі тіней; член `a`
+тримає поріг у тінях ненульовим. Вираз `√(a + b·y)` — параметрична апроксимація
+per-pixel карти варіації [C_SND](./sensor_noise_detection.concept.md): коли буде
+зашито C_SND Phase 6 (temporal profiling), поріг можна брати прямо з каліброваної
+карти (див. DEC_01).
+
+**Режим застосування — hard | soft (вибір параметром).** Два режими, обрані конфігом:
+- **hard** — при |Δ| > thr беремо сире поточне значення й скидаємо стан EMA в цьому
+  пікселі (різка реакція; ціна — дрібний шумовий сплеск на 1 кадр, далі EMA знову сходиться).
+- **soft** — посилення α робиться плавним за дельтою: `α_eff = α + (1 − α)·g(Δ/thr)`,
+  де g монотонно зростає до 1; hard — межовий випадок зі ступінчастою g. Усуває
+  мерехтіння на пікселях поблизу порога.
+
+Скидання/посилення застосовується до всіх трьох каналів (Y/Cr/Cb), щоб у змінених
+пікселях не лишався старий колір.
+
+**Незалежний від блочного gate (§3.4).** Адаптивний поріг — окрема вмикувана опція,
+ортогональна до блочного motion-gate. Працює per-pixel (точкові зміни: відблиски,
+тонкі краї), тоді як блочний ловить просторово-когерентний рух об'єкта. Для суто
+статичної сцени адаптивний поріг може використовуватися замість блочного. Коли
+ввімкнені обидва — діють паралельно, кожен зі своїм скиданням стану, без спільної маски.
+
+### 3.4. Streaming Block-Motion-Gated Blending  {#C_TAC_03_03_STREAM}
 
 `RollingAccumulator.update(frame)` отримує опціональний `BlockMotionConfig`. Логіка:
 
@@ -168,7 +273,7 @@ else:
   у composite повертає raw current для всіх мolokих-history пікселів і обходить
   обидва дефекти одним кроком.
 
-### 3.4. Edge Cases  {#C_TAC_03_03}
+### 3.5. Edge Cases  {#C_TAC_03_03}
 
 | Scenario | Behaviour |
 |----------|-----------|
@@ -216,6 +321,37 @@ else:
 - **FrameBuffer lifecycle:** керується pipeline orchestrator — скидається при
   детекції значного руху, передає кадри в AccumulateFrames при достатній кількості
 
+## 5. Design Decisions  {#C_TAC_DEC}
+
+### DEC_01 — Adaptive threshold for the EMA filter  {#C_TAC_DEC_01}
+
+> **Status:** resolved
+> **Date:** 2026-05-27
+
+**Question:** Як вводити поріг, за яким EMA обходиться при суттєвій зміні пікселя — режим застосування, тип порога та співіснування з блочним motion-gate?
+
+**Options considered:**
+
+| Fork | Options | Chosen |
+|------|---------|--------|
+| Режим застосування | hard switch / soft adaptive-α / обидва | **обидва, вибір параметром** |
+| Тип порога | глобальна константа / `√(a+b·y)` (shot + read-noise floor) / калібрована карта (C_SND) | **`√(a+b·y)`** |
+| Зв'язок з блочним gate | OR-об'єднання масок / незалежна опція / заміна | **незалежна опція** |
+
+**Decision:** Адаптивний поріг — окрема вмикувана опція EMA: поріг `thr = k·√(a + b·y)` (read-noise floor + shot); два режими застосування (`hard` — raw + reset стану, `soft` — плавний `α_eff`), обрані конфігом; вмикається незалежно від блочного motion-gate (§3.4) і для статичної сцени може його замінювати.
+
+**Rationale:**
+- **`√(a+b·y)`** моделює обидві складові залишкового шуму (постійна read-noise підлога `a` + shot-член `b·y`) без потреби в калібруванні — компроміс «фізичність / простота», один коефіцієнт чутливості `k`. Чиста `√y` відкинута як проміжний крок: вона занижує поріг у тінях (→0), де видимого шуму найбільше, тож gate спрацьовував би на шумі; член `a` це усуває.
+- **hard|soft параметром** — hard відповідає початковому наміру (брати останнє значення) і простий; soft прибирає мерехтіння біля порога. Вибір лишається за сценою.
+- **незалежна опція** — per-pixel і блочний механізми ловлять різні масштаби змін; розв'язка дозволяє вмикати лише потрібний (для статичної сцени — лише per-pixel).
+
+**Rejected because:**
+- *глобальна константа* — неоптимальна при змінній яскравості / в темряві (поріг або пропускає шум, або з'їдає тонку деталь).
+- *калібрована карта* — найточніша, але залежить від C_SND Phase 6, яка ще не зашита (PL_SND Phase 6 = `[ ]`); лишається майбутнім уточненням порога, а не базовим механізмом.
+- *лише hard / лише soft* — звужують застосування; *OR-об'єднання масок* нав'язує спільну поведінку, тоді як механізми доцільно вмикати окремо.
+
+**Resolution trigger:** — (resolved)
+
 ## Changelog
 
 | Date | Change |
@@ -226,3 +362,5 @@ else:
 | 2026-05-24 | v1.3 — Rolling buffer now retains a parallel `_window_masks` deque of per-frame motion masks (sticky for the buffer's lifetime). Dead-zone for each purge cycle is the union of all in-buffer masks plus the current one — so a block flagged as motion in any of the last `window_size` frames stays purged until its originating mask is FIFO-evicted. Eliminates residual ghosts in `blended` when a block transitions back from motion to static |
 | 2026-05-24 | v1.4 — Detector dependency upgraded to [C_MOT v1.3](./motion_analysis.concept.md): EMA-reference detector catches slow sub-threshold drift. No accumulator code change |
 | 2026-05-24 | v1.5 — Composite phase for **rolling** strategies (MEAN, WEIGHTED, SUBPIXEL) now uses the buffer-lifetime `dead_zone` as the override mask (not just the current-frame mask). Fixes chroma-EMA ghost in MEAN/WEIGHTED (chroma had τ ≈ 24-frame time constant and was not mask-aware) and subpixel-fusion smearing in SUBPIXEL (purged frames warped to fractional positions → MEAN-fuse blur). Chroma EMA is also mask-aware now. EMA strategy unchanged. Latency-side: buffer purge + composite both switched to `np.copyto` in-place to drop one (H,W,3) float32 alloc per past frame per call |
+| 2026-05-27 | v1.6 — Documented the **EMA** streaming accumulation strategy (§3.3): default `StreamAccumulationStrategy`, recursive IIR (`result = α·current + (1−α)·prev`, α=`ema_alpha`=0.3), chroma-aware (luma α, chroma α×0.25), mask-aware state reset, O(1) state vs O(N) rolling buffer. Was implemented in `RollingAccumulator` and contracted in [SP_TAC_02_02] but missing from the concept. Documentation-only — no code/contract change |
+| 2026-05-27 | v1.7 — Added **proposed adaptive-threshold EMA gate** (§3.3.1): per-pixel `thr = k·√(a + b·luma)` threshold (read-noise floor + shot — floor `a` keeps the threshold non-zero in shadows where visible noise/low-SNR is worst), `hard`\|`soft` apply modes (config-selected), independent toggle from the block motion-gate. Design forks settled via interview and recorded as [DEC_01](#C_TAC_DEC_01) (new §5 Design Decisions). Proposed — not yet implemented (pending SP_TAC + plan + implement). Also fixed stale §1.2 IS-NOT boundary (streaming rolling/EMA accumulation is now IS; only motion-compensated temporal filtering is IS NOT) |
