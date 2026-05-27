@@ -77,7 +77,8 @@ mask-aware). Documentation-only — код і контракт не змінюю
 - [x] Add PL_TAC Phase 3 (3.1 model, 3.2 `_update_ema` gate, 3.3 hot-update, 3.4 UI, 3.5 tests)
 - [x] Technology Decisions rows (vectorized NumPy, per-pixel α arrays, Pydantic validator) — no contested fork → no interview
 - [x] Reconcile PL_TAC Phase 2 → done (block-motion gate landed); PL_TAC → v1.4
-- [ ] Implement (next phase) — review + commit approval
+- [x] Review (PASS w/ warnings) + commit design unit → 5fd4867
+- [ ] Implement PL_TAC Phase 3 (next phase)
 
 **Activity:**
 - 2026-05-27: PL_TAC v1.4 — Phase 3 authored (models.py + streaming.py + static/ + tests), tech decisions, Phase 2 marked done. Touchpoints: streaming.py:236-252/638, models.py StreamConfig, index.html:125, app.js:777
@@ -101,6 +102,7 @@ mask-aware). Documentation-only — код і контракт не змінюю
 
 ## Shared Activity Log
 
+- 2026-05-27: Committed design unit (C_TAC v1.7 / SP_TAC v1.6 / SP_WUS v2.1 / PL_TAC v1.4 + C_PO fix) → commit 5fd4867. Next: implement PL_TAC Phase 3 — claude-session
 - 2026-05-27: Review (clean-context subagent) — PASS WITH WARNINGS, no blockers. Fixed W1 (SOFT thr→0 ÷0 guard: floor thr at ε, in SP_TAC+PL_TAC) and W3 (SP_WUS ema_alpha default 0.1→0.3 to match code). W4 (motion_gate drift) / W5 (cosmetic anchors) left flagged — claude-session
 - 2026-05-27: Plan phase — PL_TAC v1.4 Phase 3 (adaptive-threshold EMA: models/streaming/UI/tests); Phase 2 reconciled to done — claude-session
 - 2026-05-27: Spec phase — SP_TAC v1.6 (AdaptiveEmaThresholdConfig SP_TAC_01_04, contract, §05 DEC_01) + SP_WUS v2.1 (StreamConfig field) — claude-session
