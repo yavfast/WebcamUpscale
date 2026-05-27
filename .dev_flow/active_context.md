@@ -8,22 +8,26 @@ only lists what is active and what has recently completed.
 
 | Task | Phase | Status | Contributors | Updated |
 |------|-------|--------|--------------|---------|
-| [task_C_CAM_v2](tasks/task_C_CAM_v2.md) — Histogram-Based Adaptive Camera Optimization | propagate | done | claude-session | 2026-05-23 |
-| [task_C_SND](tasks/task_C_SND.md) — Sensor Noise Detection & Removal | propagate | in-progress | claude-session, claude-fix-noise | 2026-05-23 |
-| [task_C_PO](tasks/task_C_PO.md) — Pipeline Processing Optimization | implement | in-progress | claude-session | 2026-05-21 |
+| [task_C_SND](tasks/task_C_SND.md) — Sensor Noise Detection & Removal | implement | in-progress ⏸ | claude-session, claude-fix-noise | 2026-05-23 |
+| [task_C_PO](tasks/task_C_PO.md) — Pipeline Processing Optimization | implement | in-progress | claude-session | 2026-05-22 |
+
+> ⏸ **C_SND** is paused: all subtasks done + committed (bc8f734), but `PL_SND`
+> plan is still `in-progress` (remaining phases incl. calibration UI wiring).
+> **C_PO** concept is still `draft`; `SP_PO`/`PL_PO` not yet created; GPU-offload
+> implementation not started (its `implement` activity log is PL_WUS 13-21 work).
 
 ## Recently Completed
 
 | Task | Phase | Completed | Contributors | Result |
 |------|-------|-----------|--------------|--------|
-| [task_C_MOT_stream_gate](tasks/task_C_MOT_stream_gate.md) — Streaming motion gate (block frame-diff v1.5) | commit | 2026-05-24 | claude-session, claude-block-motion-rework, claude-emaref-fix, claude-deadzone-composite | Block-motion gate landed v1.2→v1.5: simple block frame-diff detector with EMA reference, dead-zone composite, chroma mask-aware, np.copyto perf. 63/63 pytest. Commit 238b154. 7 non-blocking follow-ups recorded |
-| [task_20260524_ui_cleanup](tasks/task_20260524_ui_cleanup.md) — UI cleanup: original+corrected only, auto-run, no client logs | propagate | 2026-05-24 | claude-session | UI reduced to two-frame Processed Output; metrics/eventlog/compare/test removed; auto-run on bootstrap; PL_WUS v2.1 |
-| [task_C_CAM_fix_params](tasks/task_C_CAM_fix_params.md) — Fix C_CAM: adaptive algorithms + parameter reference | fix+plan | 2026-05-22 19:00 | claude-session | Concept v1.1 + Spec v1.1 + Plan v1.1: added 3 new phases for gamma/saturation/WB/backlight adaptive algorithms |
-| [task_20260520_1734_external-shader-runtime](tasks/task_20260520_1734_external-shader-runtime.md) — External OpenGL GLSL shader runtime prototype | implement | 2026-05-20 17:34 | claude-session | Optional `moderngl`/`glcontext` runtime added, UI/API runtime selection exposed, EGL smoke-test succeeded |
-| [task_20260520_1715_shader-implementation](tasks/task_20260520_1715_shader-implementation.md) — Shader-compatible SR spec/plan/implement | implement | 2026-05-20 17:15 | claude-session | Spec and plan synchronized; shader-compatible methods/modes implemented; focused backend tests passed; FidelityFX-SDK adoption report saved |
-| [task_20260520_1652_shader-path](tasks/task_20260520_1652_shader-path.md) — Shader-based SR concept extension | concept | 2026-05-20 16:52 | claude-session | Concept updated: added optional FSR/FSRCNNX/VSR-style shader backend framing and constraints |
-| [task_C_WUS](tasks/task_C_WUS.md) — Webcam Upscale concept+spec+plan | propagate | 2026-05-20 16:34 | claude-session | Full prototype implemented; `pytest` passed; review and live verify reports saved in `reports/` |
+| [task_C_MOT_stream_gate](tasks/task_C_MOT_stream_gate.md) — Streaming motion gate (block frame-diff v1.5) | commit | 2026-05-24 | claude-session +3 | Block-motion gate v1.2→v1.5; 63/63 pytest; commit 238b154 |
+| [task_20260524_ui_cleanup](tasks/task_20260524_ui_cleanup.md) — UI cleanup: two-frame output, auto-run | propagate | 2026-05-24 | claude-session | Two-frame Processed Output; auto-run; PL_WUS v2.1; commit adea70d |
+| [task_C_CAM_v2](tasks/task_C_CAM_v2.md) — Histogram-Based Adaptive Camera Optimization | propagate | 2026-05-23 | claude-session | Coupled-pair brightness+contrast / saturation+gamma; C_CAM v1.4→v1.6; 42/42 tests; commit 80442c1 |
+| [task_C_CAM_fix_params](tasks/task_C_CAM_fix_params.md) — Fix C_CAM: adaptive algorithms + parameter reference | fix+plan | 2026-05-22 | claude-session | Concept/Spec/Plan v1.1; commit 54cc343 |
+| [task_20260520_1734_external-shader-runtime](tasks/task_20260520_1734_external-shader-runtime.md) — External OpenGL GLSL shader runtime prototype | implement | 2026-05-20 | claude-session | moderngl/glcontext runtime; EGL smoke-test OK; commit 36ebb52 |
 
 ## Notes
+
+2026-05-27: Audit (scope=all) — C_CAM_v2 reconciled Active→Recently Completed (done, committed 80442c1; subtask block status aligned to done). Recently Completed trimmed to latest 5; rows for `task_20260520_1715_shader-implementation`, `task_20260520_1652_shader-path`, `task_C_WUS` dropped from the dashboard (task files retained in `tasks/`; see `session_history/session_2026-05-27.md`). C_SND + C_PO flagged (left unchanged — see session history). Rules/skills indexes ↔ disk: clean. No glossary.
 
 2026-05-22: Stage descriptions extracted from monolithic C_WUS/SP_WUS/PL_WUS into 24 separate files (8 stages × concept+spec+plan). Original files updated with references.

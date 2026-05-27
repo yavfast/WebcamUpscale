@@ -41,7 +41,7 @@ flatness metric, AGCWD, PID camera control) підтверджують емпі�
 ### Subtask: Concept + Spec + Plan update
 
 - **Author:** claude-session
-- **Status:** in-progress
+- **Status:** done
 - **Goal:** Update C_CAM concept, SP_CAM spec, PL_CAM plan with histogram-based optimization
 
 **Progress:**
