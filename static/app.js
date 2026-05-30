@@ -782,6 +782,7 @@ function buildStreamConfig() {
     accumulation_window: Number($('streamWindow')?.value || 6),
     target_fps: Number($('streamTargetFps')?.value || 15),
     block_motion: buildBlockMotionConfig(),
+    ema_adaptive_threshold: buildAdaptiveEmaConfig(),
   };
 }
 
@@ -793,6 +794,17 @@ function buildBlockMotionConfig() {
     diff_threshold: Number($('blockMotionDiffThreshold')?.value || 0.04),
     blur_sigma: Number($('blockMotionBlurSigma')?.value || 1.0),
     dilate_blocks: Number($('blockMotionDilateBlocks')?.value || 1),
+  };
+}
+
+// [SP_TAC_01_04] Per-pixel adaptive threshold for the EMA strategy (default off)
+function buildAdaptiveEmaConfig() {
+  return {
+    enabled: $('emaAdaptiveEnabled')?.checked || false,
+    mode: $('emaAdaptiveMode')?.value || 'HARD',
+    sensitivity_k: Number($('emaAdaptiveSensitivity')?.value || 1.0),
+    noise_floor: Number($('emaAdaptiveNoiseFloor')?.value || 1e-4),
+    shot_slope: Number($('emaAdaptiveShotSlope')?.value || 2e-3),
   };
 }
 
@@ -1179,13 +1191,14 @@ const _STATE_FIELDS = [
   'noiseWindowSize', 'noiseHotThreshold',
   'blockMotionBlockSize', 'blockMotionDownscale',
   'blockMotionDiffThreshold', 'blockMotionBlurSigma', 'blockMotionDilateBlocks',
+  'emaAdaptiveMode', 'emaAdaptiveSensitivity', 'emaAdaptiveNoiseFloor', 'emaAdaptiveShotSlope',
 ];
 const _STATE_CHECKBOXES = [
   'allowShaderFallback', 'preCorrectEnabled', 'preCorrectGamma',
   'preCorrectWB', 'preCorrectLevels', 'accumulationEnabled', 'upscaleEnabled',
   'fftFilterEnabled', 'aiCorrectionEnabled', 'streamEnabled',
   'noiseEnabled', 'noiseDarkFrame', 'noiseBanding', 'noiseFlatField',
-  'blockMotionEnabled',
+  'blockMotionEnabled', 'emaAdaptiveEnabled',
   // Persisted Start/Stop intent — survives page reload.
   'uiRunning',
 ];
@@ -1335,6 +1348,13 @@ function updatePipelineTypeUI() {
 }
 if (pipelineType) pipelineType.addEventListener('change', updatePipelineTypeUI);
 
+// [SP_TAC_01_04] Adaptive-threshold group is EMA-only — hide for rolling strategies.
+function updateStreamStrategyUI() {
+  const opts = $('emaAdaptiveOpts');
+  if (opts) opts.style.display = ($('streamStrategy')?.value === 'EMA') ? '' : 'none';
+}
+$('streamStrategy')?.addEventListener('change', updateStreamStrategyUI);
+
 // --- Stream controls ---
 let _activeStreamId = null;
 let _streamPollTimer = null;
@@ -1392,6 +1412,7 @@ loadSources().then(async () => {
   updateSourceFields();
   updateModeConstraints();
   updatePipelineTypeUI();
+  updateStreamStrategyUI();
   // Histogram polling timer is always set up; the per-tick gate checks
   // both isUiRunning() and isCameraReady(), so a stopped session emits zero
   // GETs until Start is pressed.

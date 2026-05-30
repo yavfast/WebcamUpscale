@@ -35,7 +35,7 @@
 
 - [x] Phase 1 — Temporal accumulation (4 strategies + mask-aware)
 - [x] Phase 2 — Motion-gated streaming accumulator (consumes [PL_MOT](./motion_analysis.plan.md) Phase 2 detectors)
-- [ ] Phase 3 — Adaptive-threshold EMA gate (SP_TAC_01_04 + SP_TAC_02_02 EMA path)
+- [x] Phase 3 — Adaptive-threshold EMA gate (SP_TAC_01_04 + SP_TAC_02_02 EMA path)
 
 ## Phases
 
@@ -105,7 +105,7 @@ Notes:
 - Single detector (no separate global/zone). Глобальний рух природно дає
   motion_ratio ≈ 1.0 → composite поверне frame.
 
-### Phase 3 — Adaptive-threshold EMA gate (`models.py`, `streaming.py`, `static/`, `tests/`) [TODO]
+### Phase 3 — Adaptive-threshold EMA gate (`models.py`, `streaming.py`, `static/`, `tests/`) [DONE]
 
 **Depends on:** Phase 2 (RollingAccumulator); PL_WUS (StreamConfig у `models.py`).
 **Implements:** [SP_TAC_01_04](./temporal_accumulation.sp.md#SP_TAC_01_04) AdaptiveEmaThresholdConfig; [SP_TAC_02_02](./temporal_accumulation.sp.md#SP_TAC_02_02) EMA adaptive path; [SP_WUS_01_28](./webcam_upscale.sp.md#SP_WUS_01_28) StreamConfig field.
@@ -166,3 +166,4 @@ Notes:
 | 2026-05-24 | v1.2 — Phase 2 reworked: RollingAccumulator now consumes a single `BlockMotionDetector` (replaces zone + global detector pair). Mask-aware history purge logic moved into base strategy implementations to eliminate buffer ghosting on fast motion |
 | 2026-05-24 | v1.3 — RollingAccumulator gained `_window_masks` (parallel FIFO of per-frame masks) and `_make_dead_zone(current_mask)` helper computing the union of every in-buffer mask. Rolling strategies (mean/weighted/subpixel) purge using this union — motion blocks stay sticky for the buffer's lifetime, eliminating residual ghosts in `blended` after a block transitions back to static |
 | 2026-05-27 | v1.4 — Added Phase 3 (adaptive-threshold EMA gate): `AdaptiveEmaThresholdConfig` model + `StreamConfig.ema_adaptive_threshold`, vectorized per-pixel gate in `_update_ema` (HARD/SOFT via gain `g`, `thr = k·√(a+b·y)`), hot-update wiring, UI controls, tests. Implements [SP_TAC_01_04] + [SP_TAC_02_02] EMA path. Phase 2 marked done (block-motion gate landed, commit 238b154) |
+| 2026-05-27 | v1.5 — Phase 3 **implemented**: `EmaThresholdMode` + `AdaptiveEmaThresholdConfig` (models.py); `RollingAccumulator._adaptive_ema_gain` + gated `_update_ema` (YCrCb + grayscale paths) + `_ema_adaptive` hot-update (streaming.py); `emaAdaptive*` UI group + `buildAdaptiveEmaConfig()` (static/); `tests/test_adaptive_ema.py` (16 tests, all green; full suite 79 passed). Phase 3 [TODO]→[DONE] |

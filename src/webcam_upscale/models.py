@@ -140,6 +140,12 @@ class StreamAccumulationStrategy(str, Enum):
     ROLLING_SUBPIXEL = "ROLLING_SUBPIXEL"
 
 
+# [SP_TAC_01_04] EmaThresholdMode — how the adaptive gate applies past its threshold
+class EmaThresholdMode(str, Enum):
+    HARD = "HARD"  # Δ>thr → take raw + reset state (gain g = step)
+    SOFT = "SOFT"  # Δ>thr → ramp the effective α up (gain g = clamp(Δ/thr−1, 0, 1))
+
+
 # [SP_WUS_01_25] AICorrectionModelType
 class AICorrectionModelType(str, Enum):
     GENERAL_ENHANCE = "GENERAL_ENHANCE"
@@ -1193,6 +1199,38 @@ class PipelineStageFlags(ModelBase):
         return self
 
 
+# [SP_TAC_01_04] AdaptiveEmaThresholdConfig — per-pixel adaptive threshold for EMA
+class AdaptiveEmaThresholdConfig(ModelBase):
+    """Per-pixel adaptive threshold for the EMA streaming strategy.
+
+    When the luma change of a pixel exceeds ``thr(y) = k·√(a + b·y)`` the EMA
+    smoothing is bypassed so genuine scene changes are not dragged behind the
+    exponential tail. Default-off → EMA stays bit-exact. Consumed by
+    ``RollingAccumulator`` via ``StreamConfig.ema_adaptive_threshold``.
+    """
+
+    enabled: bool = False
+    mode: EmaThresholdMode = EmaThresholdMode.HARD
+    sensitivity_k: float = 1.0  # k — threshold multiplier (>0; larger → fewer triggers)
+    noise_floor: float = 1.0e-4  # a — read-noise² floor (keeps shadow threshold > 0)
+    shot_slope: float = 2.0e-3  # b — shot-noise slope (threshold grows with brightness)
+
+    @model_validator(mode="after")
+    def validate_adaptive_ema_threshold(self) -> "AdaptiveEmaThresholdConfig":
+        if self.sensitivity_k <= 0.0:
+            raise ValueError("sensitivity_k must be > 0")
+        if self.noise_floor < 0.0:
+            raise ValueError("noise_floor must be >= 0")
+        if self.shot_slope < 0.0:
+            raise ValueError("shot_slope must be >= 0")
+        if self.enabled and self.noise_floor + self.shot_slope <= 0.0:
+            raise ValueError(
+                "ADAPTIVE_THRESHOLD_DEGENERATE: noise_floor + shot_slope must be "
+                "> 0 when enabled (thr would be 0 → gate fires on every pixel)"
+            )
+        return self
+
+
 # [SP_MOT_01_02] BlockMotionConfig — streaming block frame-diff motion gate
 class BlockMotionConfig(ModelBase):
     enabled: bool = False
@@ -1229,6 +1267,10 @@ class StreamConfig(ModelBase):
     input_queue_capacity: int = 3
     target_fps: float = 15.0
     block_motion: BlockMotionConfig = Field(default_factory=BlockMotionConfig)
+    # [SP_TAC_01_04] Per-pixel adaptive threshold for the EMA strategy (default off)
+    ema_adaptive_threshold: AdaptiveEmaThresholdConfig = Field(
+        default_factory=AdaptiveEmaThresholdConfig
+    )
 
     @model_validator(mode="after")
     def validate_stream_config(self) -> "StreamConfig":

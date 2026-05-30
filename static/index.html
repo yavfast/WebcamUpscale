@@ -126,6 +126,25 @@
           <label><span>Window</span><input id="streamWindow" type="number" min="2" max="30" value="6" /></label>
         </div>
 
+        <!-- [SP_TAC_01_04] Per-pixel adaptive threshold (EMA strategy only) -->
+        <details id="emaAdaptiveOpts" class="motion-block-opts" style="margin-top:6px">
+          <summary><span class="muted">Adaptive threshold (EMA)</span> <span class="muted" style="font-size:0.85em">— take raw on real change, smooth only sensor noise</span></summary>
+          <label class="inline"><input id="emaAdaptiveEnabled" type="checkbox" /><span>Enabled</span></label>
+          <div class="row2">
+            <label><span>Mode</span>
+              <select id="emaAdaptiveMode">
+                <option value="HARD">HARD (step → raw)</option>
+                <option value="SOFT">SOFT (ramp α)</option>
+              </select>
+            </label>
+            <label><span>Sensitivity k</span><input id="emaAdaptiveSensitivity" type="number" min="0.05" step="0.05" value="1.0" /></label>
+          </div>
+          <div class="row2">
+            <label><span>Noise floor a</span><input id="emaAdaptiveNoiseFloor" type="number" min="0" step="0.0001" value="0.0001" /></label>
+            <label><span>Shot slope b</span><input id="emaAdaptiveShotSlope" type="number" min="0" step="0.0005" value="0.002" /></label>
+          </div>
+        </details>
+
         <details class="motion-section" open>
           <summary><span class="muted">Motion Analysis</span> <span class="muted" style="font-size:0.85em">— always on with Accumulation</span></summary>
 

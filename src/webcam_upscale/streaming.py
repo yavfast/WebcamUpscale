@@ -16,6 +16,8 @@ import numpy as np
 from .exceptions import WebcamUpscaleError
 from .fft_filter import apply_fft_filter
 from .models import (
+    AdaptiveEmaThresholdConfig,
+    EmaThresholdMode,
     Frame,
     FrameSourceType,
     PipelineConfig,
@@ -56,10 +58,15 @@ class RollingAccumulator:
     """
 
     CHROMA_FACTOR = 0.25
+    # [SP_TAC_01_04] Lower bound on the per-pixel threshold so SOFT mode never
+    # divides by zero (noise_floor=0 at a black pixel → thr would be 0).
+    ADAPTIVE_EPS = 1.0e-6
 
     def __init__(self, config: StreamConfig) -> None:
         self._strategy = config.accumulation_strategy
         self._alpha = config.ema_alpha
+        # [SP_TAC_01_04] Adaptive-threshold EMA gate config (default off → bit-exact EMA)
+        self._ema_adaptive: AdaptiveEmaThresholdConfig = config.ema_adaptive_threshold
         self._window_size = config.accumulation_window
         self._result: np.ndarray | None = None
         self._result_y: np.ndarray | None = None
@@ -217,18 +224,52 @@ class RollingAccumulator:
 
         return blended
 
+    def _adaptive_ema_gain(
+        self, y: np.ndarray, y_prev: np.ndarray,
+    ) -> np.ndarray | None:
+        """[SP_TAC_01_04] Per-pixel EMA gain ``g ∈ [0, 1]`` from the adaptive
+        threshold, or ``None`` when the gate is disabled (caller keeps the
+        bit-exact scalar-α path).
+
+        ``thr(y_prev) = k·√(a + b·y_prev)`` floored at ``ADAPTIVE_EPS`` to keep
+        SOFT's ``Δ/thr`` finite at black pixels. HARD → step (Δ>thr → 1);
+        SOFT → ramp ``clamp(Δ/thr − 1, 0, 1)`` (r≤1→0, r≥2→1).
+        """
+        cfg = self._ema_adaptive
+        if cfg is None or not cfg.enabled:
+            return None
+        thr = np.maximum(
+            cfg.sensitivity_k * np.sqrt(cfg.noise_floor + cfg.shot_slope * y_prev),
+            self.ADAPTIVE_EPS,
+        )
+        delta = np.abs(y - y_prev)
+        if cfg.mode == EmaThresholdMode.HARD:
+            return (delta > thr).astype(np.float32)
+        return np.clip(delta / thr - 1.0, 0.0, 1.0).astype(np.float32)
+
     def _update_ema(self, frame: np.ndarray, mask: np.ndarray | None = None) -> np.ndarray:
         """EMA blend with optional motion-mask state purge.
 
         Where ``mask`` is True, the EMA state is reset to the current frame's
         value rather than blended — this prevents ghost trails from carrying
         forward when the moving object leaves the zone.
+
+        When the adaptive threshold ([SP_TAC_01_04]) is enabled, each pixel's
+        effective α is lifted by the per-pixel gain ``g``: ``α_eff = α + (1−α)·g``
+        (and ``α_c + (1−α_c)·g`` for chroma). The block-motion ``mask`` reset
+        stays and combines as a **union** — a pixel takes the raw frame if the
+        mask flags it OR its gain forces α_eff → 1.
         """
         if frame.ndim < 3 or frame.shape[2] != 3:
             if self._result is None:
                 self._result = frame.copy()
             else:
-                self._result = self._alpha * frame + (1.0 - self._alpha) * self._result
+                g = self._adaptive_ema_gain(frame, self._result)
+                if g is None:
+                    self._result = self._alpha * frame + (1.0 - self._alpha) * self._result
+                else:
+                    a_eff = self._alpha + (1.0 - self._alpha) * g
+                    self._result = a_eff * frame + (1.0 - a_eff) * self._result
                 if mask is not None and mask.shape == frame.shape[:2]:
                     self._result = np.where(mask, frame, self._result)
             return self._result
@@ -241,9 +282,20 @@ class RollingAccumulator:
             self._result_cr = cr.copy()
             self._result_cb = cb.copy()
         else:
-            self._result_y = self._alpha * y + (1.0 - self._alpha) * self._result_y
-            self._result_cr = chroma_alpha * cr + (1.0 - chroma_alpha) * self._result_cr
-            self._result_cb = chroma_alpha * cb + (1.0 - chroma_alpha) * self._result_cb
+            # _result_{y,cr,cb} are set together — narrow all three for the blend.
+            assert self._result_cr is not None and self._result_cb is not None
+            prev_y, prev_cr, prev_cb = self._result_y, self._result_cr, self._result_cb
+            g = self._adaptive_ema_gain(y, prev_y)
+            if g is None:
+                self._result_y = self._alpha * y + (1.0 - self._alpha) * prev_y
+                self._result_cr = chroma_alpha * cr + (1.0 - chroma_alpha) * prev_cr
+                self._result_cb = chroma_alpha * cb + (1.0 - chroma_alpha) * prev_cb
+            else:
+                ay = self._alpha + (1.0 - self._alpha) * g
+                ac = chroma_alpha + (1.0 - chroma_alpha) * g
+                self._result_y = ay * y + (1.0 - ay) * prev_y
+                self._result_cr = ac * cr + (1.0 - ac) * prev_cr
+                self._result_cb = ac * cb + (1.0 - ac) * prev_cb
             if mask is not None and mask.shape == y.shape:
                 self._result_y = np.where(mask, y, self._result_y)
                 self._result_cr = np.where(mask, cr, self._result_cr)
@@ -637,6 +689,8 @@ class _StreamContext:
                     sc = config.stream or self.stream_config
                     accumulator._alpha = sc.ema_alpha
                     accumulator._strategy = sc.accumulation_strategy
+                    # [SP_TAC_01_04] Hot-update adaptive-threshold EMA gate
+                    accumulator._ema_adaptive = sc.ema_adaptive_threshold
                     new_win = sc.accumulation_window
                     if accumulator._window.maxlen != new_win:
                         old = list(accumulator._window)
