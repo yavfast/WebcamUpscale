@@ -4,7 +4,7 @@
 |-------|-------|
 | **Task ID** | C_TAC |
 | **Created** | 2026-05-27 |
-| **Last updated** | 2026-05-27 |
+| **Last updated** | 2026-05-30 |
 | **Status** | in-progress |
 | **Contributors** | claude-session |
 
@@ -13,7 +13,7 @@
 | Field | Value |
 |-------|-------|
 | **Document** | `docs/temporal_accumulation.{concept,sp,plan}.md` |
-| **Phase** | review |
+| **Phase** | verify |
 | **Traceable ID** | C_TAC / SP_TAC / PL_TAC |
 
 ## Description
@@ -78,14 +78,18 @@ mask-aware). Documentation-only — код і контракт не змінюю
 - [x] Technology Decisions rows (vectorized NumPy, per-pixel α arrays, Pydantic validator) — no contested fork → no interview
 - [x] Reconcile PL_TAC Phase 2 → done (block-motion gate landed); PL_TAC → v1.4
 - [x] Review (PASS w/ warnings) + commit design unit → 5fd4867
-- [ ] Implement PL_TAC Phase 3 (next phase)
+- [x] Implement PL_TAC Phase 3 (models/streaming/UI + 16 tests; full suite 79 passed)
+- [x] Pre-commit review (clean-context subagent) — PASS w/ warnings; W1/W2/W5 fixed (count, SOFT-ramp test, grayscale test)
+- [ ] Verify + commit approval
 
 **Activity:**
+- 2026-05-27: Review fixes — corrected test count (16, not 18), reworked SOFT-step test to land g∈(0,1) ramp (was saturating to g=1≡HARD), added grayscale-path gated test (W5). 16/16 adaptive tests green
+- 2026-05-27: Implemented Phase 3 — `EmaThresholdMode`+`AdaptiveEmaThresholdConfig` (models.py), `_adaptive_ema_gain`+gated `_update_ema` (HARD/SOFT, YCrCb+grayscale) + `_ema_adaptive` hot-update (streaming.py), `emaAdaptive*` EMA-only UI group + `buildAdaptiveEmaConfig()` (static/), `tests/test_adaptive_ema.py`. PL_TAC v1.5, Phase 3 [DONE]
 - 2026-05-27: PL_TAC v1.4 — Phase 3 authored (models.py + streaming.py + static/ + tests), tech decisions, Phase 2 marked done. Touchpoints: streaming.py:236-252/638, models.py StreamConfig, index.html:125, app.js:777
 
 ## Coordination Notes
 
-*(empty)*
+- 2026-05-30 [claude-audit] — Audit reconciled the Current Work Item phase review → **verify** (review subtasks show PASS; pre-commit fixes W1/W2/W5 landed; the only open step is Verify + commit approval). Dashboard + catalog phase fields aligned (were `implement`/`plan`). No subtask blocks touched. PL_TAC Phase 3 code is implemented but uncommitted in the working tree.
 
 ## Blocking Issues
 
@@ -102,6 +106,7 @@ mask-aware). Documentation-only — код і контракт не змінюю
 
 ## Shared Activity Log
 
+- 2026-05-27: Implemented PL_TAC Phase 3 (adaptive-threshold EMA gate) — models.py + streaming.py + static/ + tests/test_adaptive_ema.py. Plan v1.5, Phase 3 [DONE]. 78/78 pytest. Next: pre-commit review → verify → commit approval — claude-session
 - 2026-05-27: Committed design unit (C_TAC v1.7 / SP_TAC v1.6 / SP_WUS v2.1 / PL_TAC v1.4 + C_PO fix) → commit 5fd4867. Next: implement PL_TAC Phase 3 — claude-session
 - 2026-05-27: Review (clean-context subagent) — PASS WITH WARNINGS, no blockers. Fixed W1 (SOFT thr→0 ÷0 guard: floor thr at ε, in SP_TAC+PL_TAC) and W3 (SP_WUS ema_alpha default 0.1→0.3 to match code). W4 (motion_gate drift) / W5 (cosmetic anchors) left flagged — claude-session
 - 2026-05-27: Plan phase — PL_TAC v1.4 Phase 3 (adaptive-threshold EMA: models/streaming/UI/tests); Phase 2 reconciled to done — claude-session
