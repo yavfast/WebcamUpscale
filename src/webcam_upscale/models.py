@@ -1339,6 +1339,35 @@ class OptimizationConfig(ModelBase):
     )
 
 
+# [SP_PO_01_10] StageBackend — backend actually used for a stage
+class StageBackend(str, Enum):
+    CPU = "CPU"
+    CPU_PARALLEL = "CPU_PARALLEL"
+    UMAT = "UMAT"
+    RESIDENT = "RESIDENT"
+
+
+# [SP_PO_01_10] StageTiming — per-stage timing breakdown. transfer_ms is 0 for CPU/
+# CPU_PARALLEL backends (no CPU↔GPU transfer); populated once GPU levels land.
+class StageTiming(ModelBase):
+    stage: PipelineStage
+    backend: StageBackend = StageBackend.CPU
+    grain: ParallelGrain = ParallelGrain.OFF
+    compute_ms: float = 0.0
+    transfer_ms: float = 0.0
+    total_ms: float = 0.0
+
+
+# [SP_PO_01_11] PipelineTimingReport — per-run performance breakdown. For a fully
+# GPU-resident run upload_count == readback_count == 1; for CPU runs both are 0.
+class PipelineTimingReport(ModelBase):
+    stages: list[StageTiming] = Field(default_factory=list)
+    total_ms: float = 0.0
+    total_transfer_ms: float = 0.0
+    upload_count: int = 0
+    readback_count: int = 0
+
+
 # [SP_WUS_01_28] StreamConfig — video stream mode configuration
 class StreamConfig(ModelBase):
     enabled: bool = False

@@ -9,13 +9,18 @@ from webcam_upscale.models import (
     AccumulationStrategy,
     DeblurMethod,
     FFTEnhanceMethod,
+    CpuParallelismConfig,
     FrameSourceConfig,
     FrameSourceType,
+    OptimizationConfig,
+    ParallelGrain,
     PipelineConfig,
     PipelineMode,
+    PipelineStage,
     PrimaryMetric,
     PSFEstimationMethod,
     RestorationConfig,
+    StageBackend,
     UpscaleConfig,
     UpscaleMethod,
 )
@@ -125,3 +130,47 @@ def test_run_pipeline_mfsr_neural_matches_requested_output_size(
 
     result = run_pipeline(config, output_dir=tmp_path / "mfsr-neural")
     assert result.upscale_result.image.shape[:2] == (128, 128)
+
+
+# [PL_PO Phase 4] [SP_PO_01_11] Pipeline timing report (Level 0.5 measurability)
+def test_run_pipeline_emits_timing_report(synthetic_directory: Path, tmp_path: Path) -> None:
+    config = PipelineConfig(
+        mode=PipelineMode.TEMPORAL_ONLY,
+        source=FrameSourceConfig(type=FrameSourceType.DIRECTORY, directory_path=str(synthetic_directory), max_frames=4),
+        accumulation=AccumulationConfig(strategy=AccumulationStrategy.MEAN, frame_count=4),
+        upscale=UpscaleConfig(method=UpscaleMethod.BICUBIC, scale_factor=2),
+    )
+    result = run_pipeline(config, output_dir=tmp_path / "timing")
+    assert result.timing is not None
+    seen = {t.stage for t in result.timing.stages}
+    assert PipelineStage.MOTION in seen
+    assert PipelineStage.ACCUMULATION in seen
+    assert PipelineStage.UPSCALE in seen
+    assert result.timing.total_ms >= 0.0
+    assert all(t.compute_ms >= 0.0 and t.total_ms >= 0.0 for t in result.timing.stages)
+    # Default (no optimization) → accumulation runs on plain CPU, serial.
+    acc = next(t for t in result.timing.stages if t.stage == PipelineStage.ACCUMULATION)
+    assert acc.backend == StageBackend.CPU
+    assert acc.grain == ParallelGrain.OFF
+    # CPU run: no GPU transfers/readbacks.
+    assert result.timing.total_transfer_ms == 0.0
+    assert result.timing.upload_count == 0 and result.timing.readback_count == 0
+
+
+def test_run_pipeline_timing_marks_parallel_accumulation(synthetic_directory: Path, tmp_path: Path) -> None:
+    config = PipelineConfig(
+        mode=PipelineMode.TEMPORAL_ONLY,
+        source=FrameSourceConfig(type=FrameSourceType.DIRECTORY, directory_path=str(synthetic_directory), max_frames=4),
+        accumulation=AccumulationConfig(strategy=AccumulationStrategy.MEAN, frame_count=4),
+        upscale=UpscaleConfig(method=UpscaleMethod.BICUBIC, scale_factor=2),
+        optimization=OptimizationConfig(
+            cpu_parallelism=CpuParallelismConfig(
+                enabled=True, default_grain=ParallelGrain.TILE, min_parallel_pixels=0
+            )
+        ),
+    )
+    result = run_pipeline(config, output_dir=tmp_path / "timing-parallel")
+    assert result.timing is not None
+    acc = next(t for t in result.timing.stages if t.stage == PipelineStage.ACCUMULATION)
+    assert acc.backend == StageBackend.CPU_PARALLEL
+    assert acc.grain == ParallelGrain.TILE

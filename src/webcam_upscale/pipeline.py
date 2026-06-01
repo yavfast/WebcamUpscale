@@ -26,14 +26,19 @@ from .models import (
     Frame,
     FrameSourceType,
     MotionClass,
+    ParallelGrain,
     PipelineConfig,
     PipelineMode,
+    PipelineStage,
     PipelineStageFlags,
+    PipelineTimingReport,
     PreCorrectionResult,
     PrimaryMetric,
     PSFEstimationMethod,
     QualityMetrics,
     RestorationResult,
+    StageBackend,
+    StageTiming,
     UpscaleMethod,
     UpscaleResult,
     resolve_mode_to_stages,
@@ -61,6 +66,29 @@ class PipelineExecutionResult:
     stage_image_paths: dict[str, str]
     source_description: str
     frame_count: int
+    # [SP_PO_01_11] Per-run performance breakdown (None until any stage runs)
+    timing: PipelineTimingReport | None = None
+
+
+# [SP_PO_02_11] BuildTimingReport — append a per-stage timing entry (compute-only;
+# transfer_ms stays 0 for CPU/CPU_PARALLEL backends until GPU levels land).
+def _record_stage(
+    timings: list[StageTiming],
+    stage: PipelineStage,
+    elapsed_ms: float,
+    backend: StageBackend = StageBackend.CPU,
+    grain: ParallelGrain = ParallelGrain.OFF,
+) -> None:
+    timings.append(
+        StageTiming(
+            stage=stage,
+            backend=backend,
+            grain=grain,
+            compute_ms=elapsed_ms,
+            transfer_ms=0.0,
+            total_ms=elapsed_ms,
+        )
+    )
 
 
 _METRIC_DIRECTIONS = {
@@ -144,6 +172,8 @@ def run_pipeline(
     stage_paths: dict[str, str] = {}
     run_dir = ensure_dir(output_dir) if output_dir is not None else None
     stages = _resolve_stages(config)
+    # [SP_PO_01_11] Per-stage timing collected as the pipeline runs.
+    stage_timings: list[StageTiming] = []
 
     if run_dir is not None:
         save_pipeline_config(run_dir / "config.json", config, redact_secrets=True)
@@ -216,6 +246,7 @@ def run_pipeline(
         smallest_roi: tuple[int, int, int, int] | None = None
 
         _emit(progress_callback, "ANALYZING_MOTION", "Analyzing frame-to-frame motion", frame_count=len(frames))
+        _mot_t0 = time.perf_counter()
         for frame in frames[1:]:
             result = analyze_motion(
                 reference,
@@ -263,10 +294,19 @@ def run_pipeline(
         if all(mask is None for mask in masks):
             masks = None  # type: ignore[assignment]
 
+        _record_stage(stage_timings, PipelineStage.MOTION, (time.perf_counter() - _mot_t0) * 1000.0)
         _emit(progress_callback, "ACCUMULATING", "Accumulating usable frames", usable_frames=len(usable_frames))
         # [SP_PO_02_02] Level 0.5: pass CPU-parallelism config (None → serial, unchanged)
         cpu_parallelism = config.optimization.cpu_parallelism if config.optimization else None
+        _acc_t0 = time.perf_counter()
         accumulation_result = accumulate_frames(usable_frames, config.accumulation, masks, cpu=cpu_parallelism)  # type: ignore[arg-type]
+        _acc_parallel = cpu_parallelism is not None and cpu_parallelism.enabled
+        _record_stage(
+            stage_timings, PipelineStage.ACCUMULATION,
+            (time.perf_counter() - _acc_t0) * 1000.0,
+            backend=StageBackend.CPU_PARALLEL if _acc_parallel else StageBackend.CPU,
+            grain=cpu_parallelism.default_grain if _acc_parallel else ParallelGrain.OFF,  # type: ignore[union-attr]
+        )
         current_image = accumulation_result.image
         _save_stage(run_dir, "accumulated", current_image, stage_paths)
 
@@ -285,7 +325,9 @@ def run_pipeline(
                 config.restoration.psf_sigma,
                 config.restoration.psf_radius,
             )
+        _res_t0 = time.perf_counter()
         restoration_result = restore_image(current_image, config.restoration, psf)
+        _record_stage(stage_timings, PipelineStage.RESTORATION, (time.perf_counter() - _res_t0) * 1000.0)
         current_image = restoration_result.image
         _save_stage(run_dir, "restored", current_image, stage_paths)
 
@@ -295,6 +337,7 @@ def run_pipeline(
     is_mfsr_neural = config.mode == PipelineMode.MFSR_NEURAL
     if stages.upscale and config.upscale is not None:
         _emit(progress_callback, "UPSCALING", "Upscaling image")
+        _up_t0 = time.perf_counter()
         if is_mfsr:
             if accumulation_result is None:
                 raise WebcamUpscaleError("OFFSETS_REQUIRED", "MFSR mode requires subpixel accumulation")
@@ -329,13 +372,16 @@ def run_pipeline(
             )
         else:
             upscale_result = upscale_image(current_image, config.upscale)
+        _record_stage(stage_timings, PipelineStage.UPSCALE, (time.perf_counter() - _up_t0) * 1000.0)
         current_image = upscale_result.image
         _save_stage(run_dir, "upscaled", current_image, stage_paths)
 
     # [7] FFT filter (post-upscale)
     if stages.fft_filter and config.fft_filter is not None and config.fft_filter.enabled:
         _emit(progress_callback, "FFT_FILTERING", "Applying post-upscale FFT filter")
+        _fft_t0 = time.perf_counter()
         fft_result = apply_fft_filter(current_image, config.fft_filter)
+        _record_stage(stage_timings, PipelineStage.FFT_FILTER, (time.perf_counter() - _fft_t0) * 1000.0)
         current_image = fft_result.image
         _save_stage(run_dir, "fft_filtered", current_image, stage_paths)
 
@@ -363,6 +409,14 @@ def run_pipeline(
         save_json(run_dir / "run_summary.json", summary)
 
     _emit(progress_callback, "COMPLETED", "Pipeline finished", metrics=summary["metrics"], stage_images=stage_paths)
+    # [SP_PO_02_11] Assemble the per-run timing report (CPU-only: no transfers/readbacks).
+    timing = PipelineTimingReport(
+        stages=stage_timings,
+        total_ms=sum(t.total_ms for t in stage_timings),
+        total_transfer_ms=0.0,
+        upload_count=0,
+        readback_count=0,
+    ) if stage_timings else None
     return PipelineExecutionResult(
         upscale_result=upscale_result,
         metrics=metrics,
@@ -374,6 +428,7 @@ def run_pipeline(
         stage_image_paths=stage_paths,
         source_description=source_description,
         frame_count=len(frames),
+        timing=timing,
     )
 
 

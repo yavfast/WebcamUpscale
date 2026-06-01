@@ -87,7 +87,7 @@
 - [x] Phase 1 — config models in models.py (OptimizationConfig/CpuParallelism/NumericalValidation, ParallelGrain, PipelineStage; optional `optimization` on PipelineConfig+StreamConfig)
 - [x] Phase 2 — parallel.py helper (select_grain, parallel_map CHANNEL/TILE/FRAME, oversubscription guard) + 15 unit tests
 - [x] Phase 3 — wired ACCUMULATION fusion (TILE, bit-exact via parallel_tile_reduce); restoration/motion found low-benefit (luma-only / grayscale) → left serial; FFT_FILTER → backlog
-- [ ] Phase 4 — timing report + integration tests (next)
+- [x] Phase 4 — timing report (StageTiming/PipelineTimingReport + per-stage timing in run_pipeline, CPU_PARALLEL labelling) + pipeline-level tests
 
 **Activity:**
 - 2026-06-01: User chose "plan first, then build L0.5". Authored PL_PO (in-progress); tech decisions ThreadPoolExecutor (DEC_01) + centralized parallel.py (DEC_02)
@@ -96,6 +96,7 @@
 
 ## Coordination Notes
 
+- 2026-06-01 [claude-session] — Phase 4 pre-commit review (clean-context subagent): **PASS** (no blocking, no warnings). Verified all `_*_t0` markers defined before use, type-ignore on grain access is sound (short-circuited by `_acc_parallel`), models match SP_PO_01_10/01_11, CPU-run zero-transfer invariant holds, no regression from defaulted `timing` dataclass field. Closed one nit: added MOTION assertion to the timing test. 110 pytest pass.
 - 2026-06-01 [claude-session] — Pre-commit review (clean-context subagent): **WARNINGS, no blocking issues**. Verified bit-exact TILE reduction (2D+3D), edge-tile halo math, ex.map order-preserving merge, pydantic enum-key round-trip, cpu=None ≡ serial. One non-blocking warning: scipy half of oversubscription guard is inert for the wired (numpy) accumulation path and not reliably thread-local — cv2 half is the effective lever. Fixed docstring to state this accurately + recorded PL_PO Phase 5 carry-over (limit scipy workers inside the worker op for RESTORATION/MOTION). No code-behavior change.
 - 2026-06-01 [claude-session] — Concept-only increment: added **Incremental (dirty-region) processing** as an orthogonal axis to C_PO (DEC_02, variant A) — stream-only, local-stages-only, reuses [C_MOT] `BlockMotionDetector` mask. §3.1.7 + §1.1 axis + Scope/deps/edge/API. **Not yet propagated to SP_PO/PL_PO** (proposed; spec/plan when it moves to implementation). Concept stays `draft`.
 - 2026-06-01 [claude-session] — L0.5 split into foundation (P1–2, landed, fully unit-tested, dormant) and wiring (P3, next). P3 changes hot-path signatures across the orchestrator and will need live verify on the running app, so it's a separate increment. Levels 1–2 unchanged (planned/backlog).
@@ -120,6 +121,8 @@
 
 ## Shared Activity Log
 
+- 2026-06-01: PL_PO Phase 4 done (uncommitted) — timing report models + per-stage instrumentation in run_pipeline; 110 pytest. Pending pre-commit review + commit. Remaining: Levels 1–2, Incremental SP/PL propagation — claude-session
+- 2026-06-01: Committed **75660bc** — C_PO Level 0.5 (Phases 1–3) + SP_PO + PL_PO + Incremental axis. Review WARNINGS-only, 108 pytest. Remaining: PL_PO Phase 4 (timing report), Levels 1–2 — claude-session
 - 2026-06-01: Concept C_PO — added Incremental (dirty-region) axis (§3.1.7, DEC_02; reuse C_MOT block mask); concept-only, no spec/plan yet — claude-session
 - 2026-06-01: Level 0.5 Phase 3 — accumulation fusion wired (TILE, bit-exact); restoration/motion left serial (low benefit); 108 pytest pass — claude-session
 - 2026-06-01: PL_PO authored + Level 0.5 Phases 1–2 implemented (models config + parallel.py + 15 tests); 103 pytest pass; server restarted — claude-session

@@ -40,8 +40,8 @@
 - [x] Phase 1 — Level 0.5: config models
 - [x] Phase 2 — Level 0.5: parallel-execution helper (`parallel.py`) + unit tests
 - [x] Phase 3 — Level 0.5: wire parallelism into stages (accumulation fusion; see finding)
-- [ ] Phase 4 — Level 0.5: timing report + integration tests (current)
-- [ ] Phase 5 — Level 1: UMat/OpenCL backend + GPU capabilities
+- [x] Phase 4 — Level 0.5: timing report + integration tests
+- [ ] Phase 5 — Level 1: UMat/OpenCL backend + GPU capabilities (current)
 - [backlog] Phase 6 — Level 2: GPU-resident pipeline (blocked on SP_PO_DEC_05)
 
 ## Phases
@@ -125,13 +125,17 @@ CHANNEL target; deferred to backlog (optional stage, only when enabled).
 Notes:
 - No result change beyond tolerance ([SP_PO_05_02]); single-thread path bit-identical to today (tests assert `array_equal`).
 
-### Phase 4 — Level 0.5: Timing report + tests [TODO]
+### Phase 4 — Level 0.5: Timing report + tests [DONE]
 
 **Depends on:** Phase 3
 **Implements:** [SP_PO_01_10](./pipeline_optimization.sp.md#SP_PO_01_10), [SP_PO_01_11](./pipeline_optimization.sp.md#SP_PO_01_11), [SP_PO_02_11](./pipeline_optimization.sp.md#SP_PO_02_11), [SP_PO_05](./pipeline_optimization.sp.md#SP_PO_05)
 
-- Lightweight `StageTiming`/`PipelineTimingReport` (backend, grain, compute_ms) attached to pipeline result.
-- Tests (`tests/test_parallel.py`): seam-free TILE (= non-tiled within tol), CHANNEL/FRAME equivalence, SelectGrain never-TILE-for-global, oversubscription (thread count ≤ cpu_count), config validation/degradation ([SP_PO_05_01/05_02]).
+**Done:**
+- `models.py`: `StageBackend`, `StageTiming`, `PipelineTimingReport` ([SP_PO_01_10/01_11]).
+- `pipeline.py`: per-stage `compute_ms` recorded for MOTION/ACCUMULATION/RESTORATION/UPSCALE/FFT_FILTER via `_record_stage`; `PipelineTimingReport` attached to `PipelineExecutionResult.timing` ([SP_PO_02_11]). Accumulation backend tagged CPU_PARALLEL + grain when Level 0.5 enabled. CPU-only run → transfer/upload/readback = 0.
+- Tests: helper-level in `tests/test_parallel.py` (seam-free TILE, CHANNEL/FRAME equivalence, never-TILE-for-global, worker clamp, guard, config validation); pipeline-level in `tests/test_pipeline.py` (timing report populated, CPU vs CPU_PARALLEL backend labelling). 110 pytest pass.
+
+Note: AI_CORRECTION/PRE_CORRECTION not timed (outside the SP_PO_01_15 accelerated-stage set). `total_ms` = sum of measured stage times (sequential).
 
 ### Phase 5 — Level 1: UMat/OpenCL backend [TODO]
 
@@ -202,3 +206,4 @@ Notes:
 |------|--------|
 | 2026-06-01 | Initial plan — 7 phases (0 done, 1–4 Level 0.5, 5 Level 1, 6 Level 2 backlog). Tech decisions: ThreadPoolExecutor, centralized `parallel.py`, oversubscription guard via cv2.setNumThreads/scipy.set_workers. DEC_01 (threads) + DEC_02 (helper module) |
 | 2026-06-01 | Phases 1–3 implemented. Phase 3 scope refined by a code finding: RESTORATION is luma-only (CHANNEL no-op) and MOTION is grayscale → wired only ACCUMULATION fusion (TILE, bit-exact); FFT_FILTER CHANNEL moved to backlog. 108 pytest pass |
+| 2026-06-01 | Phase 4 implemented — StageBackend/StageTiming/PipelineTimingReport models + per-stage timing in run_pipeline (attached to PipelineExecutionResult.timing); accumulation tagged CPU_PARALLEL+grain when enabled. 110 pytest pass |
