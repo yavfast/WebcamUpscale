@@ -4,7 +4,18 @@ import cv2
 import numpy as np
 
 from .exceptions import WebcamUpscaleError
-from .models import AccumulationConfig, AccumulationResult, AccumulationStrategy, Frame, NoiseEstimation, SubpixelFusion
+from .models import (
+    AccumulationConfig,
+    AccumulationResult,
+    AccumulationStrategy,
+    CpuParallelismConfig,
+    Frame,
+    NoiseEstimation,
+    ParallelGrain,
+    PipelineStage,
+    SubpixelFusion,
+)
+from .parallel import parallel_tile_reduce, resolve_workers
 from .utils import clip_image, to_float32, to_gray
 
 
@@ -144,21 +155,46 @@ _FUSION_SIMPLE = {
 }
 
 
+# [SP_PO_02_03] [PL_PO Phase 3] Run a pixel-local fusion reduction over the frame stack,
+# tiled across CPU threads when Level 0.5 parallelism is enabled. halo=0 → bit-exact
+# (each output pixel depends only on that pixel across frames). IBP is global → never tiled.
+def _run_simple_fusion(
+    fusion: SubpixelFusion,
+    aligned: list[np.ndarray],
+    cpu: CpuParallelismConfig | None,
+) -> np.ndarray:
+    reduce_fn = _FUSION_SIMPLE[fusion]
+    if cpu is None or not cpu.enabled:
+        return reduce_fn(aligned)
+    grain = cpu.per_stage.get(PipelineStage.ACCUMULATION, cpu.default_grain)
+    if grain not in (ParallelGrain.AUTO, ParallelGrain.TILE):  # only TILE fits a reduction
+        return reduce_fn(aligned)
+    return parallel_tile_reduce(
+        reduce_fn,
+        aligned,
+        workers=resolve_workers(cpu.max_workers),
+        tile_size=cpu.tile_size,
+        min_parallel_pixels=cpu.min_parallel_pixels,
+    )
+
+
 def _fuse_on_hr_grid(
     float_frames: list[np.ndarray],
     fusion: SubpixelFusion = SubpixelFusion.MEAN,
     scale: int = 2,
+    cpu: CpuParallelismConfig | None = None,
 ) -> tuple[np.ndarray, list[tuple[float, float]]]:
     aligned, offsets = _align_on_hr_grid(float_frames, scale)
     if fusion == SubpixelFusion.IBP:
         return _fuse_ibp(aligned, offsets, scale), offsets
-    return _FUSION_SIMPLE[fusion](aligned), offsets
+    return _run_simple_fusion(fusion, aligned, cpu), offsets
 
 
 def accumulate_frames(
     frames: list[Frame],
     config: AccumulationConfig,
     masks: list[np.ndarray | None] | None = None,
+    cpu: CpuParallelismConfig | None = None,
 ) -> AccumulationResult:
     _validate_frames(frames)
     prepared_masks = _prepare_masks(frames, masks)
@@ -195,7 +231,7 @@ def accumulate_frames(
             image = clip_image(weighted_sum / count)
         return AccumulationResult(image=image, frame_count=len(frames), strategy=config.strategy)
 
-    image, offsets = _fuse_on_hr_grid(float_frames, fusion=config.subpixel_fusion)
+    image, offsets = _fuse_on_hr_grid(float_frames, fusion=config.subpixel_fusion, cpu=cpu)
     return AccumulationResult(
         image=image,
         frame_count=len(frames),

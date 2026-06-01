@@ -1264,6 +1264,81 @@ class BlockMotionConfig(ModelBase):
         return self
 
 
+# [SP_PO_01_15] PipelineStage — stages addressable by acceleration per-stage maps
+class PipelineStage(str, Enum):
+    MOTION = "MOTION"
+    ACCUMULATION = "ACCUMULATION"
+    RESTORATION = "RESTORATION"
+    UPSCALE = "UPSCALE"
+    FFT_FILTER = "FFT_FILTER"
+
+
+# [SP_PO_01_03] ParallelGrain — CPU parallelism granularity for a stage
+class ParallelGrain(str, Enum):
+    OFF = "OFF"
+    CHANNEL = "CHANNEL"
+    FRAME = "FRAME"
+    TILE = "TILE"
+    AUTO = "AUTO"
+
+
+# [SP_PO_01_13] NumericalValidationConfig — on_failure policy
+class NumericalValidationFailureAction(str, Enum):
+    WARN = "WARN"
+    FALLBACK = "FALLBACK"
+    RAISE = "RAISE"
+
+
+# [SP_PO_01_13] NumericalValidationConfig — one-shot GPU↔CPU equivalence check
+class NumericalValidationConfig(ModelBase):
+    enabled: bool = False
+    float_tolerance: float = 1.0e-4
+    uint8_tolerance_lsb: int = 1
+    on_failure: NumericalValidationFailureAction = NumericalValidationFailureAction.WARN
+
+    @model_validator(mode="after")
+    def validate_numerical_validation(self) -> "NumericalValidationConfig":
+        if self.float_tolerance <= 0.0:
+            raise ValueError("float_tolerance must be > 0")
+        if self.uint8_tolerance_lsb < 0:
+            raise ValueError("uint8_tolerance_lsb must be >= 0")
+        return self
+
+
+# [SP_PO_01_02] CpuParallelismConfig — Level 0.5 thread-level data parallelism.
+# Opt-in (default off) so the default path stays deterministic and bit-identical to
+# single-threaded. Parallelism only redistributes the same work — never changes the
+# result beyond tolerance (SP_PO_05_02).
+class CpuParallelismConfig(ModelBase):
+    enabled: bool = False
+    max_workers: int | None = None  # null → auto (= cpu_count); resolved to [1, cpu_count]
+    default_grain: ParallelGrain = ParallelGrain.AUTO
+    per_stage: dict[PipelineStage, ParallelGrain] = Field(default_factory=dict)
+    tile_size: int = 256  # px; only used by TILE grain
+    min_parallel_pixels: int = 262144  # below this a stage runs single-threaded (overhead guard)
+
+    @model_validator(mode="after")
+    def validate_cpu_parallelism(self) -> "CpuParallelismConfig":
+        if self.max_workers is not None and self.max_workers < 1:
+            raise ValueError("max_workers must be >= 1 or null")
+        if not 64 <= self.tile_size <= 1024:
+            raise ValueError("tile_size must be in [64, 1024]")
+        if self.min_parallel_pixels < 0:
+            raise ValueError("min_parallel_pixels must be >= 0")
+        return self
+
+
+# [SP_PO_01_01] OptimizationConfig — root acceleration container. None on PipelineConfig/
+# StreamConfig → all defaults (Level 0 always active as implementation; 0.5/1/2 off).
+# The `gpu` field (GpuAccelerationConfig) is added at Level 1 (PL_PO Phase 5) — no consumer
+# exists until then (minimality).
+class OptimizationConfig(ModelBase):
+    cpu_parallelism: CpuParallelismConfig = Field(default_factory=CpuParallelismConfig)
+    numerical_validation: NumericalValidationConfig = Field(
+        default_factory=NumericalValidationConfig
+    )
+
+
 # [SP_WUS_01_28] StreamConfig — video stream mode configuration
 class StreamConfig(ModelBase):
     enabled: bool = False
@@ -1277,6 +1352,8 @@ class StreamConfig(ModelBase):
     ema_adaptive_threshold: AdaptiveEmaThresholdConfig = Field(
         default_factory=AdaptiveEmaThresholdConfig
     )
+    # [SP_PO_01_01] Optional acceleration config (default None → pre-C_PO behavior)
+    optimization: OptimizationConfig | None = None
 
     @model_validator(mode="after")
     def validate_stream_config(self) -> "StreamConfig":
@@ -1309,6 +1386,8 @@ class PipelineConfig(ModelBase):
     fft_filter: FFTFilterConfig | None = None
     ai_correction: AICorrectionConfig | None = None
     reference_image_path: str | None = None
+    # [SP_PO_01_01] Optional acceleration config (default None → pre-C_PO behavior)
+    optimization: OptimizationConfig | None = None
 
     @model_validator(mode="after")
     def validate_pipeline_config(self) -> "PipelineConfig":

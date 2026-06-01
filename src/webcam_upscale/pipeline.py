@@ -264,7 +264,9 @@ def run_pipeline(
             masks = None  # type: ignore[assignment]
 
         _emit(progress_callback, "ACCUMULATING", "Accumulating usable frames", usable_frames=len(usable_frames))
-        accumulation_result = accumulate_frames(usable_frames, config.accumulation, masks)  # type: ignore[arg-type]
+        # [SP_PO_02_02] Level 0.5: pass CPU-parallelism config (None → serial, unchanged)
+        cpu_parallelism = config.optimization.cpu_parallelism if config.optimization else None
+        accumulation_result = accumulate_frames(usable_frames, config.accumulation, masks, cpu=cpu_parallelism)  # type: ignore[arg-type]
         current_image = accumulation_result.image
         _save_stage(run_dir, "accumulated", current_image, stage_paths)
 

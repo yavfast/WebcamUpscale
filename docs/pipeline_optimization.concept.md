@@ -11,8 +11,8 @@
 > **Depends on:** [C_WUS](./webcam_upscale.concept.md)
 > **Used by:** —
 > **Spike:** —
-> **Specification:** — (SP_PO not yet created — concept is still `draft`)
-> **Plan:** — (PL_PO not yet created — concept is still `draft`)
+> **Specification:** [SP_PO](./pipeline_optimization.sp.md) (draft — covers Levels 0–2)
+> **Plan:** [PL_PO](./pipeline_optimization.plan.md) (in-progress — L0 done, L0.5 in progress, L1–2 planned)
 >
 > Оптимізація обчислювального піпелайну [C_WUS] з метою підвищення якості
 > результату та скорочення часу обробки. Три напрямки: перенос важких
@@ -30,13 +30,13 @@
 
 | Stage | Домінуюча операція | Складність | Поточний стан |
 |-------|--------------------|-----------|---------------|
-| **Restoration (Wiener)** | 9 операцій FFT2/IFFT2 на зображення | O(W×H×log(W×H)) × 9 | CPU, numpy.fft |
-| **Restoration (Richardson-Lucy)** | 2 FFT-згортки × ітерація × канал | O(iter × 3 × W×H×log(W×H)), iter=10-500 | CPU, scipy.fftconvolve |
-| **Accumulation (IBP)** | N×warpAffine × 5 ітерацій | O(5 × N × output_pixels) | CPU, cv2.warpAffine |
-| **Accumulation (subpixel align)** | warpAffine + Lanczos4 per frame | O(N × output_pixels) | CPU, cv2.warpAffine/resize |
-| **Accumulation (max-of-min fusion)** | Попарні мінімуми O(n²) | O(n² × pixels) | CPU, numpy loops |
-| **Motion (phase correlation)** | FFT cross-correlation | O(W×H×log(W×H)) | CPU, cv2.phaseCorrelate |
-| **Shader runtime** | Bilateral filter, YCrCb conversion | O(pixels × filter²) | CPU fallback, cv2 |
+| **Restoration (Wiener)** | FFT2/IFFT2 на канал + element-wise filter | O(W×H×log(W×H)) × каналів | ✅ Level 0: `cv2.dft` + кешований packed-filter H |
+| **Restoration (Richardson-Lucy)** | 2 FFT-згортки × ітерація × канал | O(iter × W×H×log(W×H)), iter — adaptive auto-stop ([C_DBL](./deblur.concept.md)) | ✅ Level 0: `scipy.fft` (pocketfft) + кешовані спектри ядер |
+| **Accumulation (IBP)** | N×warpAffine × 5 ітерацій | O(5 × N × output_pixels) | CPU, cv2.warpAffine — pending L1/L2 |
+| **Accumulation (subpixel align)** | warpAffine + Lanczos4 per frame | O(N × output_pixels) | CPU, cv2.warpAffine/resize — pending L1/L2 |
+| **Accumulation (max-of-min fusion)** | Попарні мінімуми O(n²) | O(n² × pixels) | CPU, numpy loops — pending L1/L2 |
+| **Motion (phase correlation)** | FFT cross-correlation | O(W×H×log(W×H)) | CPU, cv2.phaseCorrelate — pending L1/L2 |
+| **Shader runtime** | Bilateral filter, YCrCb conversion | O(pixels × filter²) | CPU fallback, cv2 — pending L2 |
 
 **Ключове спостереження:** найважчі операції — FFT, згортки, афінні
 трансформації, попіксельна арифметика — є масивно паралельними та ідеально
@@ -54,7 +54,36 @@ Camera → CPU (numpy BGR) → RGB conversion (CPU) → float32 (CPU)
 коли наступний етап теж потребує GPU. Це «пінг-понг» між CPU і GPU,
 де час трансферу часто перевищує час обчислень.
 
-**Мета C_PO:** усунути обидва класи втрат через два рівні оптимізації:
+**Мета C_PO:** усунути обидва класи втрат. Оптимізація розгортається **рівнями**
+(0 → 0.5 → 1 → 2) зі зростанням зусиль та виграшу — кожен наступний будується на
+попередньому:
+
+**Рівень 0 — CPU-side алгоритмічна оптимізація:** усунення зайвої роботи в
+межах CPU, без GPU. Вибір швидшого FFT-бекенду (`cv2.dft` / pocketfft замість
+`numpy.fft`), кешування інваріантних до контенту спектрів (Wiener-фільтр H,
+спектри ядер Richardson-Lucy), уникнення повторних трансформацій незмінних
+даних. Виграш ~2× на стадії deblur (720p) при ~5% зусиль, поведінка незмінна
+(тести: ≤1e-4 від еталона). Дешева база, на якій будуються GPU-рівні.
+
+**Рівень 0.5 — CPU-паралелізм (thread-level data parallelism):** використати
+всі ядра CPU, доки обчислення лишається на CPU. Застосовується **вибірково — лише
+там, де приносить виграш**, бо ефективність залежить від локальності операції:
+
+- **Локальні операції** (Gaussian/bilateral, median hot/dead, banding, sharpen,
+  per-iteration згортка Richardson-Lucy із support = розмір PSF) — тайляться на
+  блоки з halo (перекриттям) = радіус фільтра. Embarrassingly parallel; склейка
+  без шва. Працює через пул потоків, бо numpy/cv2/scipy відпускають GIL у C-коді.
+- **Глобальні операції** (сам FFT, Wiener-деконволюція — глобальне ділення в
+  частотній області) **не тайляться** наївно: FFT блоку ≠ блок FFT кадру, а
+  деконволюція має фактично необмежений spatial support → шви на межах. Замість
+  тайлення — паралелізм **по каналах** (R/G/B обробляються незалежно) та **по
+  кадрах** (у batch-режимі кадри незалежні), плюс уже багатопотоковий FFT-бекенд
+  (pocketfft / `cv2.dft`).
+
+Найдешевша зернистість — channel-level і frame-level (halo не потрібен зовсім).
+Виграш до ~(кількість ядер)×, але обмежений двома чинниками (див. §3.1.6):
+oversubscription, коли верхній пул потоків і внутрішній паралелізм FFT конкурують
+за ядра; та memory-bound характер багатьох стадій. Кросплатформений, без GPU/драйверів.
 
 **Рівень 1 — OpenCV UMat (OpenCL):** мінімальні зміни коду. Заміна
 `numpy.ndarray` на `cv2.UMat` в hot path. OpenCV автоматично виконує
@@ -68,6 +97,32 @@ OpenCL-прискорені реалізації. Виграш ~70% при ~10% 
 motion. Дані залишаються на GPU між стадіями (Texture Pool). Один readback
 на виході піпелайну. Виграш ~95% при ~80% зусиль.
 
+**Поточний стан реалізації:**
+
+| Level | Scope | Status |
+|-------|-------|--------|
+| **Level 0** | CPU FFT-бекенд + кеш спектрів (Wiener, Richardson-Lucy, `measure_focus`) у `restoration.py` | ✅ landed (commit 9fd508a) |
+| **Level 0.5** | CPU thread-паралелізм — channel/frame/tile, вибірково там, де приносить виграш | ⏳ proposed (not started) |
+| **Level 1** | OpenCV UMat/OpenCL у hot path (resize, warpAffine, dft, фільтри) | ⏳ not started |
+| **Level 2** | GPU-resident pipeline (compute shaders, Texture Pool, single readback) | ⏳ not started |
+
+`SP_PO` / `PL_PO` створені; концепт лишається `draft`. Level 0 впроваджено
+безпосередньо в `restoration.py` як дешевий, поведінково-нейтральний виграш, що не
+потребує окремих spec/plan; рівні 1–2 потребуватимуть spec+plan перед впровадженням
+(саме вони складають основне тіло цього концепту — §2–§3).
+
+**Ортогональна вісь — Incremental (dirty-region) processing.** Рівні 0–2 пришвидшують
+*однакову* повнокадрову роботу. Незалежна від них вісь зменшує *обсяг* роботи: у
+стрім-режимі сусідні кадри статичної сцени майже не відрізняються, тож **локальні**
+стадії можна перераховувати лише на змінених блоках, а для незмінних блоків — брати
+кешований результат попереднього кадру. Джерело "dirtiness" уже існує — блокова маска
+`BlockMotionDetector` ([C_MOT]); ця вісь **перевикористовує** її, не дублює. Деталі та
+обмеження — §3.1.7; рішення про межі scope — DEC_02.
+
+| Axis | Optimization | Status |
+|------|--------------|--------|
+| **Incremental** | Per-block dirty-skip + result-cache для локальних стадій стрім-режиму (reuse `BlockMotionDetector` mask) | ⏳ proposed (not started) |
+
 ### 1.2. Design Constraints  {#C_PO_01_02}
 
 | Constraint | Rationale |
@@ -80,6 +135,9 @@ motion. Дані залишаються на GPU між стадіями (Textur
 | libplacebo — джерело архітектурних рішень | Запозичуємо патерни управління ресурсами, не створюємо залежність від libplacebo як бібліотеки |
 
 **Scope — що це IS:**
+- Алгоритмічна оптимізація CPU-реалізацій без зміни результату (Level 0)
+- CPU thread-паралелізм (channel/frame/tile) там, де приносить виграш (Level 0.5)
+- Incremental (dirty-region) processing — перерахунок лише змінених блоків + result-cache для локальних стадій стрім-режиму (ортогональна вісь, reuse [C_MOT] block mask)
 - Перенос обчислювально важких стадій піпелайну на GPU compute/fragment shaders
 - Оптимізація шляху даних: мінімізація CPU↔GPU трансферів
 - Архітектурні патерни з mpv/libplacebo для управління GPU-ресурсами
@@ -88,7 +146,8 @@ motion. Дані залишаються на GPU між стадіями (Textur
 **Scope — що це IS NOT:**
 - Не зміна алгоритмів обробки (вони визначені в C_WUS)
 - Не залежність від libplacebo як runtime-бібліотеки (лише запозичення ідей)
-- Не SIMD/CPU-оптимізації (Cython, Numba) — фокус на GPU
+- Не language-level CPU-переписування (Cython, Numba, SIMD-інтринсики) — паралелізм
+  Level 0.5 досягається лише розподілом даних між потоками поверх існуючих numpy/cv2/scipy
 - Не прив'язка до vendor-specific GPU API (CUDA, ROCm) — використовуємо кросс-вендорні рішення
 
 **Rollback strategy:** кожна оптимізація — окремий шлях виконання з
@@ -415,6 +474,81 @@ GPU-команди ставляться в чергу без негайного 
 | **Pass chaining without readback** (libplacebo renderer) | Текстура-результат однієї стадії → текстура-вхід наступної, без CPU detour |
 | **Capability negotiation** (pl_gpu) | Перевірка GPU можливостей при ініціалізації, graceful degradation до CPU |
 
+**3.1.6. CPU-паралелізм (Level 0.5)**  {#C_PO_03_01_06}
+
+Доки стадія лишається на CPU, її можна розподілити між ядрами. Працює, бо
+numpy/cv2/scipy виконують важку роботу в C та **відпускають GIL** — потоки дають
+справжній паралелізм. Стратегія обирається за **локальністю операції**:
+
+| Зернистість | Коли застосовна | Halo | Примітка |
+|-------------|-----------------|------|----------|
+| **Frame-level** | Batch-режим: кадри незалежні | — | Найдешевша, без перекриттів. Найкраща за наявності багатьох кадрів |
+| **Channel-level** | Будь-яка поканальна стадія (Wiener, R-L, FFT-фільтри) | — | R/G/B як 3 незалежні задачі; тривіальний win для глобальних операцій, що не тайляться |
+| **Tile-level** | Лише **локальні** операції (Gaussian/bilateral, median, banding, sharpen, per-iter R-L blur) | = радіус фільтра/PSF | Розбиття на блоки з перекриттям, склейка без шва |
+
+**Що НЕ тайлиться:** глобальні частотні операції — сам FFT та Wiener-деконволюція
+(глобальне ділення `H = conj(K)/(|K|²+1/snr)`). FFT блоку ≠ блок FFT кадру;
+деконволюція має фактично необмежений spatial support. Для них — лише channel/frame
+паралелізм + внутрішній багатопотоковий FFT-бекенд.
+
+**Два обмеження, які роблять Level 0.5 умовним (а не безумовним):**
+
+1. **Oversubscription.** Якщо FFT-бекенд (pocketfft / `cv2.dft`) уже зайняв усі ядра,
+   а зверху додати пул потоків по каналах/тайлах — потоки конкурують за ті самі ядра,
+   виграшу немає або стає гірше. Правило: паралелити на одному рівні, фіксуючи
+   `threads=1` на іншому (напр. зовнішній пул по кадрах + однопотоковий FFT всередині).
+2. **Memory-bound стадії.** Багато операцій впираються в пропускну здатність пам'яті,
+   не в CPU; там додаткові потоки не дають пропорційного прискорення.
+
+Тому Level 0.5 застосовується **вибірково**: для кожної стадії рішення «паралелити чи ні
+і на якій зернистості» приймається за вимірюванням, не за замовчуванням. CPU fallback
+(однопотоковий шлях) лишається завжди доступним.
+
+**3.1.7. Incremental / dirty-region processing (стрім-вісь)**  {#C_PO_03_01_07}
+
+Рівні 0–2 пришвидшують повнокадрову роботу; ця вісь **уникає** частини роботи. У
+стрім-режимі статичної сцени між сусідніми кадрами змінюється лише мала частка кадру
+(локальний рух, шум у частині кадру) — решта блоків ідентична попередньому виходу.
+
+Механізм:
+
+```
+Кадр N ──▶ [BlockMotionDetector] dirty-mask по блоках (вже існує, C_MOT)
+              │
+              ▼
+       для кожного блоку локальної стадії:
+         dirty?  ──так──▶ перерахувати блок (з halo на межах)──▶ оновити result-cache[блок]
+                 ──ні───▶ взяти result-cache[блок] (вихід попереднього кадру)
+              │
+              ▼
+       зібрати вихідний кадр з блоків (cached + recomputed)
+```
+
+**Source of dirtiness — без дублювання:** блокова маса змінених ділянок уже
+обчислюється `BlockMotionDetector.apply` ([C_MOT], `streaming.py`) для гейту акумуляції.
+Ця вісь **читає ту саму маску**, додаючи поверх неї per-block **result-cache** та
+інвалідацію.
+
+Застосовність (ті самі межі локальності, що й TILE у §3.1.6):
+
+| Стадія | Dirty-skip? | Причина |
+|--------|-------------|---------|
+| Локальні (upscale, sharpen, local-filter, per-iter blur) | ✅ так (halo на межах блоку) | Вихід пікселя залежить лише від околу → блок можна перерахувати ізольовано |
+| Глобальні частотні (Wiener, phase-corr, FFT-фільтри) | ❌ ні | Вихід кожного пікселя залежить від усього кадру → блок не можна ізолювати без швів |
+| Accumulation | частково | EMA для статичних блоків і так конвергує; gate вже обробляє рух — виграш менший |
+
+Обмеження:
+- **Лише стрім-режим.** У batch відмінність між кадрами статичної сцени — це *шум*,
+  потрібний для денойзингу; dirty-skip там зруйнував би накопичення.
+- **Лише локальні стадії** (глобальні FFT — поза, як і для TILE).
+- **Halo на межах блоку** для локальних операцій (= радіус ядра), інакше шви.
+- **Кеш + інвалідація:** зберігання вихідних блоків + скидання при зміні розміру кадру
+  чи рестарті стріму (warmup-кадр → усе dirty).
+- Сам block-diff уже сплачено гейтом; додаткова вартість — лише bookkeeping кешу.
+
+Найбільший виграш: дорогі локальні стадії на сцені, де змінюється 5–20% кадру
+(типова статична вебкам-сцена) → перерахунок лише ~20% блоків.
+
 ### 3.2. Edge Cases  {#C_PO_03_02}
 
 | Scenario | Behaviour |
@@ -427,6 +561,8 @@ GPU-команди ставляться в чергу без негайного 
 | FFT для не-степеня-двійки розмірів | Padding до найближчого степеня двійки, crop після IFFT. Або Bluestein/chirp-z алгоритм через compute shader |
 | Конкурентний доступ до Texture Pool з різних потоків | Pool ownership: лише Pipeline Executor thread виділяє та повертає текстури. Інші потоки не мають прямого доступу |
 | Shader compilation failure (driver bug, unsupported feature) | Catch, log, fallback до CPU для цієї стадії. Retry з спрощеним шейдером (без оптимізацій) |
+| Incremental: warmup / зміна розміру кадру в стрімі | Перший кадр (немає референсу) → усі блоки dirty (повний перерахунок); зміна розміру → скидання result-cache |
+| Incremental: increase у частці руху до ~100% кадру | Усі блоки dirty → деградація до повного перерахунку (не гірше за вимкнений dirty-skip + вартість bookkeeping) |
 
 ## 4. Integration Points  {#C_PO_04}
 
@@ -437,6 +573,9 @@ GPU-команди ставляться в чергу без негайного 
   C_PO реалізує ті самі алгоритми на GPU, CPU-версії з C_WUS стають fallback.
 - Існуючий shader_runtime (C_WUS) — розширюється новими compute shaders
   та Texture Pool. Архітектура runtime (OpenGL/Vulkan абстракція) зберігається.
+- [C_MOT](./motion_analysis.concept.md) — Incremental-вісь (§3.1.7) **перевикористовує**
+  блокову маску змінених ділянок `BlockMotionDetector` як джерело dirtiness; не дублює
+  виявлення руху.
 
 **Зовнішні:**
 - OpenCV з OpenCL support (cv2.UMat) — для Рівня 1
@@ -459,6 +598,55 @@ C_PO не змінює зовнішній API піпелайну. Оптиміз
 | **Pipeline timing report** | Розширений звіт часу виконання: per-stage breakdown з розділенням на compute time та transfer time. Дозволяє ідентифікувати залишкові вузькі місця |
 | **GPU capabilities query** | Інформація про доступний GPU backend, compute shader support, available VRAM, текстурні ліміти |
 | **Numerical validation** | Одноразова перевірка еквівалентності GPU та CPU шляхів на тестовому зображенні з report розбіжності |
+| **CPU parallelism strategy** | Per-stage вибір зернистості CPU-паралелізму (off / channel / frame / tile), за замовчуванням auto — обирається за локальністю операції та доступними ядрами. Діє, коли стадія виконується на CPU; незалежний від GPU-toggle |
+| **Incremental processing toggle** | Прапорець dirty-region обробки для стрім-режиму (default off). Коли увімкнено — локальні стадії перераховують лише змінені блоки (джерело — `BlockMotionDetector` mask, [C_MOT]) і кешують вихід незмінних блоків. Прозоро для результату (поза halo-tolerance) |
+
+## 5. Design Decisions  {#C_PO_DEC}
+
+### DEC_01 — Чи входить CPU-паралелізм у scope C_PO?  {#C_PO_DEC_01}
+
+> **Status:** resolved
+> **Date:** 2026-06-01
+
+**Question:** Початковий C_PO явно виключав CPU-оптимізації («фокус на GPU»).
+Чи додавати thread-level CPU-паралелізм (channel/frame/tile) як легітимний рівень?
+
+**Options considered:**
+| Option | Consequence |
+|--------|-------------|
+| A — лишити GPU-фокус; CPU-паралелізм поза C_PO | Концепт вузький; дешевий кросплатформений win або не документується, або живе в окремому концепті |
+| B — розширити C_PO: CPU-паралелізм як Level 0.5 | C_PO покриває весь спектр CPU→GPU; thread-паралелізм отримує специфікацію перед впровадженням |
+
+**Decision:** B — додано Level 0.5 (CPU thread-паралелізм), вибірково «там, де приносить виграш».
+**Rationale:** Це дешевший за GPU, кросплатформений (без драйверів) виграш, що логічно
+лягає між Level 0 (алгоритмічний) і Level 1 (OpenCL); тримати його в одному концепті з
+рештою CPU→GPU-оптимізацій узгодженіше, ніж заводити окремий документ.
+**Rejected because:** A штучно розриває споріднені CPU-оптимізації між двома документами і
+залишає очевидний дешевий win недокументованим.
+**Scope guard:** виключення лишається для *language-level* переписувань (Cython/Numba/SIMD) —
+Level 0.5 досягається лише розподілом даних поверх існуючих numpy/cv2/scipy.
+
+### DEC_02 — Куди винести Incremental (dirty-region) processing?  {#C_PO_DEC_02}
+
+> **Status:** resolved
+> **Date:** 2026-06-01
+
+**Question:** Темпоральне per-block dirty-skip + result-cache — додати в C_PO як окрему
+вісь, чи завести окремий концепт (напр. C_INC)?
+
+**Options considered:**
+| Option | Consequence |
+|--------|-------------|
+| A — окрема вісь у C_PO, scope = локальні стадії стрім-режиму, reuse [C_MOT] mask | Примітив виявлення вже живе в C_MOT/streaming; одне місце для всіх оптимізацій піпелайну |
+| B — окремий концепт C_INC | Дублює зв'язок із block-mask та піпелайном; зайва крос-документна координація для однієї ідеї |
+
+**Decision:** A — окрема (ортогональна Level 0–2) вісь усередині C_PO.
+**Rationale:** Dirtiness-маска вже обчислюється `BlockMotionDetector` ([C_MOT]) для гейту
+акумуляції — ця вісь лише надбудовує result-cache поверх неї; тримати поряд з рештою
+оптимізацій піпелайну узгодженіше, ніж новий документ.
+**Rejected because:** B дублює інтеграцію з block-mask і піпелайном без виграшу в ізоляції.
+**Scope guard:** **лише стрім-режим** (у batch міжкадрова відмінність — корисний шум для
+денойзингу) і **лише локальні стадії** (глобальні FFT/Wiener — поза, як і для TILE §3.1.6).
 
 ## Changelog
 
@@ -468,3 +656,6 @@ C_PO не змінює зовнішній API піпелайну. Оптиміз
 | 2026-05-21 | v1.1 — Two-level optimization: Level 1 (OpenCV UMat/OpenCL, cross-vendor, minimal changes) + Level 2 (GPU-resident shader_runtime pipeline). Removed CUDA dependency — cross-vendor only |
 | 2026-05-27 | Fixed dangling cross-references: SP_PO / PL_PO were linked as if they existed; concept remains `draft` (spec/plan not yet authored) |
 | 2026-06-01 | Level 0 (CPU-side FFT optimization) landed in `restoration.py` ahead of the GPU levels: Wiener via `cv2.dft` + cached filter, Richardson-Lucy reuses precomputed kernel spectra (scipy.fft), `measure_focus` via `cv2.dft` — ~2× on the deblur stage (720p), behavior-preserving (tests assert ≤1e-4 vs reference). Cheap CPU wins; GPU Levels 1–2 (UMat/OpenCL, shaders) still pending. Concept stays `draft` (SP_PO/PL_PO not authored) |
+| 2026-06-01 | Concept body synced to current state: Level 0 promoted from a changelog note to a first-class optimization level in §1.1 (two-level → three-level taxonomy); added "Поточний стан реалізації" status table (L0 landed / L1–L2 not started); refreshed §1.1.1 hotspot-table "Поточний стан" column (Wiener → `cv2.dft` + cached packed filter, R-L → pocketfft + cached kernel spectra, iter now adaptive auto-stop per [C_DBL]; CPU stages annotated pending L1/L2) |
+| 2026-06-01 | Added **Level 0.5 — CPU thread-паралелізм** (channel/frame/tile) as a conditional optimization level (DEC_01): §1.1 level taxonomy + status-table row (proposed), Scope IS updated and IS NOT narrowed to language-level CPU rewrites only, new mechanism §3.1.6 (locality-driven grain selection, what does/doesn't tile, oversubscription + memory-bound limits), new API contract "CPU parallelism strategy", new Design Decisions §5/DEC_01 |
+| 2026-06-01 | Added **Incremental (dirty-region) processing** as an orthogonal optimization axis (DEC_02, variant A): §1.1 axis intro + status row, Scope IS bullet, new mechanism §3.1.7 (per-block dirty-skip + result-cache, reuse [C_MOT] `BlockMotionDetector` mask; stream-only + local-stages-only constraints), [C_MOT] internal dependency, edge cases (warmup/resize/full-motion), API contract "Incremental processing toggle". SP_PO/PL_PO links updated to created (concept stays `draft`) |

@@ -12,9 +12,9 @@
 
 | Field | Value |
 |-------|-------|
-| **Document** | `docs/pipeline_optimization.concept.md` |
-| **Phase** | concept |
-| **Traceable ID** | C_PO |
+| **Document** | `docs/pipeline_optimization.plan.md` |
+| **Phase** | implement |
+| **Traceable ID** | PL_PO |
 
 ## Description
 
@@ -42,8 +42,65 @@
 - 2026-05-21: Researched libplacebo 4-tier API, FBO pool, shader dispatch, DR buffers, async queuing
 - 2026-05-21: Concept C_PO created with 3 optimization directions: GPU offload, data path optimization, mpv/libplacebo patterns
 
+### Subtask: Concept sync to current state
+
+- **Author:** claude-session
+- **Status:** done
+- **Goal:** Update `pipeline_optimization.concept.md` to reflect what actually landed (Level 0)
+
+**Progress:**
+- [x] Audit code vs concept (restoration.py FFT backends; confirm no UMat/shader-compute landed)
+- [x] Promote Level 0 to a first-class level in §1.1 (two→three-level taxonomy)
+- [x] Add "Поточний стан реалізації" status table (L0 landed / L1–L2 not started)
+- [x] Refresh §1.1.1 hotspot-table "Поточний стан" column; note R-L adaptive auto-stop ([C_DBL])
+- [x] Changelog entry
+
+**Activity:**
+- 2026-06-01: Verified Level 0 in restoration.py (cv2.dft Wiener + cached packed H; pocketfft R-L + cached kernel spectra; cv2.dft measure_focus); confirmed Levels 1–2 (UMat/OpenCL, compute shaders) still absent from code
+- 2026-06-01: Concept body synced — three-level taxonomy + implementation-status table + refreshed hotspot states. Concept stays `draft` (SP_PO/PL_PO not authored)
+- 2026-06-01: Added Level 0.5 (CPU thread-паралелізм: channel/frame/tile) per user request — §1.1 level + status row, Scope IS/IS NOT revised, mechanism §3.1.6, API contract, Design Decision DEC_01. Locality-driven, conditional ("where it brings benefit")
+
+### Subtask: SP_PO specification (Levels 0–2)
+
+- **Author:** claude-session
+- **Status:** done
+- **Goal:** Author full SP_PO covering all four optimization levels (user chose full scope)
+
+**Progress:**
+- [x] Read spec phase guidance + house style (deblur.sp.md) + ground in models.py/shader_runtime.py
+- [x] Settle scope via interview → user: Full SP_PO (Levels 0–2)
+- [x] Author SP_PO: data structures, contracts, validation, state machines, verification, rollback, decisions
+- [x] Wire cross-refs: concept Specification link, docs/_index.md SP row
+
+**Activity:**
+- 2026-06-01: Grounded contracts in real code — PipelineConfig/StageFlags/UpscaleConfig/ShaderRuntimeType (models.py), probe_shader_runtime (shader_runtime.py), landed Level-0 caches (restoration.py)
+- 2026-06-01: Wrote SP_PO (draft) — OptimizationConfig tree, ParallelGrain/GpuMode, Texture Pool/Compute Dispatch/Shader Cache (L2), timing report, GpuCapabilities, Level-0 invariants; 12 contracts; DEC_01..06 (DEC_05 open: GPU FFT impl → resolves at PL_PO L2)
+
+### Subtask: PL_PO plan + Level 0.5 impl (Phases 1–2)
+
+- **Author:** claude-session
+- **Status:** in-progress
+- **Goal:** Author PL_PO, then build Level 0.5 foundation (config + parallel helper)
+
+**Progress:**
+- [x] Author PL_PO (7 phases; L0 done, L0.5 = P1–4, L1 = P5, L2 backlog behind DEC_05)
+- [x] Phase 1 — config models in models.py (OptimizationConfig/CpuParallelism/NumericalValidation, ParallelGrain, PipelineStage; optional `optimization` on PipelineConfig+StreamConfig)
+- [x] Phase 2 — parallel.py helper (select_grain, parallel_map CHANNEL/TILE/FRAME, oversubscription guard) + 15 unit tests
+- [x] Phase 3 — wired ACCUMULATION fusion (TILE, bit-exact via parallel_tile_reduce); restoration/motion found low-benefit (luma-only / grayscale) → left serial; FFT_FILTER → backlog
+- [ ] Phase 4 — timing report + integration tests (next)
+
+**Activity:**
+- 2026-06-01: User chose "plan first, then build L0.5". Authored PL_PO (in-progress); tech decisions ThreadPoolExecutor (DEC_01) + centralized parallel.py (DEC_02)
+- 2026-06-01: Implemented Phases 1–2. Stopped dev server for bulk edit (3 files), restarted after. Full suite 103 passed (was 88; +15). New code dormant by default (optimization=None)
+- 2026-06-01: Phase 3 — added parallel_tile_reduce; wired accumulation fusion + pipeline passes cpu config. Finding: restoration deblur is luma-only (CHANNEL no-op), R-L loop sequential, motion grayscale → only accumulation worth parallelizing. 108 pytest pass (+5); server restarted. Bit-exact (array_equal) tiled vs serial
+
 ## Coordination Notes
 
+- 2026-06-01 [claude-session] — Pre-commit review (clean-context subagent): **WARNINGS, no blocking issues**. Verified bit-exact TILE reduction (2D+3D), edge-tile halo math, ex.map order-preserving merge, pydantic enum-key round-trip, cpu=None ≡ serial. One non-blocking warning: scipy half of oversubscription guard is inert for the wired (numpy) accumulation path and not reliably thread-local — cv2 half is the effective lever. Fixed docstring to state this accurately + recorded PL_PO Phase 5 carry-over (limit scipy workers inside the worker op for RESTORATION/MOTION). No code-behavior change.
+- 2026-06-01 [claude-session] — Concept-only increment: added **Incremental (dirty-region) processing** as an orthogonal axis to C_PO (DEC_02, variant A) — stream-only, local-stages-only, reuses [C_MOT] `BlockMotionDetector` mask. §3.1.7 + §1.1 axis + Scope/deps/edge/API. **Not yet propagated to SP_PO/PL_PO** (proposed; spec/plan when it moves to implementation). Concept stays `draft`.
+- 2026-06-01 [claude-session] — L0.5 split into foundation (P1–2, landed, fully unit-tested, dormant) and wiring (P3, next). P3 changes hot-path signatures across the orchestrator and will need live verify on the running app, so it's a separate increment. Levels 1–2 unchanged (planned/backlog).
+- 2026-06-01 [claude-session] — Spec scope decided by user: **Full SP_PO (Levels 0–2)** (not just L0.5). GPU Levels 1–2 written at ComputeDispatch-abstraction altitude with DEC_05 (GPU FFT implementation) left OPEN until PL_PO Level 2 phase — keeps the spec honest for research-stage GPU work while passing the gate. Concept + spec both stay `draft`.
+- 2026-06-01 [claude-session] — Concept sync (separate increment from original authoring): the original "Concept authoring" subtask stays `done`; this synced the body to match landed code rather than re-opening it. No GPU work landed since — only Level 0 (CPU FFT) shipped, so SP_PO/PL_PO remain unwarranted and concept stays `draft`.
 - 2026-06-01 [claude-audit] — Reconciled Current Work Item: phase `implement`→`concept`, traceable ID `PL_WUS (phases 13-21)`→`C_PO`. Evidence: C_PO's own deliverable (GPU offload) concept is still `draft` and no `SP_PO`/`PL_PO` exist on disk; the old `implement` label tracked PL_WUS phases 13-21, which are C_WUS work already shipped (5349972/ec364e8), not C_PO's. No subtask block touched.
 
 ## Blocking Issues
@@ -63,6 +120,11 @@
 
 ## Shared Activity Log
 
+- 2026-06-01: Concept C_PO — added Incremental (dirty-region) axis (§3.1.7, DEC_02; reuse C_MOT block mask); concept-only, no spec/plan yet — claude-session
+- 2026-06-01: Level 0.5 Phase 3 — accumulation fusion wired (TILE, bit-exact); restoration/motion left serial (low benefit); 108 pytest pass — claude-session
+- 2026-06-01: PL_PO authored + Level 0.5 Phases 1–2 implemented (models config + parallel.py + 15 tests); 103 pytest pass; server restarted — claude-session
+- 2026-06-01: Subtask "SP_PO specification (Levels 0–2)" → done; SP_PO authored (draft), docs/_index.md + concept Specification link updated — claude-session
+- 2026-06-01: Subtask "Concept sync to current state" → done (concept body now reflects landed Level 0) — claude-session
 - 2026-05-21: Task created — claude-session
 - 2026-05-21: Codebase analysis and mpv/libplacebo research completed — claude-session
 - 2026-05-21: Concept C_PO written (draft) — claude-session

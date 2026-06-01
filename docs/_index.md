@@ -30,6 +30,7 @@
 | SP_FFT | FFT Filters — Stage [7] | active | [fft_filter.sp.md](./fft_filter.sp.md) |
 | SP_AIC | AI Correction — Stage [8] | active | [ai_correction.sp.md](./ai_correction.sp.md) |
 | SP_SND | Sensor Noise Detection & Removal | draft | [sensor_noise_detection.sp.md](./sensor_noise_detection.sp.md) |
+| SP_PO | Pipeline Processing Optimization (Levels 0–2) | draft | [pipeline_optimization.sp.md](./pipeline_optimization.sp.md) |
 
 ## Plans
 
@@ -45,3 +46,4 @@
 | PL_FFT | FFT Filters — Stage [7] | completed | [fft_filter.plan.md](./fft_filter.plan.md) |
 | PL_AIC | AI Correction — Stage [8] | completed | [ai_correction.plan.md](./ai_correction.plan.md) |
 | PL_SND | Sensor Noise Detection & Removal | draft | [sensor_noise_detection.plan.md](./sensor_noise_detection.plan.md) |
+| PL_PO | Pipeline Processing Optimization (Levels 0–2) | in-progress | [pipeline_optimization.plan.md](./pipeline_optimization.plan.md) |
