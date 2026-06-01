@@ -491,7 +491,11 @@ class RestorationConfig(ModelBase):
     psf_sigma: float = 2.0
     psf_radius: float = 5.0
     wiener_snr: float = 30.0
-    rl_iterations: int = 30
+    # [C_DBL_03] Richardson-Lucy uses adaptive auto-stop (Khetkeeree 2020): rl_max_iterations
+    # is the safety cap; rl_alpha weights the noise-amplification penalty in the stopping
+    # criterion (higher → earlier/more conservative stop). See SP_DBL_01_01.
+    rl_max_iterations: int = 50
+    rl_alpha: float = 4.0
     deblur_model_path: str | None = None
     high_boost_factor: float = 1.5
     homomorphic_gamma_l: float = 0.5
@@ -506,8 +510,10 @@ class RestorationConfig(ModelBase):
             raise ValueError("psf_kernel_size must be an odd integer between 3 and 51")
         if self.psf_sigma <= 0 or self.psf_radius <= 0:
             raise ValueError("psf_sigma and psf_radius must be > 0")
-        if self.wiener_snr <= 0 or not 1 <= self.rl_iterations <= 500:
-            raise ValueError("invalid Wiener SNR or Richardson-Lucy iterations")
+        if self.wiener_snr <= 0 or not 2 <= self.rl_max_iterations <= 500:
+            raise ValueError("invalid Wiener SNR or Richardson-Lucy max iterations")
+        if self.rl_alpha <= 0:
+            raise ValueError("rl_alpha must be > 0")
         if self.high_boost_factor <= 1.0:
             raise ValueError("high_boost_factor must be > 1.0")
         if not 0.0 < self.bandpass_low_cutoff < self.bandpass_high_cutoff < 1.0:

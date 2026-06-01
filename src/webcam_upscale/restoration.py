@@ -183,21 +183,40 @@ def _make_rl_convolver(kernel: np.ndarray, image_shape: tuple[int, int]):
     return convolve
 
 
-def _richardson_lucy(image: np.ndarray, kernel: np.ndarray, iterations: int) -> np.ndarray:
+# [C_DBL_03_01] §3.1.5 Adaptive auto-stop Richardson-Lucy (Khetkeeree 2020).
+# Iterations are not fixed: each step is scored by the modified-Tikhonov error
+#   e(k) = ½·‖g − p⊗f̂⁽ᵏ⁾‖²  +  α·‖(f̂⁽ᵏ⁾ − g) / g‖²
+# (data fidelity + noise-amplification penalty). We stop as soon as e(k) rises and
+# return the previous (minimum-error) estimate; max_iterations caps the worst case.
+# Cost note: the forward blur p⊗f̂ needed for the data term is carried as `conv` into
+# the next iteration's RL update, so scoring adds no extra kernel FFT — the loop runs
+# the same two convolutions per iteration as the fixed-N version did (preserves C_PO).
+def _richardson_lucy(image: np.ndarray, kernel: np.ndarray, max_iterations: int, alpha: float) -> np.ndarray:
     if image.ndim == 3:
-        channels = [_richardson_lucy(image[..., idx], kernel, iterations) for idx in range(image.shape[2])]
+        channels = [_richardson_lucy(image[..., idx], kernel, max_iterations, alpha) for idx in range(image.shape[2])]
         return np.stack(channels, axis=-1)
 
     convolve = _make_rl_convolver(kernel, image.shape)
+    g_safe = np.maximum(image, 1e-3)  # noise-term denominator (stable on dark pixels)
     estimate = np.full_like(image, 0.5, dtype=np.float32)
+    conv = convolve(estimate)  # p⊗f̂ for the current estimate; reused by RL update + error
 
-    for _ in range(iterations):
-        conv = convolve(estimate)
+    prev_estimate = estimate
+    prev_error = float("inf")
+    for _ in range(max_iterations):
         relative_blur = image / np.maximum(conv, 1e-6)
         estimate = estimate * convolve(relative_blur, mirror=True)
         if not np.isfinite(estimate).all() or float(np.max(estimate)) > 20.0:
             raise WebcamUpscaleError("DEBLUR_DIVERGED", "Richardson-Lucy deconvolution diverged")
         estimate = clip_image(estimate)
+        conv = convolve(estimate)  # p⊗f̂⁽ᵏ⁾ — used for this step's error and next step's update
+        data_term = 0.5 * float(np.sum((image - conv) ** 2))
+        noise_term = alpha * float(np.sum(((estimate - image) / g_safe) ** 2))
+        error = data_term + noise_term
+        if error > prev_error:
+            return prev_estimate  # minimum-error estimate (before the rise)
+        prev_error = error
+        prev_estimate = estimate
     return estimate
 
 
@@ -273,7 +292,7 @@ def _apply_deblur(luma: np.ndarray, config: RestorationConfig, psf_estimate: PSF
     if config.deblur_method == DeblurMethod.RICHARDSON_LUCY:
         if psf_estimate is None:
             raise WebcamUpscaleError("PSF_REQUIRED", "Richardson-Lucy deblur requires PSF")
-        return _ensure_3d(_richardson_lucy(work, psf_estimate.kernel, config.rl_iterations)), psf_estimate
+        return _ensure_3d(_richardson_lucy(work, psf_estimate.kernel, config.rl_max_iterations, config.rl_alpha)), psf_estimate
     if config.deblur_method == DeblurMethod.BLIND:
         psf_estimate = estimate_psf(work, PSFEstimationMethod.FFT_AUTO, config.psf_kernel_size)
         return _ensure_3d(_wiener_deblur(work, psf_estimate.kernel, config.wiener_snr)), psf_estimate

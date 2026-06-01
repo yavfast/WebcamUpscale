@@ -3,7 +3,7 @@
 > **Code:** SP_DBL
 > **Status:** active
 > **Created:** 2026-05-22
-> **Updated:** 2026-05-22 (v1.0 — extracted from SP_WUS)
+> **Updated:** 2026-06-01 (v1.2 — adaptive auto-stop RL: rl_max_iterations + rl_alpha)
 >
 > **Concept:** [C_DBL](./deblur.concept.md)
 > **Depends on specs:** [SP_WUS](./webcam_upscale.sp.md) (shared types: Frame, PipelineConfig)
@@ -34,7 +34,8 @@ Fields:
 | psf_sigma | float | no | 2.0 | > 0.0 | Sigma для GAUSSIAN PSF |
 | psf_radius | float | no | 5.0 | > 0.0 | Радіус для DISK PSF |
 | wiener_snr | float | no | 30.0 | > 0.0 | Estimated SNR для Wiener filter (дБ) |
-| rl_iterations | int | no | 30 | 1..500 | Кількість ітерацій Richardson-Lucy |
+| rl_max_iterations | int | no | 50 | 2..500 | Верхня межа ітерацій Richardson-Lucy (авто-зупинка спрацьовує раніше) |
+| rl_alpha | float | no | 4.0 | > 0.0 | Вага регуляризації для критерію авто-зупинки RL (більший → раніша зупинка) |
 | deblur_model_path | string or null | no | null | Файл має існувати для NAFNET, RESTORMER | Шлях до ваг нейромережі DeBlur |
 | high_boost_factor | float | no | 1.5 | > 1.0 | Коефіцієнт підсилення для HIGH_BOOST |
 | homomorphic_gamma_l | float | no | 0.5 | > 0.0; < gamma_h | Low-frequency gain для HOMOMORPHIC |
@@ -51,7 +52,7 @@ Invariants:
 - `deblur_method == NONE AND fft_enhance == NONE AND enabled == true` → warning, фактично no-op
 - **Legacy FFT fields** (`fft_enhance`, `high_boost_factor`, `homomorphic_gamma_*`, `bandpass_*`): збережені для зворотної сумісності з legacy PipelineMode. При використанні flexible stages (PipelineStageFlags) — FFT фільтрація налаштовується через окремий FFTFilterConfig (SP_WUS_01_23), а `fft_enhance` в RestorationConfig ігнорується. RunPipeline ніколи не застосовує обидва одночасно: legacy mode використовує RestoreImage з FFT, flexible mode використовує ApplyFFTFilter
 
-UI exposure: панель `[5] DeBlur` дозволяє налаштувати `wiener_snr` (для WIENER/BLIND), `rl_iterations` (для RICHARDSON_LUCY) та підсекцію **PSF Estimation** (`psf_estimation`, `psf_kernel_size`, `psf_sigma` для GAUSSIAN, `psf_radius` для DISK). Поля показуються умовно за обраним методом, персистяться через `/api/ui/state` і застосовуються наживо в стрім-режимі (hot-update через `/api/stream/update`).
+UI exposure: панель `[5] DeBlur` дозволяє налаштувати `wiener_snr` (для WIENER/BLIND), `rl_max_iterations` та `rl_alpha` (для RICHARDSON_LUCY — Richardson-Lucy використовує автоматичну зупинку, ці поля задають верхню межу та консервативність) та підсекцію **PSF Estimation** (`psf_estimation`, `psf_kernel_size`, `psf_sigma` для GAUSSIAN, `psf_radius` для DISK). Поля показуються умовно за обраним методом, персистяться через `/api/ui/state` і застосовуються наживо в стрім-режимі (hot-update через `/api/stream/update`). `rl_alpha` — advanced-поле.
 
 ### 01_02. FocusMeasure  {#SP_DBL_01_02}
 
@@ -239,7 +240,7 @@ Errors:
 |------|-----------|----------|
 | PSF_REQUIRED | deblur_method ∈ {WIENER, RICHARDSON_LUCY} і psf == null | Спершу запустити EstimatePSF або задати PSF вручну |
 | DEBLUR_MODEL_NOT_FOUND | deblur_model_path вказує на неіснуючий файл | Завантажити модель |
-| DEBLUR_DIVERGED | Richardson-Lucy ітерації не збіглися (значення ростуть) | Зменшити rl_iterations або перевірити PSF |
+| DEBLUR_DIVERGED | Richardson-Lucy ітерації не збіглися (значення ростуть необмежено до спрацювання авто-зупинки) | Перевірити PSF (некоректне ядро) або зменшити rl_alpha |
 | GPU_UNAVAILABLE | device = GPU, але GPU недоступний | Перемкнути на CPU |
 
 Processing logic (pseudocode):
@@ -269,12 +270,30 @@ Processing logic (pseudocode):
 
             ELSE IF config.deblur_method == RICHARDSON_LUCY:
                 IF psf IS NULL: RAISE PSF_REQUIRED
-                FOR i IN 1..config.rl_iterations:
+                // Adaptive auto-stop (Khetkeeree 2020 modified-Tikhonov criterion):
+                // run until the error e(k) rises, then return the previous estimate.
+                g = result                       // вхід (luma), знаменник для noise-члена
+                // Два різні floor-и навмисно: noise-член ділить на сам сигнал g (темні
+                // пікселі → великий floor 1e-3, щоб не роздувати штраф), а RL-крок ділить
+                // на згортку p⊗f̂ (малий floor 1e-6, як у класичному RL).
+                g_safe = MAX(g, 1e-3)            // floor для noise-члена
+                prev_result = COPY(result)
+                prev_error = +INFINITY
+                FOR i IN 1..config.rl_max_iterations:
                     estimate = CONVOLVE(result, psf.kernel)
-                    ratio = image / MAX(estimate, EPSILON)
+                    ratio = g / MAX(estimate, EPSILON)
                     correction = CORRELATE(ratio, psf.kernel)
-                    result = result × correction
+                    result = CLIP(result × correction, 0.0, 1.0)
                     IF HAS_DIVERGED(result): RAISE DEBLUR_DIVERGED
+                    // e(k) = ½‖g − p⊗f̂‖² + α‖(f̂ − g)/g‖²
+                    data_term  = 0.5 × SUM((g − CONVOLVE(result, psf.kernel))^2)
+                    noise_term = config.rl_alpha × SUM(((result − g) / g_safe)^2)
+                    error = data_term + noise_term
+                    IF error > prev_error:
+                        result = prev_result     // повернути мінімум помилки
+                        BREAK
+                    prev_error = error
+                    prev_result = COPY(result)
 
             ELSE IF config.deblur_method == BLIND:
                 (result, estimated_psf) = BLIND_DECONVOLUTION(result)
@@ -334,6 +353,7 @@ Processing logic (pseudocode):
 - `image.dtype == float32` та значення ∈ [0.0, 1.0]
 - PSF kernel нормалізований: `ABS(SUM(kernel) - 1.0) < EPSILON`
 - Richardson-Lucy: ітерації мають збігатися (не diverge)
+- Richardson-Lucy auto-stop: фактична кількість ітерацій ≤ `rl_max_iterations`; на монотонно-спадному `e(k)` досягається кеп без помилки; повернена оцінка відповідає мінімуму `e(k)` (попередня перед зростанням)
 - Luma-chroma separation: Cr та Cb канали мають бути ідентичні вхідним
 
 ## Changelog
@@ -342,3 +362,4 @@ Processing logic (pseudocode):
 |------|--------|
 | 2026-05-22 | v1.0 — Extracted from [SP_WUS](./webcam_upscale.sp.md) as standalone stage specification |
 | 2026-06-01 | v1.1 — Note: deblur/PSF params now user-configurable in UI panel [5] (conditional per method, persisted, stream hot-update) |
+| 2026-06-01 | v1.2 — **Breaking:** RestorationConfig `rl_iterations` removed; replaced by `rl_max_iterations` (cap, default 50) + `rl_alpha` (auto-stop regularization weight, default 4.0). RICHARDSON_LUCY now uses Khetkeeree-2020 modified-Tikhonov auto-stop (see [C_DBL_03 §3.1.5](./deblur.concept.md#C_DBL_03)). RestoreImage RL pseudocode, DEBLUR_DIVERGED guidance, and verification criteria updated |

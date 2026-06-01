@@ -24,7 +24,8 @@ const deblurMethod = $('deblurMethod');
 const fftEnhance = $('fftEnhance');
 const deblurModelPath = $('deblurModelPath');
 const wienerSnr = $('wienerSnr');
-const rlIterations = $('rlIterations');
+const rlMaxIterations = $('rlMaxIterations');
+const rlAlpha = $('rlAlpha');
 const psfEstimation = $('psfEstimation');
 const psfKernelSize = $('psfKernelSize');
 const psfSigma = $('psfSigma');
@@ -728,7 +729,8 @@ function buildRestorationConfig() {
     psf_sigma: _clamp(psfSigma?.value, 0.1, 100.0, 2.0),
     psf_radius: _clamp(psfRadius?.value, 0.1, 100.0, 5.0),
     wiener_snr: _clamp(wienerSnr?.value, 0.1, 1000.0, 30.0),
-    rl_iterations: Math.round(_clamp(rlIterations?.value, 1, 500, 30)),
+    rl_max_iterations: Math.round(_clamp(rlMaxIterations?.value, 2, 500, 50)),
+    rl_alpha: _clamp(rlAlpha?.value, 0.1, 1000.0, 4.0),
     deblur_model_path: selectedValue(deblurModelPath),
     high_boost_factor: 1.5,
     homomorphic_gamma_l: 0.5, homomorphic_gamma_h: 2.0,
@@ -738,7 +740,7 @@ function buildRestorationConfig() {
 }
 
 // Show only the deblur params relevant to the selected method:
-//  - Wiener SNR for WIENER/BLIND; R-L iterations for RICHARDSON_LUCY
+//  - Wiener SNR for WIENER/BLIND; R-L max-iterations + α (auto-stop) for RICHARDSON_LUCY
 //  - PSF subsection for methods that estimate a kernel (WIENER/RL full; BLIND kernel-size only)
 //  - sigma for GAUSSIAN, radius for DISK; model path for neural stubs only
 function updateDeblurVisibility() {
@@ -749,7 +751,8 @@ function updateDeblurVisibility() {
   const est = psfEstimation?.value || 'GAUSSIAN';
   const show = (id, on) => { const el = $(id); if (el) el.style.display = on ? '' : 'none'; };
   show('wienerSnrRow', m === 'WIENER' || isBlind);
-  show('rlIterationsRow', m === 'RICHARDSON_LUCY');
+  show('rlMaxIterationsRow', m === 'RICHARDSON_LUCY');
+  show('rlAlphaRow', m === 'RICHARDSON_LUCY');
   show('psfSection', needsPsf || isBlind);
   show('psfEstimationRow', needsPsf);
   show('psfSigmaRow', needsPsf && est === 'GAUSSIAN');
@@ -1239,7 +1242,7 @@ const _STATE_FIELDS = [
   'pipelineType', 'mode', 'motionMethod', 'motionThreshold', 'staticPixelThreshold', 'minOverlapRatio',
   'accumulationStrategy', 'noiseEstimation', 'subpixelFusion', 'scaleFactor', 'upscaleMethod',
   'shaderRuntime', 'upscaleModelPath', 'deblurMethod', 'fftEnhance', 'deblurModelPath',
-  'wienerSnr', 'rlIterations', 'psfEstimation', 'psfKernelSize', 'psfSigma', 'psfRadius',
+  'wienerSnr', 'rlMaxIterations', 'rlAlpha', 'psfEstimation', 'psfKernelSize', 'psfSigma', 'psfRadius',
   'fftFilterMethod', 'fftBoostFactor', 'aiModelType', 'streamStrategy', 'streamAlpha',
   'streamWindow', 'streamTargetFps', 'exposureComp', 'aiStrength',
   'noiseWindowSize', 'noiseHotThreshold',
