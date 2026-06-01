@@ -675,6 +675,15 @@ Processing logic (pseudocode):
 
         RETURN stream_id
 
+> **ProcessingLoop per-frame stages.** Each captured frame is processed through the
+> configured pipeline stages, with the same `PipelineStageFlags`/config gating as batch
+> `RunPipeline`: [2] PreCorrection → [4] rolling accumulation (EMA / window, chroma-aware)
+> → **[5] DeBlur** (runs iff `stages.deblur AND config.restoration IS NOT NULL AND
+> config.restoration.enabled`; PSF estimated for WIENER/RICHARDSON_LUCY, NONE→GAUSSIAN)
+> → [6] Upscale → [7] FFTFilter. Stages not enabled in `PipelineStageFlags` are skipped.
+> (Historical note: [5] was once omitted from the stream loop while present in batch —
+> this enumeration exists so that drift cannot recur unnoticed.)
+
 ### 02_17. StopStream  {#SP_WUS_02_17}
 
 Purpose: Зупинка відео потоку.
@@ -958,3 +967,4 @@ State diagram (video stream mode):
 | 2026-05-21 | v1.13 — StreamConfig: added ROLLING_SUBPIXEL strategy (2× SR output via rolling phaseCorrelate + HR grid fusion), default ema_alpha changed 0.3→0.1. All stream accumulation strategies now use chroma-aware denoising (YCrCb separation, chroma smoothed 4× stronger than luma). CameraService/CameraPool architecture: dedicated capture thread per camera, thread-safe frame distribution to all consumers (MJPEG preview, pipeline, auto-tune, streaming). Hot-updatable stream config via UpdateStream contract. New API endpoints: /stream/update, /stream/mjpeg, /camera/mjpeg, /camera/auto-tune. V4L2 real control ranges and frame sizes via v4l2-ctl |
 | 2026-05-22 | v2.0 — Stage-specific data structures and contracts extracted to separate spec documents (SP_CAM, SP_PCR, SP_MOT, SP_TAC, SP_DBL, SP_SUP, SP_FFT, SP_AIC). Original sections replaced with references. Shared types (Frame, PipelineConfig, QualityMetrics, etc.) and orchestration contracts (RunPipeline, CompareModes, Stream) remain inline |
 | 2026-05-27 | v2.1 — StreamConfig [SP_WUS_01_28]: added `ema_adaptive_threshold` field (AdaptiveEmaThresholdConfig, default off) embedding the per-pixel adaptive EMA threshold defined in [SP_TAC_01_04](./temporal_accumulation.sp.md#SP_TAC_01_04). Additive, backward-compatible. Also corrected stale `ema_alpha` default 0.1→0.3 to match code (`models.py`) and C_TAC §3.3 |
+| 2026-06-01 | v2.2 — Documented ProcessingLoop per-frame stages in StartStream (SP_WUS_02_16): the stream applies [2]→[4]→[5] DeBlur→[6]→[7] with the same gating as batch RunPipeline. Closes the spec gap that had let the stream loop silently skip [5] DeBlur (code-spec drift, now fixed in `streaming.py`) |

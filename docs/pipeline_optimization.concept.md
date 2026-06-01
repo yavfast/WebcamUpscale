@@ -467,3 +467,4 @@ C_PO не змінює зовнішній API піпелайну. Оптиміз
 | 2026-05-21 | Initial version — GPU acceleration, data path optimization, mpv/libplacebo patterns |
 | 2026-05-21 | v1.1 — Two-level optimization: Level 1 (OpenCV UMat/OpenCL, cross-vendor, minimal changes) + Level 2 (GPU-resident shader_runtime pipeline). Removed CUDA dependency — cross-vendor only |
 | 2026-05-27 | Fixed dangling cross-references: SP_PO / PL_PO were linked as if they existed; concept remains `draft` (spec/plan not yet authored) |
+| 2026-06-01 | Level 0 (CPU-side FFT optimization) landed in `restoration.py` ahead of the GPU levels: Wiener via `cv2.dft` + cached filter, Richardson-Lucy reuses precomputed kernel spectra (scipy.fft), `measure_focus` via `cv2.dft` — ~2× on the deblur stage (720p), behavior-preserving (tests assert ≤1e-4 vs reference). Cheap CPU wins; GPU Levels 1–2 (UMat/OpenCL, shaders) still pending. Concept stays `draft` (SP_PO/PL_PO not authored) |

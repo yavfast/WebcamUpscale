@@ -5,13 +5,29 @@ import time
 
 import cv2
 import numpy as np
-from scipy.signal import fftconvolve
+from scipy.fft import irfftn, next_fast_len, rfftn
 
 from .exceptions import WebcamUpscaleError
 from .models import BlurType, DeblurMethod, FFTEnhanceMethod, FocusMeasure, PSFEstimate, PSFEstimationMethod, RestorationConfig, RestorationResult
 from .utils import available_gpu, clip_image, to_float32, to_gray
 
 _logger = logging.getLogger(__name__)
+
+
+# scipy.fft is the multithreaded pocketfft backend (notably faster than numpy.fft
+# for the Richardson-Lucy inner loop). Its type stubs are incomplete — next_fast_len
+# is typed as returning None and rfftn/irfftn as a generic Dispatchable — so these
+# thin wrappers localize the (stub-only) type suppressions and return real arrays.
+def _fast_len(n: int) -> int:
+    return int(next_fast_len(n))  # type: ignore[arg-type]
+
+
+def _rfft2(arr: np.ndarray, shape: list[int]) -> np.ndarray:
+    return np.asarray(rfftn(arr, shape))  # type: ignore[arg-type]
+
+
+def _irfft2(spectrum: np.ndarray, shape: list[int]) -> np.ndarray:
+    return np.asarray(irfftn(spectrum, shape))  # type: ignore[arg-type]
 
 
 def measure_focus(
@@ -23,9 +39,12 @@ def measure_focus(
     if float(np.max(array)) == 0.0:
         raise WebcamUpscaleError("ZERO_IMAGE", "Focus cannot be measured on an empty image")
 
-    gray = to_gray(array)
-    shifted = np.fft.fftshift(np.fft.fft2(gray))
-    magnitude = np.abs(shifted)
+    # [C_PO] cv2.dft magnitude is ~2× faster than np.abs(np.fft.fft2(...)) and
+    # numerically identical for this energy ratio. measure_focus runs twice per
+    # restore_image (before/after), so it is on the stream hot path.
+    gray = np.ascontiguousarray(to_gray(array), dtype=np.float32)
+    dft = cv2.dft(gray, flags=cv2.DFT_COMPLEX_OUTPUT)
+    magnitude = np.fft.fftshift(cv2.magnitude(dft[..., 0], dft[..., 1]))
     energy = magnitude ** 2
     total_energy = float(np.sum(energy))
 
@@ -103,37 +122,79 @@ def _pad_kernel(kernel: np.ndarray, shape: tuple[int, int]) -> np.ndarray:
     return padded
 
 
+# [C_PO] Wiener restoration filter H = conj(K)/(|K|² + 1/snr) depends only on the
+# kernel, image shape and SNR — not on pixel content. In a stream the kernel/shape/snr
+# are stable frame-to-frame, so cache H once and reuse it. Stored cv2-packed (H,W,2)
+# float32 for use with cv2.dft/mulSpectrums, which is ~5× faster than numpy.fft here.
+_WIENER_FILTER_CACHE: dict[tuple, np.ndarray] = {}
+
+
+def _wiener_filter_packed(kernel: np.ndarray, shape: tuple[int, int], snr_db: float) -> np.ndarray:
+    key = (kernel.tobytes(), shape, round(float(snr_db), 6))
+    packed = _WIENER_FILTER_CACHE.get(key)
+    if packed is None:
+        snr_linear = 10 ** (snr_db / 10.0)
+        padded_kernel = _pad_kernel(kernel, shape)
+        kernel_fft = np.fft.fft2(padded_kernel)
+        denominator = np.abs(kernel_fft) ** 2 + (1.0 / snr_linear)
+        h = (np.conj(kernel_fft) / denominator).astype(np.complex64)
+        packed = np.ascontiguousarray(np.dstack([h.real, h.imag]), dtype=np.float32)
+        if len(_WIENER_FILTER_CACHE) >= 8:
+            _WIENER_FILTER_CACHE.clear()
+        _WIENER_FILTER_CACHE[key] = packed
+    return packed
+
+
 def _wiener_deblur(image: np.ndarray, kernel: np.ndarray, snr_db: float) -> np.ndarray:
     array = to_float32(image)
-    snr_linear = 10 ** (snr_db / 10.0)
-    padded_kernel = _pad_kernel(kernel, array.shape[:2])
-    kernel_fft = np.fft.fft2(padded_kernel)
-    denominator = np.abs(kernel_fft) ** 2 + (1.0 / snr_linear)
+    filt = _wiener_filter_packed(kernel, array.shape[:2], snr_db)
     restored_channels = []
 
     for channel in range(array.shape[2]):
-        spectrum = np.fft.fft2(array[..., channel])
-        restored = np.fft.ifft2(np.conj(kernel_fft) / denominator * spectrum)
-        restored_channels.append(np.real(restored))
+        chan = np.ascontiguousarray(array[..., channel], dtype=np.float32)
+        spectrum = cv2.dft(chan, flags=cv2.DFT_COMPLEX_OUTPUT)
+        product = cv2.mulSpectrums(spectrum, filt, 0)
+        restored = cv2.idft(product, flags=cv2.DFT_SCALE)[..., 0]
+        restored_channels.append(restored)
 
     return clip_image(np.stack(restored_channels, axis=-1))
 
 
-def _convolve(image: np.ndarray, kernel: np.ndarray) -> np.ndarray:
-    if image.ndim == 2:
-        return fftconvolve(image, kernel, mode="same")
-    channels = [fftconvolve(image[..., idx], kernel, mode="same") for idx in range(image.shape[2])]
-    return np.stack(channels, axis=-1)
+# [C_PO] Richardson-Lucy runs the SAME two convolutions (with the PSF and its mirror)
+# every iteration. scipy.signal.fftconvolve re-transforms the kernel on every call, so an
+# N-iteration run pays 2N kernel FFTs that never change. Precompute both kernel spectra
+# once at a fixed fft size and reuse them across all iterations (the image spectrum still
+# changes each iteration). Numerically equivalent to fftconvolve(mode="same") to ~1e-6.
+def _make_rl_convolver(kernel: np.ndarray, image_shape: tuple[int, int]):
+    kh, kw = kernel.shape
+    full = (image_shape[0] + kh - 1, image_shape[1] + kw - 1)
+    fshape = [_fast_len(int(d)) for d in full]
+    full_slice = (slice(0, full[0]), slice(0, full[1]))
+    kernel_fft = _rfft2(kernel, fshape)
+    mirror_fft = _rfft2(np.flip(kernel), fshape)
+    sy, sx = (kh - 1) // 2, (kw - 1) // 2
+    h, w = image_shape
+
+    def convolve(arr: np.ndarray, mirror: bool = False) -> np.ndarray:
+        spectrum = _rfft2(arr, fshape) * (mirror_fft if mirror else kernel_fft)
+        full_conv = _irfft2(spectrum, fshape)[full_slice]
+        return np.ascontiguousarray(full_conv[sy:sy + h, sx:sx + w], dtype=np.float32)
+
+    return convolve
 
 
 def _richardson_lucy(image: np.ndarray, kernel: np.ndarray, iterations: int) -> np.ndarray:
+    if image.ndim == 3:
+        channels = [_richardson_lucy(image[..., idx], kernel, iterations) for idx in range(image.shape[2])]
+        return np.stack(channels, axis=-1)
+
+    convolve = _make_rl_convolver(kernel, image.shape)
     estimate = np.full_like(image, 0.5, dtype=np.float32)
-    kernel_mirror = np.flip(kernel)
 
     for _ in range(iterations):
-        conv = _convolve(estimate, kernel)
+        conv = convolve(estimate)
         relative_blur = image / np.maximum(conv, 1e-6)
-        estimate *= _convolve(relative_blur, kernel_mirror)
+        estimate = estimate * convolve(relative_blur, mirror=True)
         if not np.isfinite(estimate).all() or float(np.max(estimate)) > 20.0:
             raise WebcamUpscaleError("DEBLUR_DIVERGED", "Richardson-Lucy deconvolution diverged")
         estimate = clip_image(estimate)

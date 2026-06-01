@@ -3,3 +3,5 @@ rules:
     summary: Only one dev server instance at a time — multiple servers lock the camera device
   - file: server-auto-restart.md
     summary: After server-side source edits, automatically restart the dev server via the safe protocol (POST /api/shutdown then uvicorn) so the user immediately sees current behavior
+  - file: client-config-validity.md
+    summary: UI numerics mapping to backend-validated params must be coerced client-side (so configs never 422); config-update errors must be surfaced, never silently swallowed

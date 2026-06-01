@@ -51,6 +51,8 @@ Invariants:
 - `deblur_method == NONE AND fft_enhance == NONE AND enabled == true` → warning, фактично no-op
 - **Legacy FFT fields** (`fft_enhance`, `high_boost_factor`, `homomorphic_gamma_*`, `bandpass_*`): збережені для зворотної сумісності з legacy PipelineMode. При використанні flexible stages (PipelineStageFlags) — FFT фільтрація налаштовується через окремий FFTFilterConfig (SP_WUS_01_23), а `fft_enhance` в RestorationConfig ігнорується. RunPipeline ніколи не застосовує обидва одночасно: legacy mode використовує RestoreImage з FFT, flexible mode використовує ApplyFFTFilter
 
+UI exposure: панель `[5] DeBlur` дозволяє налаштувати `wiener_snr` (для WIENER/BLIND), `rl_iterations` (для RICHARDSON_LUCY) та підсекцію **PSF Estimation** (`psf_estimation`, `psf_kernel_size`, `psf_sigma` для GAUSSIAN, `psf_radius` для DISK). Поля показуються умовно за обраним методом, персистяться через `/api/ui/state` і застосовуються наживо в стрім-режимі (hot-update через `/api/stream/update`).
+
 ### 01_02. FocusMeasure  {#SP_DBL_01_02}
 
 > Origin: [SP_WUS_01_09](./webcam_upscale.sp.md#SP_WUS_01_09)
@@ -339,3 +341,4 @@ Processing logic (pseudocode):
 | Date | Change |
 |------|--------|
 | 2026-05-22 | v1.0 — Extracted from [SP_WUS](./webcam_upscale.sp.md) as standalone stage specification |
+| 2026-06-01 | v1.1 — Note: deblur/PSF params now user-configurable in UI panel [5] (conditional per method, persisted, stream hot-update) |

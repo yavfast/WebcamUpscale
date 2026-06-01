@@ -17,16 +17,19 @@ from .exceptions import WebcamUpscaleError
 from .fft_filter import apply_fft_filter
 from .models import (
     AdaptiveEmaThresholdConfig,
+    DeblurMethod,
     EmaThresholdMode,
     Frame,
     FrameSourceType,
     PipelineConfig,
     PipelineStageFlags,
+    PSFEstimationMethod,
     StreamAccumulationStrategy,
     StreamConfig,
     resolve_mode_to_stages,
 )
 from .pre_correction import pre_correct_image
+from .restoration import estimate_psf, restore_image
 
 TYPE_CHECKING = False
 if TYPE_CHECKING:
@@ -705,6 +708,25 @@ class _StreamContext:
                     # if BlockMotionConfig differs from the previously applied one).
                     accumulator.apply_block_motion(sc.block_motion)
                     current = accumulator.update(current)
+
+                # [5] DeBlur — mirror of pipeline.run_pipeline batch stage so the
+                # stream honours the UI deblur toggle (was silently skipped).
+                if (stages.deblur and config.restoration is not None
+                        and config.restoration.enabled):
+                    psf = None
+                    if config.restoration.deblur_method in {
+                        DeblurMethod.WIENER, DeblurMethod.RICHARDSON_LUCY,
+                    }:
+                        est = config.restoration.psf_estimation
+                        if est == PSFEstimationMethod.NONE:
+                            est = PSFEstimationMethod.GAUSSIAN
+                        psf = estimate_psf(
+                            current, est,
+                            config.restoration.psf_kernel_size,
+                            config.restoration.psf_sigma,
+                            config.restoration.psf_radius,
+                        )
+                    current = restore_image(current, config.restoration, psf).image
 
                 # Upscale
                 if stages.upscale and config.upscale is not None:

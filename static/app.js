@@ -23,6 +23,12 @@ const upscaleModelPath = $('upscaleModelPath');
 const deblurMethod = $('deblurMethod');
 const fftEnhance = $('fftEnhance');
 const deblurModelPath = $('deblurModelPath');
+const wienerSnr = $('wienerSnr');
+const rlIterations = $('rlIterations');
+const psfEstimation = $('psfEstimation');
+const psfKernelSize = $('psfKernelSize');
+const psfSigma = $('psfSigma');
+const psfRadius = $('psfRadius');
 const statusText = $('statusText');
 const statusDetail = $('statusDetail');
 const progressFill = $('progressFill');
@@ -692,21 +698,63 @@ function buildCameraConfig() {
   return config;
 }
 
+// Snap to the backend invariant: psf_kernel_size must be an ODD integer in [3, 51].
+// Without this an even/out-of-range value makes RestorationConfig invalid, the whole
+// PipelineConfig is rejected (HTTP 422) and the stream silently keeps its old config.
+function _oddKernelSize(value, dflt = 15) {
+  let k = Math.round(Number(value));
+  if (!Number.isFinite(k)) k = dflt;
+  k = Math.min(51, Math.max(3, k));
+  if (k % 2 === 0) k += (k < 51 ? 1 : -1);
+  return k;
+}
+
+function _clamp(value, lo, hi, dflt) {
+  const n = Number(value);
+  return Number.isFinite(n) ? Math.min(hi, Math.max(lo, n)) : dflt;
+}
+
 function buildRestorationConfig() {
   if (deblurMethod.value === 'NONE' && fftEnhance.value === 'NONE') return null;
+  const needsPsf = deblurMethod.value === 'WIENER' || deblurMethod.value === 'RICHARDSON_LUCY';
+  // Coerce every numeric to the RestorationConfig constraints so the config is always
+  // valid — a rejected config would make /api/stream/update 422 and deblur silently no-op.
   return {
     enabled: true,
     deblur_method: deblurMethod.value,
     fft_enhance: fftEnhance.value,
-    psf_estimation: (deblurMethod.value === 'WIENER' || deblurMethod.value === 'RICHARDSON_LUCY') ? 'GAUSSIAN' : 'NONE',
-    psf_kernel_size: 15, psf_sigma: 2.0, psf_radius: 5.0,
-    wiener_snr: 30.0, rl_iterations: 20,
+    psf_estimation: needsPsf ? (psfEstimation?.value || 'GAUSSIAN') : 'NONE',
+    psf_kernel_size: _oddKernelSize(psfKernelSize?.value),
+    psf_sigma: _clamp(psfSigma?.value, 0.1, 100.0, 2.0),
+    psf_radius: _clamp(psfRadius?.value, 0.1, 100.0, 5.0),
+    wiener_snr: _clamp(wienerSnr?.value, 0.1, 1000.0, 30.0),
+    rl_iterations: Math.round(_clamp(rlIterations?.value, 1, 500, 30)),
     deblur_model_path: selectedValue(deblurModelPath),
     high_boost_factor: 1.5,
     homomorphic_gamma_l: 0.5, homomorphic_gamma_h: 2.0,
     bandpass_low_cutoff: 0.05, bandpass_high_cutoff: 0.8,
     device: 'CPU',
   };
+}
+
+// Show only the deblur params relevant to the selected method:
+//  - Wiener SNR for WIENER/BLIND; R-L iterations for RICHARDSON_LUCY
+//  - PSF subsection for methods that estimate a kernel (WIENER/RL full; BLIND kernel-size only)
+//  - sigma for GAUSSIAN, radius for DISK; model path for neural stubs only
+function updateDeblurVisibility() {
+  const m = deblurMethod?.value || 'NONE';
+  const needsPsf = m === 'WIENER' || m === 'RICHARDSON_LUCY';
+  const isBlind = m === 'BLIND';
+  const isNeural = m === 'NAFNET' || m === 'RESTORMER';
+  const est = psfEstimation?.value || 'GAUSSIAN';
+  const show = (id, on) => { const el = $(id); if (el) el.style.display = on ? '' : 'none'; };
+  show('wienerSnrRow', m === 'WIENER' || isBlind);
+  show('rlIterationsRow', m === 'RICHARDSON_LUCY');
+  show('psfSection', needsPsf || isBlind);
+  show('psfEstimationRow', needsPsf);
+  show('psfSigmaRow', needsPsf && est === 'GAUSSIAN');
+  show('psfRadiusRow', needsPsf && est === 'DISK');
+  show('deblurModelRow', isNeural);
 }
 
 function buildUpscaleConfig(methodOverride = null) {
@@ -1169,7 +1217,12 @@ function pushStreamConfig() {
       if (!config.stream) config.stream = { enabled: true };
       config.stream.enabled = true;
       await fetchJson('/api/stream/update', { method: 'POST', body: JSON.stringify(config) });
-    } catch (_) { /* server logged */ }
+    } catch (e) {
+      // Do NOT swallow silently: a rejected (e.g. 422) update means the live stream
+      // keeps its previous config, so the UI change appears to do nothing. Surface it.
+      console.warn('Stream config update rejected — stream kept previous config:', e?.message || e);
+      setStatus('Config update rejected', e?.message || String(e));
+    }
   }, 200);
 }
 
@@ -1186,6 +1239,7 @@ const _STATE_FIELDS = [
   'pipelineType', 'mode', 'motionMethod', 'motionThreshold', 'staticPixelThreshold', 'minOverlapRatio',
   'accumulationStrategy', 'noiseEstimation', 'subpixelFusion', 'scaleFactor', 'upscaleMethod',
   'shaderRuntime', 'upscaleModelPath', 'deblurMethod', 'fftEnhance', 'deblurModelPath',
+  'wienerSnr', 'rlIterations', 'psfEstimation', 'psfKernelSize', 'psfSigma', 'psfRadius',
   'fftFilterMethod', 'fftBoostFactor', 'aiModelType', 'streamStrategy', 'streamAlpha',
   'streamWindow', 'streamTargetFps', 'exposureComp', 'aiStrength',
   'noiseWindowSize', 'noiseHotThreshold',
@@ -1321,6 +1375,24 @@ document.addEventListener('input', (e) => {
 // (Bootstrap is wired into the main loadSources() chain below.)
 
 // --- Init ---
+
+// --- DeBlur param visibility ---
+if (deblurMethod) deblurMethod.addEventListener('change', updateDeblurVisibility);
+if (psfEstimation) psfEstimation.addEventListener('change', updateDeblurVisibility);
+updateDeblurVisibility();
+
+// Keep psf kernel size on the valid odd grid in the input itself (snap the displayed
+// value; also heals a stale even value loaded from server state). buildRestorationConfig
+// coerces defensively regardless, but this keeps the UI honest.
+function _normalizePsfKernelInput() {
+  if (!psfKernelSize) return;
+  const snapped = String(_oddKernelSize(psfKernelSize.value));
+  if (snapped !== psfKernelSize.value) {
+    psfKernelSize.value = snapped;
+    if (!_applyingRemote) _patchField('psfKernelSize', snapped);
+  }
+}
+if (psfKernelSize) psfKernelSize.addEventListener('change', _normalizePsfKernelInput);
 
 // --- Range slider bindings ---
 if (exposureComp) exposureComp.addEventListener('input', () => { if (exposureVal) exposureVal.textContent = exposureComp.value; });
