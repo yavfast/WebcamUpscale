@@ -1,9 +1,9 @@
 # Sensor Noise Detection & Removal  {#C_SND}
 
 > **Code:** C_SND
-> **Status:** draft
+> **Status:** active
 > **Created:** 2026-05-22
-> **Updated:** 2026-05-22
+> **Updated:** 2026-06-01
 > **Author:** Claude (concept phase)
 > **Owner:** yavfast
 > **Complexity:** medium
@@ -541,3 +541,4 @@ user-defined name, заданий при конфігурації джерела
 |------|--------|
 | 2026-05-22 | Initial version — 5 noise detection/correction methods, per-camera calibration profiles, camera fingerprinting |
 | 2026-05-22 | v1.1 — Adaptive defect map persistence for reuse and degradation analysis. Storage format standards: .badpixels (dcraw-compatible), .npy (NumPy), FITS export, sidecar JSON metadata (EMVA 1288 inspired). Self-healing for transient defects. Export/statistics contracts added |
+| 2026-06-01 | Status `draft`→`active` — concept validated through the pipeline gate; SP_SND + PL_SND authored and core implementation landed (phases 1-7 + algorithm restore, committed 2e2d384/bc8f734). Remaining PL_SND phases (calibration UI wiring) are plan-level work, not concept changes |
