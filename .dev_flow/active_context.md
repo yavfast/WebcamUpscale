@@ -11,7 +11,6 @@ only lists what is active and what has recently completed.
 | [task_C_SND](tasks/task_C_SND.md) — Sensor Noise Detection & Removal | implement | in-progress ⏸ | claude-session, claude-fix-noise | 2026-05-23 |
 | [task_C_PO](tasks/task_C_PO.md) — Pipeline Processing Optimization | concept | in-progress | claude-session | 2026-06-01 |
 | [task_C_TAC](tasks/task_C_TAC.md) — EMA strategy doc + adaptive-threshold gate | verify | in-progress | claude-session | 2026-05-30 |
-| [task_C_DBL](tasks/task_C_DBL.md) — Adaptive auto-stop Richardson-Lucy (Khetkeeree 2020) | review done (verify pending) | in-progress | claude-session | 2026-06-01 |
 
 > ⏸ **C_SND** is paused: all subtasks done + committed (bc8f734), but `PL_SND`
 > plan is still `in-progress` (remaining phases incl. calibration UI wiring).
@@ -23,11 +22,12 @@ only lists what is active and what has recently completed.
 
 | Task | Phase | Completed | Contributors | Result |
 |------|-------|-----------|--------------|--------|
+| [task_20260601_ui-state-restore](tasks/task_20260601_ui-state-restore.md) — Fix: UI dropdowns not restored on refresh | fix | 2026-06-01 | claude-session | `_applyFields` matched option by [value=] attr; bare `<option>` selects never matched → restore skipped. Now matches `.value` property. Verified via DOM-stub harness; 88 pytest. commit ad22f52 |
+| [task_C_DBL](tasks/task_C_DBL.md) — Adaptive auto-stop Richardson-Lucy (Khetkeeree 2020) | commit | 2026-06-01 | claude-session | Fixed-N RL → modified-Tikhonov auto-stop; rl_max_iterations+rl_alpha (breaking); C_DBL §3.1.5 + DEC_01..04; SP_DBL v1.2; 88 pytest; commit a86d115. Open: user live verify |
 | [task_20260601_deblur-tuning-perf](tasks/task_20260601_deblur-tuning-perf.md) — DeBlur param UI + stream CPU FFT opt | commit | 2026-06-01 | claude-session | UI deblur params (PSF subsection) + Level-0 cv2.dft opt (~2× deblur stage) + 422 silent-no-op fix; 84 pytest; commit 9fd508a |
 | [task_20260601_fix-stream-deblur](tasks/task_20260601_fix-stream-deblur.md) — Stream mode silently skipped DeBlur | commit | 2026-06-01 | claude-session | Stream now applies [5] DeBlur; SP_WUS v2.2 stage list; commit 9fd508a |
 | [task_C_MOT_stream_gate](tasks/task_C_MOT_stream_gate.md) — Streaming motion gate (block frame-diff v1.5) | commit | 2026-05-24 | claude-session +3 | Block-motion gate v1.2→v1.5; 63/63 pytest; commit 238b154 |
 | [task_20260524_ui_cleanup](tasks/task_20260524_ui_cleanup.md) — UI cleanup: two-frame output, auto-run | propagate | 2026-05-24 | claude-session | Two-frame Processed Output; auto-run; PL_WUS v2.1; commit adea70d |
-| [task_C_CAM_v2](tasks/task_C_CAM_v2.md) — Histogram-Based Adaptive Camera Optimization | propagate | 2026-05-23 | claude-session | Coupled-pair brightness+contrast / saturation+gamma; C_CAM v1.4→v1.6; 42/42 tests; commit 80442c1 |
 
 ## Notes
 

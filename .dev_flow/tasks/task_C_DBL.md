@@ -2,8 +2,8 @@
 
 > **Task ID:** `task_C_DBL`
 > **Created:** 2026-06-01 16:00
-> **Last updated:** 2026-06-01 17:25
-> **Status:** `in-progress`
+> **Last updated:** 2026-06-01 17:40
+> **Status:** `done`
 > **Contributors:** `claude-session`
 
 ## Current Work Item
@@ -29,7 +29,7 @@ denominator `eps` had no effect. — `claude-session`
 ## Subtasks
 
 ### Subtask: Concept + spec for adaptive RL
-> Author: `claude-session` — Created: 16:00 — Last updated: 16:00 — Status: `in-progress`
+> Author: `claude-session` — Created: 16:00 — Last updated: 17:40 — Status: `done`
 
 **Goal:** Extend C_DBL / SP_DBL with the auto-stop RL mechanism, config fields, and
 contract changes; record design decisions surfaced during authoring.
@@ -44,13 +44,15 @@ contract changes; record design decisions surfaced during authoring.
 - [x] Implement Phase 5: models.py (rl_max_iterations/rl_alpha + validators), restoration.py (auto-stop loop, conv reuse), UI (index.html + app.js), tests
 - [x] Functional tests: 87 pytest pass (4 RL tests: convolver-reuse, autostop converge/cap, error-minimum, inexact-PSF)
 - [x] `/dev-flow review` (clean-context subagent): PASS w/ warnings, no blockers. Fixed: cap test renamed+split (idempotent-above-stop + hard-cap≥2 honesty), spec EPS floors documented (1e-3 noise / 1e-6 conv). 88 pytest pass
-- [ ] **Next:** live verify by user (UI [5] DeBlur RICHARDSON_LUCY), then commit approval
+- [x] Committed a86d115 ([C_DBL][SP_DBL][PL_DBL]); ext_docs PDFs intentionally excluded
+- [ ] Open (user): live UI verify of [5] DeBlur RICHARDSON_LUCY on a blurry source (commit was user-initiated before live verify)
 
 **Activity:**
 - 16:00 — Task created; PoC complete (/tmp/rl_autostop_poc.py, /tmp/rl_autostop_synth.py)
 - 16:20 — Interview resolved (always-auto / default-ON / α exposed); concept v1.1, spec v1.2, plan Phase 5 authored
 - 16:35 — DEC_04 recorded: keep custom RL loop over skimage (no per-iteration hook, would regress C_PO); skimage kept for blind + reference-test; plan tech-decisions/notes corrected
 - 17:05 — Phase 5 implemented (models/restoration/UI); 87 pytest pass; e2e smoke OK (focus-guard correctly reverts on soft frame); server restarted on :8000
+- 17:40 — Committed a86d115; task done. Open: user live UI verify (commit was user-initiated pre-verify)
 - 17:25 — Pre-commit review PASS (warnings only, no blockers); applied 3 warning fixes (test honesty ×2, spec EPS doc); 88 pytest pass. Review found: auto-stop cap is essentially never binding (e(k) min hit by iter ~2 on all inputs)
 
 ## Coordination Notes

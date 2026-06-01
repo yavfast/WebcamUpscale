@@ -1275,8 +1275,11 @@ function _applyFields(fields) {
       if (!el) return;
       const newVal = String(fields[id] ?? '');
       if (el.tagName === 'SELECT') {
-        const opt = el.querySelector(`option[value="${CSS.escape(newVal)}"]`);
-        if (!opt) return;
+        // Match by the option .value PROPERTY, not a [value="…"] attribute selector:
+        // bare <option>TEXT</option> options carry no value attribute (value derives
+        // from text content), so an attribute selector never matches them and the
+        // dropdown silently fails to restore on reload.
+        if (!Array.from(el.options).some((o) => o.value === newVal)) return;
       }
       if (el.value !== newVal) {
         el.value = newVal;
