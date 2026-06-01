@@ -41,7 +41,7 @@
 - [x] Phase 2 — Level 0.5: parallel-execution helper (`parallel.py`) + unit tests
 - [x] Phase 3 — Level 0.5: wire parallelism into stages (accumulation fusion; see finding)
 - [x] Phase 4 — Level 0.5: timing report + integration tests
-- [ ] Phase 5 — Level 1: UMat/OpenCL backend + GPU capabilities (current)
+- [~] Phase 5 — Level 1: UMat/OpenCL — 5a foundation done (config/caps/resolve), 5b UMat wrappers TODO (current)
 - [backlog] Phase 6 — Level 2: GPU-resident pipeline (blocked on SP_PO_DEC_05)
 
 ## Phases
@@ -137,14 +137,20 @@ Notes:
 
 Note: AI_CORRECTION/PRE_CORRECTION not timed (outside the SP_PO_01_15 accelerated-stage set). `total_ms` = sum of measured stage times (sequential).
 
-### Phase 5 — Level 1: UMat/OpenCL backend [TODO]
+### Phase 5 — Level 1: UMat/OpenCL backend [IN PROGRESS]
 
 **Depends on:** Phase 1
 **Implements:** [SP_PO_01_04](./pipeline_optimization.sp.md#SP_PO_01_04), [SP_PO_01_05](./pipeline_optimization.sp.md#SP_PO_01_05), [SP_PO_01_14](./pipeline_optimization.sp.md#SP_PO_01_14), [SP_PO_02_01](./pipeline_optimization.sp.md#SP_PO_02_01), [SP_PO_02_09](./pipeline_optimization.sp.md#SP_PO_02_09), [SP_PO_03_03](./pipeline_optimization.sp.md#SP_PO_03_03), [SP_PO_04_01](./pipeline_optimization.sp.md#SP_PO_04_01)
 
-- Add `GpuAccelerationConfig` + `GpuMode`/`GpuStageBackend` to `models.py`; add `gpu` field to `OptimizationConfig`.
-- `QueryGpuCapabilities` (reuse `probe_shader_runtime`); `ResolveAccelerationPlan` with backend negotiation.
-- UMat wrappers in hot path (resize, warpAffine, dft, filters) with CPU fallback.
+**Phase 5a — Foundation [DONE]:**
+- `models.py`: `GpuMode`/`GpuStageBackend` enums, `GpuAccelerationConfig`, `GpuCapabilities`; `gpu` field added to `OptimizationConfig`.
+- `acceleration.py` (new): `query_gpu_capabilities` (cv2.ocl + reuse `list_external_shader_runtimes`; cached, never raises) and `resolve_acceleration_plan` → `EffectivePlan` with AUTO→RESIDENT→UMAT→CPU negotiation, fallback, and `GPU_BACKEND_UNAVAILABLE` ([SP_PO_04_01]). CPU stages with cpu-parallelism enabled → CPU_PARALLEL+grain.
+- Tests: `tests/test_acceleration.py` (12) — negotiation matrix on synthetic caps, capability query, vram validation. Decision layer only — no hot-path change (dormant, like the Level 0.5 foundation).
+
+**Phase 5b — UMat hot-path wrappers [TODO]:**
+- Wrap UMat-amenable ops (resize, warpAffine, GaussianBlur/bilateral, dft) for stages whose `EffectivePlan` backend is UMAT, with `np.ndarray↔cv2.UMat` at stage boundaries and CPU fallback on failure. Apply numerical validation ([SP_PO_02_10]) given OpenCL FP differences.
+- Wire `resolve_acceleration_plan` into `run_pipeline`/`StreamManager` (the plan currently has no runtime consumer). Needs live verify on the OpenCL device (RTX 2080 Ti present).
+- **Carry-over (Phase 3 review):** limit `scipy.fft` workers inside the worker op, not via the main-thread `single_thread_backends` context.
 
 > **Carry-over from Phase 3 review:** when a `scipy.fft` stage (RESTORATION/MOTION) is
 > parallelized under Level 0.5, limit scipy workers *inside the worker op* via the
@@ -207,3 +213,4 @@ Note: AI_CORRECTION/PRE_CORRECTION not timed (outside the SP_PO_01_15 accelerate
 | 2026-06-01 | Initial plan — 7 phases (0 done, 1–4 Level 0.5, 5 Level 1, 6 Level 2 backlog). Tech decisions: ThreadPoolExecutor, centralized `parallel.py`, oversubscription guard via cv2.setNumThreads/scipy.set_workers. DEC_01 (threads) + DEC_02 (helper module) |
 | 2026-06-01 | Phases 1–3 implemented. Phase 3 scope refined by a code finding: RESTORATION is luma-only (CHANNEL no-op) and MOTION is grayscale → wired only ACCUMULATION fusion (TILE, bit-exact); FFT_FILTER CHANNEL moved to backlog. 108 pytest pass |
 | 2026-06-01 | Phase 4 implemented — StageBackend/StageTiming/PipelineTimingReport models + per-stage timing in run_pipeline (attached to PipelineExecutionResult.timing); accumulation tagged CPU_PARALLEL+grain when enabled. 110 pytest pass |
+| 2026-06-01 | Phase 5a (Level 1 foundation) — GpuMode/GpuStageBackend/GpuAccelerationConfig/GpuCapabilities models + `acceleration.py` (query_gpu_capabilities, resolve_acceleration_plan with negotiation/fallback). Dormant decision layer; UMat hot-path wrappers = 5b. OpenCL present on dev box (RTX 2080 Ti). 122 pytest pass |

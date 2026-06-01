@@ -94,8 +94,25 @@
 - 2026-06-01: Implemented Phases 1–2. Stopped dev server for bulk edit (3 files), restarted after. Full suite 103 passed (was 88; +15). New code dormant by default (optimization=None)
 - 2026-06-01: Phase 3 — added parallel_tile_reduce; wired accumulation fusion + pipeline passes cpu config. Finding: restoration deblur is luma-only (CHANNEL no-op), R-L loop sequential, motion grayscale → only accumulation worth parallelizing. 108 pytest pass (+5); server restarted. Bit-exact (array_equal) tiled vs serial
 
+### Subtask: Level 1 Phase 5a foundation (UMat/OpenCL decision layer)
+
+- **Author:** claude-session
+- **Status:** done
+- **Goal:** GPU config models + capabilities query + acceleration-plan resolution (no hot-path change)
+
+**Progress:**
+- [x] models.py: GpuMode/GpuStageBackend/GpuAccelerationConfig/GpuCapabilities; gpu field on OptimizationConfig
+- [x] acceleration.py: query_gpu_capabilities (cv2.ocl + shader probes, cached) + resolve_acceleration_plan (negotiation/fallback)
+- [x] tests/test_acceleration.py (12) — negotiation matrix on synthetic caps
+- [ ] Phase 5b — UMat hot-path wrappers + wire resolve into run_pipeline (separate increment, needs live verify)
+
+**Activity:**
+- 2026-06-01: Confirmed OpenCL available on dev box (NVIDIA RTX 2080 Ti, 10.8 GB) → Level 1 is live-verifiable. Split Phase 5 into 5a (foundation, this) + 5b (UMat wrappers).
+- 2026-06-01: Implemented decision layer (dormant — no runtime consumer yet, mirrors Level 0.5 foundation/wiring split). 122 pytest pass; uncommitted, pending review.
+
 ## Coordination Notes
 
+- 2026-06-01 [claude-session] — Phase 5a pre-commit review (clean-context subagent): **PASS** (no blocking, no warnings). Full negotiation matrix traced clean; enum-identity risk sidestepped via `.value` comparison; query never raises; cache+force sound; `gpu` default_factory no regression. Closed nit: added SP_PO_03_01 warning (mode==OFF + explicit per_stage/runtime_preference ignored) + 2 tests → 124 pytest. Deferred (recorded): vram auto-detect → Level 2, runtime_preference → Phase 6.
 - 2026-06-01 [claude-session] — Phase 4 pre-commit review (clean-context subagent): **PASS** (no blocking, no warnings). Verified all `_*_t0` markers defined before use, type-ignore on grain access is sound (short-circuited by `_acc_parallel`), models match SP_PO_01_10/01_11, CPU-run zero-transfer invariant holds, no regression from defaulted `timing` dataclass field. Closed one nit: added MOTION assertion to the timing test. 110 pytest pass.
 - 2026-06-01 [claude-session] — Pre-commit review (clean-context subagent): **WARNINGS, no blocking issues**. Verified bit-exact TILE reduction (2D+3D), edge-tile halo math, ex.map order-preserving merge, pydantic enum-key round-trip, cpu=None ≡ serial. One non-blocking warning: scipy half of oversubscription guard is inert for the wired (numpy) accumulation path and not reliably thread-local — cv2 half is the effective lever. Fixed docstring to state this accurately + recorded PL_PO Phase 5 carry-over (limit scipy workers inside the worker op for RESTORATION/MOTION). No code-behavior change.
 - 2026-06-01 [claude-session] — Concept-only increment: added **Incremental (dirty-region) processing** as an orthogonal axis to C_PO (DEC_02, variant A) — stream-only, local-stages-only, reuses [C_MOT] `BlockMotionDetector` mask. §3.1.7 + §1.1 axis + Scope/deps/edge/API. **Not yet propagated to SP_PO/PL_PO** (proposed; spec/plan when it moves to implementation). Concept stays `draft`.
@@ -121,6 +138,8 @@
 
 ## Shared Activity Log
 
+- 2026-06-01: PL_PO Phase 5a (Level 1 foundation) — GPU config models + acceleration.py (caps query + plan resolution); dormant decision layer. 122 pytest. Uncommitted, pending review — claude-session
+- 2026-06-01: Committed **03b7451** — PL_PO Phase 4 (timing report). Review PASS, 110 pytest. Level 0.5 complete (Phases 1–4). Remaining: Levels 1–2, Incremental SP/PL propagation — claude-session
 - 2026-06-01: PL_PO Phase 4 done (uncommitted) — timing report models + per-stage instrumentation in run_pipeline; 110 pytest. Pending pre-commit review + commit. Remaining: Levels 1–2, Incremental SP/PL propagation — claude-session
 - 2026-06-01: Committed **75660bc** — C_PO Level 0.5 (Phases 1–3) + SP_PO + PL_PO + Incremental axis. Review WARNINGS-only, 108 pytest. Remaining: PL_PO Phase 4 (timing report), Levels 1–2 — claude-session
 - 2026-06-01: Concept C_PO — added Incremental (dirty-region) axis (§3.1.7, DEC_02; reuse C_MOT block mask); concept-only, no spec/plan yet — claude-session
@@ -128,8 +147,8 @@
 - 2026-06-01: PL_PO authored + Level 0.5 Phases 1–2 implemented (models config + parallel.py + 15 tests); 103 pytest pass; server restarted — claude-session
 - 2026-06-01: Subtask "SP_PO specification (Levels 0–2)" → done; SP_PO authored (draft), docs/_index.md + concept Specification link updated — claude-session
 - 2026-06-01: Subtask "Concept sync to current state" → done (concept body now reflects landed Level 0) — claude-session
-- 2026-05-21: Task created — claude-session
-- 2026-05-21: Codebase analysis and mpv/libplacebo research completed — claude-session
+
+> Older entries (2026-05-21 task-creation + initial analysis) archived to `../session_history/session_2026-06-01.md`.
 - 2026-05-21: Concept C_PO written (draft) — claude-session
 - 2026-05-21: C_WUS updated to v1.9 — video stream mode, adaptive camera, pre-correction, AI correction, optional stages, UI layout — claude-session
 - 2026-05-21: SP_WUS updated to v1.12 — 8 new data structures, 6 new contracts, flexible pipeline stages, video stream API — claude-session

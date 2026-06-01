@@ -1328,12 +1328,55 @@ class CpuParallelismConfig(ModelBase):
         return self
 
 
+# [SP_PO_01_05] GpuMode — global GPU acceleration mode
+class GpuMode(str, Enum):
+    OFF = "OFF"  # CPU only (levels 0/0.5)
+    AUTO = "AUTO"  # best available: RESIDENT → UMAT → CPU
+    UMAT = "UMAT"  # Level 1 — OpenCV UMat/OpenCL
+    RESIDENT = "RESIDENT"  # Level 2 — GPU-resident shader pipeline
+
+
+# [SP_PO_01_05] GpuStageBackend — per-stage GPU backend override (AUTO inherits mode)
+class GpuStageBackend(str, Enum):
+    AUTO = "AUTO"
+    CPU = "CPU"
+    UMAT = "UMAT"
+    RESIDENT = "RESIDENT"
+
+
+# [SP_PO_01_04] GpuAccelerationConfig — Level 1 (UMat/OpenCL) + Level 2 (resident).
+# Default mode OFF → no stage goes to GPU (CPU/CPU-parallel only).
+class GpuAccelerationConfig(ModelBase):
+    mode: GpuMode = GpuMode.OFF
+    per_stage: dict[PipelineStage, GpuStageBackend] = Field(default_factory=dict)
+    runtime_preference: ShaderRuntimeType = ShaderRuntimeType.AUTO  # RESIDENT only
+    vram_budget_mb: int | None = None  # null → auto-detect; else ≥ 64
+    allow_fallback: bool = True
+
+    @model_validator(mode="after")
+    def validate_gpu_acceleration(self) -> "GpuAccelerationConfig":
+        if self.vram_budget_mb is not None and self.vram_budget_mb < 64:
+            raise ValueError("vram_budget_mb must be >= 64 or null")
+        return self
+
+
+# [SP_PO_01_14] GpuCapabilities — result of probing available GPU backends at init.
+class GpuCapabilities(ModelBase):
+    opencl_available: bool = False
+    compute_shaders: bool = False
+    best_runtime: ShaderRuntimeType = ShaderRuntimeType.COMPAT
+    vram_total_mb: int | None = None
+    vram_free_mb: int | None = None
+    max_texture_size: int | None = None
+    vendor: str | None = None
+    device_name: str | None = None
+
+
 # [SP_PO_01_01] OptimizationConfig — root acceleration container. None on PipelineConfig/
 # StreamConfig → all defaults (Level 0 always active as implementation; 0.5/1/2 off).
-# The `gpu` field (GpuAccelerationConfig) is added at Level 1 (PL_PO Phase 5) — no consumer
-# exists until then (minimality).
 class OptimizationConfig(ModelBase):
     cpu_parallelism: CpuParallelismConfig = Field(default_factory=CpuParallelismConfig)
+    gpu: GpuAccelerationConfig = Field(default_factory=GpuAccelerationConfig)
     numerical_validation: NumericalValidationConfig = Field(
         default_factory=NumericalValidationConfig
     )
