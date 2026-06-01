@@ -9,7 +9,7 @@ only lists what is active and what has recently completed.
 | Task | Phase | Status | Contributors | Updated |
 |------|-------|--------|--------------|---------|
 | [task_C_SND](tasks/task_C_SND.md) — Sensor Noise Detection & Removal | implement | in-progress ⏸ | claude-session, claude-fix-noise | 2026-05-23 |
-| [task_C_PO](tasks/task_C_PO.md) — Pipeline Processing Optimization | implement | in-progress | claude-session | 2026-05-22 |
+| [task_C_PO](tasks/task_C_PO.md) — Pipeline Processing Optimization | concept | in-progress | claude-session | 2026-06-01 |
 | [task_C_TAC](tasks/task_C_TAC.md) — EMA strategy doc + adaptive-threshold gate | verify | in-progress | claude-session | 2026-05-30 |
 
 > ⏸ **C_SND** is paused: all subtasks done + committed (bc8f734), but `PL_SND`
@@ -28,6 +28,8 @@ only lists what is active and what has recently completed.
 | [task_20260520_1734_external-shader-runtime](tasks/task_20260520_1734_external-shader-runtime.md) — External OpenGL GLSL shader runtime prototype | implement | 2026-05-20 | claude-session | moderngl/glcontext runtime; EGL smoke-test OK; commit 36ebb52 |
 
 ## Notes
+
+2026-06-01: Audit (scope=all) — C_TAC catalog line reconciled: PL_TAC Phase 3 is now committed (2738642) and automated verify PASSed (79/79 pytest), so the 05-30 "awaiting verify + commit of uncommitted code" wording is superseded — the only remaining gate is the manual live visual verify by the user. Rules/skills indexes ↔ disk: clean. No glossary. **Applied (user-approved):** (1) reclassified C_PO Current-Work-Item phase `implement`→`concept` + traceable ID `PL_WUS (13-21)`→`C_PO` (own GPU-offload deliverable is still concept-`draft`; no SP_PO/PL_PO exist — old label tracked C_WUS work); (2) propagated C_SND concept `draft`→`active` (validated through gate, SP+PL authored, core impl landed 2e2d384/bc8f734; remaining PL_SND phases are plan-level). C_SND task stays paused/in-progress (plan still in-progress: calibration UI wiring).
 
 2026-05-30: Audit (scope=all) — C_TAC phase reconciled to `verify` across dashboard/catalog/task (review passed; awaiting verify + commit of uncommitted PL_TAC Phase 3 code). C_SND + C_PO flags persist (unchanged — see below). Rules/skills indexes ↔ disk: clean. No glossary. Open: `task_C_MOT_stream_gate` is `done` but follow-ups W1/W3/W6 remain unimplemented in code (ref_alpha UI knob, PATCH key whitelist, dead startStream/stopStream path).
 

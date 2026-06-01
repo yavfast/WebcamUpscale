@@ -4,7 +4,7 @@
 |-------|-------|
 | **Task ID** | C_PO |
 | **Created** | 2026-05-21 |
-| **Last updated** | 2026-05-22 |
+| **Last updated** | 2026-06-01 |
 | **Status** | in-progress |
 | **Contributors** | claude-session |
 
@@ -13,8 +13,8 @@
 | Field | Value |
 |-------|-------|
 | **Document** | `docs/pipeline_optimization.concept.md` |
-| **Phase** | implement |
-| **Traceable ID** | PL_WUS (phases 13-21) |
+| **Phase** | concept |
+| **Traceable ID** | C_PO |
 
 ## Description
 
@@ -44,7 +44,7 @@
 
 ## Coordination Notes
 
-*(empty)*
+- 2026-06-01 [claude-audit] — Reconciled Current Work Item: phase `implement`→`concept`, traceable ID `PL_WUS (phases 13-21)`→`C_PO`. Evidence: C_PO's own deliverable (GPU offload) concept is still `draft` and no `SP_PO`/`PL_PO` exist on disk; the old `implement` label tracked PL_WUS phases 13-21, which are C_WUS work already shipped (5349972/ec364e8), not C_PO's. No subtask block touched.
 
 ## Blocking Issues
 

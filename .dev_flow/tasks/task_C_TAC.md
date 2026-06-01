@@ -80,7 +80,9 @@ mask-aware). Documentation-only — код і контракт не змінюю
 - [x] Review (PASS w/ warnings) + commit design unit → 5fd4867
 - [x] Implement PL_TAC Phase 3 (models/streaming/UI + 16 tests; full suite 79 passed)
 - [x] Pre-commit review (clean-context subagent) — PASS w/ warnings; W1/W2/W5 fixed (count, SOFT-ramp test, grayscale test)
-- [ ] Verify + commit approval
+- [x] Verify (automated): regression 79/79 pytest; integration covered by test_adaptive_ema.py (real RollingAccumulator+models+hot-update); live API wiring — server 200, PATCH round-trip on emaAdaptive* fields OK + persisted
+- [x] Commit — code committed 2738642 (`[PL_TAC]` Phase 3); audit/context committed 685bfd7
+- [ ] Live visual verify (manual, user): HARD/SOFT gate on a real stream — see checklist below
 
 **Activity:**
 - 2026-05-27: Review fixes — corrected test count (16, not 18), reworked SOFT-step test to land g∈(0,1) ramp (was saturating to g=1≡HARD), added grayscale-path gated test (W5). 16/16 adaptive tests green
@@ -106,6 +108,7 @@ mask-aware). Documentation-only — код і контракт не змінюю
 
 ## Shared Activity Log
 
+- 2026-05-30: Verify phase (automated) PASS — regression 79/79 pytest; integration covered by test_adaptive_ema.py; live API wiring confirmed (server up, emaAdaptive* PATCH round-trip OK, reverted to safe defaults). Code already committed 2738642 / context 685bfd7. Remaining gate: manual live visual verify of HARD/SOFT gate on a real stream (user) — claude-session
 - 2026-05-27: Implemented PL_TAC Phase 3 (adaptive-threshold EMA gate) — models.py + streaming.py + static/ + tests/test_adaptive_ema.py. Plan v1.5, Phase 3 [DONE]. 78/78 pytest. Next: pre-commit review → verify → commit approval — claude-session
 - 2026-05-27: Committed design unit (C_TAC v1.7 / SP_TAC v1.6 / SP_WUS v2.1 / PL_TAC v1.4 + C_PO fix) → commit 5fd4867. Next: implement PL_TAC Phase 3 — claude-session
 - 2026-05-27: Review (clean-context subagent) — PASS WITH WARNINGS, no blockers. Fixed W1 (SOFT thr→0 ÷0 guard: floor thr at ε, in SP_TAC+PL_TAC) and W3 (SP_WUS ema_alpha default 0.1→0.3 to match code). W4 (motion_gate drift) / W5 (cosmetic anchors) left flagged — claude-session
