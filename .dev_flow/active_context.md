@@ -22,7 +22,7 @@ only lists what is active and what has recently completed.
 
 | Task | Phase | Completed | Contributors | Result |
 |------|-------|-----------|--------------|--------|
-| [task_20260601_ui-state-restore](tasks/task_20260601_ui-state-restore.md) — Fix: UI dropdowns not restored on refresh | fix | 2026-06-01 | claude-session | `_applyFields` matched option by [value=] attr; bare `<option>` selects never matched → restore skipped. Now matches `.value` property. Verified via DOM-stub harness; 88 pytest. commit ad22f52 |
+| [task_20260601_ui-state-restore](tasks/task_20260601_ui-state-restore.md) — Fix: UI dropdowns not restored on refresh | fix | 2026-06-01 | claude-session | `_applyFields` matched option by [value=] attr; bare `<option>` selects never matched → restore skipped. Now matches `.value` property. Verified via DOM-stub harness; 88 pytest. commit 33fefa8 |
 | [task_C_DBL](tasks/task_C_DBL.md) — Adaptive auto-stop Richardson-Lucy (Khetkeeree 2020) | commit | 2026-06-01 | claude-session | Fixed-N RL → modified-Tikhonov auto-stop; rl_max_iterations+rl_alpha (breaking); C_DBL §3.1.5 + DEC_01..04; SP_DBL v1.2; 88 pytest; commit a86d115. Open: user live verify |
 | [task_20260601_deblur-tuning-perf](tasks/task_20260601_deblur-tuning-perf.md) — DeBlur param UI + stream CPU FFT opt | commit | 2026-06-01 | claude-session | UI deblur params (PSF subsection) + Level-0 cv2.dft opt (~2× deblur stage) + 422 silent-no-op fix; 84 pytest; commit 9fd508a |
 | [task_20260601_fix-stream-deblur](tasks/task_20260601_fix-stream-deblur.md) — Stream mode silently skipped DeBlur | commit | 2026-06-01 | claude-session | Stream now applies [5] DeBlur; SP_WUS v2.2 stage list; commit 9fd508a |
