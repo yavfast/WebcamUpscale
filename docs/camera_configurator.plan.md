@@ -602,33 +602,37 @@ override paths.
 
 Added `sat_peak_ratio` to `_autotune_state["scene"]` dict for monitoring.
 
-### Phase 10 — Full dynamic V4L2 control enumeration + exposure mode [TODO]
+### Phase 10 — Full dynamic V4L2 control enumeration + exposure mode [DONE 2026-06-03]
 
-**Motivation:** the UI exposes only a hardcoded 7-control subset (`CAMERA_CONTROL_MAP`), so
-documented controls (`exposure_auto`, `exposure_time_absolute`, `white_balance_temperature`,
-`power_line_frequency`, `hue`) are unreachable. Concretely, there is **no way to disable
-auto-exposure**, which silently caps FPS (Aperture-Priority extends integration to ~240 ms in
-dim light → ~12 fps instead of 30; confirmed via `v4l2-ctl`). User requirement: camera settings
-must surface **all** controls the camera reports, including an auto-exposure off switch.
+**Motivation:** the UI exposed only a hardcoded 7-control subset (`CAMERA_CONTROL_MAP`), so
+documented controls (`auto_exposure`, `exposure_time_absolute`, `white_balance_*`,
+`power_line_frequency`) were unreachable — no way to disable auto-exposure, which silently caps
+FPS (Aperture-Priority extends integration in dim light → ~8–12 fps; confirmed via `v4l2-ctl`).
 
-**Scope:**
-- [ ] Replace the hardcoded `CAMERA_CONTROL_MAP` with **dynamic enumeration** of every control
-      `v4l2-ctl --list-ctrls` reports (name, type, range/menu items, default, current, flags).
-- [ ] Carry control **type** through `CameraControlInfo` → API → UI: `int` (slider), `menu`
-      (dropdown, e.g. `exposure_auto`, `power_line_frequency`), `bool` (toggle, e.g. auto-WB).
-- [ ] Handle **inactive/disabled** flags and **auto↔manual coupling** (e.g. `exposure_time_absolute`
-      inactive while `exposure_auto ≠ Manual`) — disable/grey the dependent control in the UI.
-- [ ] `set_property` path for menu/bool controls (cv2 `CAP_PROP_*` is incomplete for these — likely
-      shell out to `v4l2-ctl --set-ctrl` for controls cv2 can't set).
-- [ ] UI: a generic control panel rendered from the capabilities list (not a fixed form).
-- [ ] Document the **FPS↔brightness trade-off** of manual exposure in the UI.
-- Cross-ref: [C_CAM_02_01] (control table incl. exposure rows), [C_PO] stream-FPS investigation.
+**Done:**
+- [x] **Dynamic enumeration** — `_query_v4l2_controls_full` parses `v4l2-ctl --list-ctrls-menus`
+      into ALL typed controls (12 vs 7 on the dev camera); pure `_parse_v4l2_ctrls_menus` is unit-tested.
+- [x] Control **type** carried through `CameraControlInfo` (`control_type`, `menu_items`, `active`)
+      → `/api/camera/capabilities` → UI: `int` slider, `menu` dropdown (auto_exposure, power_line_frequency),
+      `bool` checkbox (white_balance_automatic).
+- [x] **Inactive** flag surfaced (e.g. `exposure_time_absolute` while auto) — greyed in UI;
+      menu/bool change triggers a no-reset re-render so dependent controls flip active.
+- [x] **Set-by-name** via `CameraService.set_control` → `v4l2-ctl --set-ctrl` (reaches menu/bool/
+      unmapped controls cv2 can't); `/api/camera/configure` sets any control by name.
+- [x] Generic UI control panel rendered from capabilities (typed widgets); app.js?v=6.
+- [x] Verified live: `auto_exposure=1`+`exposure_time_absolute=300` raised camera_fps 8.3 → 17.7.
+- [ ] *(minor, deferred)* Inline UI note documenting the FPS↔brightness trade-off.
+- *Note:* `/api/camera/capabilities` reimplements enumeration inline (uses `CameraService.get_property`
+  to avoid a 2nd cv2 open) — `capture.query_camera_capabilities` was updated in parallel; the two
+  duplicate logic (tech debt — unify later).
+- Cross-ref: [C_CAM_02_01], [C_PO] stream-FPS investigation. Tests: [tests/test_camera_controls.py].
 
 ## Changelog
 
 | Date | Change |
 |------|--------|
 | 2026-06-03 | Added **Phase 10 [TODO]** — dynamic enumeration of ALL V4L2 controls (typed: int/menu/bool) + auto-exposure off switch + exposure-time control, replacing the hardcoded 7-control `CAMERA_CONTROL_MAP`. Driven by the C_PO FPS finding: auto-exposure (Aperture-Priority) caps capture to ~12 fps in dim light with no UI to disable it. Concept [C_CAM_02_01] table extended (exposure_time_absolute row) + TODO callout |
+| 2026-06-03 | **Phase 10 DONE** — `_query_v4l2_controls_full`/`_parse_v4l2_ctrls_menus` (typed int/menu/bool + menu items + inactive flag); `CameraControlInfo` += control_type/menu_items/active; `CameraService.set_control` (v4l2-ctl --set-ctrl); `/api/camera/{capabilities,configure}` enumerate/set all controls by name; typed UI widgets (app.js?v=6). 12 controls vs 7 on dev camera. Live: auto_exposure=Manual → camera_fps 8.3→17.7. 173 pytest (+6 [tests/test_camera_controls.py]). Deferred: inline FPS↔brightness UI note; unify the duplicate capabilities enumeration in api.py vs capture.py |
 | 2026-05-23 | v1.6 — Phase 9 DONE. Saturation: replaced spread-based algorithm with p50 proportional control (target≈100, deadband±8, Kp=0.10). Gamma decoupled — no longer adjusted by Auto Saturation. Histogram outlier filtering: 5-bin median on histogram before computing peak_ratio/flatness. UI: race condition fix (_autoTuneToggling flag), histogram p98 normalization with clipped-bin highlighting. Convergence: 6-11 ticks monotonic, no oscillation |
 | 2026-05-23 | v1.5 — Phases 6-8 DONE. Final algorithms: brightness priority-based (clipping→range centering, not median), contrast clipping-aware (decrease on clip, increase on margins), saturation one-sided (only increase spread), gamma conservative (step=3, max_dev=20). Replaced histogram_percentiles with hist_start/hist_end/clip_low/clip_high. Fixed _ctrl: v4l2-based support detection (cap.get()==-1 is valid for negative-range controls). Two independent auto-tune modes. UI sync restart on toggle |
 | 2026-05-23 | v1.4 — Added phases 6-8: Phase 6 saturation histogram analysis (flatness, entropy, peak_ratio, percentiles in SceneAnalysis + luma_stddev); Phase 7 coupled-pair algorithms (_compute_brightness_contrast, _compute_saturation_gamma with PID + deadband); Phase 8 updated adaptive pipeline with tracked baseline state and apply order. Replaces old _compute_adaptive_gamma and _compute_adaptive_saturation |

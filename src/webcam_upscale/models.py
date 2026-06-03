@@ -692,6 +692,10 @@ class CameraControlInfo(ModelBase):
     step: int = 1
     default_value: int
     current_value: int
+    # [C_CAM Phase 10] full V4L2 control enumeration
+    control_type: str = "int"          # "int" | "menu" | "bool"
+    menu_items: dict[int, str] | None = None   # {value: label} for menu controls
+    active: bool = True                # False → control reported inactive (e.g. exposure under auto)
 
     @model_validator(mode="after")
     def validate_control(self) -> "CameraControlInfo":
@@ -701,6 +705,8 @@ class CameraControlInfo(ModelBase):
             raise ValueError("max_value must be >= min_value")
         if self.step <= 0:
             raise ValueError("step must be > 0")
+        if self.control_type not in ("int", "menu", "bool"):
+            raise ValueError("control_type must be int | menu | bool")
         if not self.min_value <= self.default_value <= self.max_value:
             raise ValueError("default_value must be within range")
         if not self.min_value <= self.current_value <= self.max_value:

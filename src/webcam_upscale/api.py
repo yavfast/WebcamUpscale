@@ -421,7 +421,10 @@ def create_app(project_root: Path | None = None, output_root: Path | None = None
 
     @app.get("/api/camera/capabilities")
     async def camera_capabilities(camera_index: int = 0) -> dict[str, Any]:
-        from .capture import _query_v4l2_controls, _query_v4l2_framesizes, CAMERA_CONTROL_MAP, COMMON_CONTROL_RANGES
+        from .capture import (
+            _query_v4l2_controls, _query_v4l2_controls_full, _query_v4l2_framesizes,
+            CAMERA_CONTROL_MAP, COMMON_CONTROL_RANGES,
+        )
         from .models import CameraControlInfo
         loop = asyncio.get_running_loop()
 
@@ -429,27 +432,40 @@ def create_app(project_root: Path | None = None, output_root: Path | None = None
             svc = cam_pool.get(camera_index)
             w = max(int(svc.get_property(cv2.CAP_PROP_FRAME_WIDTH) or 640), 1)
             h = max(int(svc.get_property(cv2.CAP_PROP_FRAME_HEIGHT) or 480), 1)
-            v4l2 = _query_v4l2_controls(f"/dev/video{camera_index}")
             real_sizes = _query_v4l2_framesizes(f"/dev/video{camera_index}")
             resolutions = real_sizes if real_sizes else sorted({(w, h), (640, 480)})
+            # [C_CAM Phase 10] Full typed enumeration of every V4L2 control the device reports.
+            full = _query_v4l2_controls_full(f"/dev/video{camera_index}")
             controls = []
-            for name, prop_id in CAMERA_CONTROL_MAP.items():
-                if prop_id is None:
-                    continue
-                if name in v4l2:
-                    mn, mx, step, default = v4l2[name]
-                elif name in COMMON_CONTROL_RANGES:
-                    mn, mx, step = COMMON_CONTROL_RANGES[name]
-                    default = 0
-                else:
-                    continue
-                value = svc.get_property(prop_id)
-                current = int(round(value)) if value != -1 else default
-                controls.append(CameraControlInfo(
-                    name=name, min_value=mn, max_value=mx, step=step,
-                    default_value=max(mn, min(mx, default)),
-                    current_value=max(mn, min(mx, current)),
-                ).model_dump(mode="json"))
+            if full:
+                for name, c in full.items():
+                    controls.append(CameraControlInfo(
+                        name=name, min_value=c["min"], max_value=c["max"], step=c["step"],
+                        default_value=c["default"], current_value=c["value"],
+                        control_type=c["type"],
+                        menu_items=(c["menu"] or None) if c["type"] == "menu" else None,
+                        active=c["active"],
+                    ).model_dump(mode="json"))
+            else:
+                # Fallback (no v4l2-ctl): cv2 + curated CAMERA_CONTROL_MAP subset.
+                v4l2 = _query_v4l2_controls(f"/dev/video{camera_index}")
+                for name, prop_id in CAMERA_CONTROL_MAP.items():
+                    if prop_id is None:
+                        continue
+                    if name in v4l2:
+                        mn, mx, step, default = v4l2[name]
+                    elif name in COMMON_CONTROL_RANGES:
+                        mn, mx, step = COMMON_CONTROL_RANGES[name]
+                        default = 0
+                    else:
+                        continue
+                    value = svc.get_property(prop_id)
+                    current = int(round(value)) if value != -1 else default
+                    controls.append(CameraControlInfo(
+                        name=name, min_value=mn, max_value=mx, step=step,
+                        default_value=max(mn, min(mx, default)),
+                        current_value=max(mn, min(mx, current)),
+                    ).model_dump(mode="json"))
             return {
                 "camera_index": camera_index,
                 "camera_name": f"Camera {camera_index}",
@@ -461,22 +477,22 @@ def create_app(project_root: Path | None = None, output_root: Path | None = None
 
     @app.post("/api/camera/configure")
     async def camera_configure(request: CameraConfigureRequest) -> dict[str, Any]:
-        from .capture import CAMERA_CONTROL_MAP
         svc = cam_pool.get(request.camera_index)
-        applied = {}
+        applied: dict[str, Any] = {}
+        skipped: list[str] = []
         res_w = request.settings.pop("resolution_width", None)
         res_h = request.settings.pop("resolution_height", None)
         if res_w is not None and res_h is not None:
             svc.set_resolution(int(res_w), int(res_h))
             applied["resolution"] = f"{res_w}x{res_h}"
+        # [C_CAM Phase 10] Set ANY control by name (v4l2-ctl) — menu/bool/unmapped included.
         for name, value in request.settings.items():
-                prop_id = CAMERA_CONTROL_MAP.get(name)
-                if prop_id is None:
-                    continue
-                svc.set_property(prop_id, value)
-                applied[name] = value
-        _logger.info("Camera %d configured: %s", request.camera_index, applied)
-        return {"applied": applied, "skipped": [], "clamped": {}}
+            if svc.set_control(name, int(value)):
+                applied[name] = int(value)
+            else:
+                skipped.append(name)
+        _logger.info("Camera %d configured: %s (skipped: %s)", request.camera_index, applied, skipped)
+        return {"applied": applied, "skipped": skipped, "clamped": {}}
 
     # --- Auto-tune: delegated to CameraService capture loop ---
 

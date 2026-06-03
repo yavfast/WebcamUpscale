@@ -35,37 +35,88 @@ COMMON_CONTROL_RANGES = {
 }
 
 
-def _query_v4l2_controls(device_path: str) -> dict[str, tuple[int, int, int, int]]:
-    """Query real V4L2 control ranges via v4l2-ctl. Returns {name: (min, max, step, default)}."""
+def _query_v4l2_controls_full(device_path: str) -> dict[str, dict]:
+    """[C_CAM Phase 10] Parse `v4l2-ctl --list-ctrls-menus` into ALL typed controls.
+
+    Returns {name: {type, min, max, step, default, value, active, menu}} where
+    type ∈ {int, menu, bool}, active=False if the control is reported `flags=inactive`,
+    and menu = {value: label} for menu controls. button/string/int64 controls are skipped
+    (no slider/menu UI). This is the full enumeration the UI renders from.
+    """
     import subprocess
-    result: dict[str, tuple[int, int, int, int]] = {}
     try:
         out = subprocess.run(
-            ["v4l2-ctl", "-d", device_path, "--list-ctrls"],
+            ["v4l2-ctl", "-d", device_path, "--list-ctrls-menus"],
             capture_output=True, text=True, timeout=3,
         )
-        for line in out.stdout.splitlines():
-            line = line.strip()
-            if not line or ":" not in line:
-                continue
-            raw_name = line.split("(")[0].strip().lower()
-            name_part = raw_name.split()[0] if raw_name else ""
-            attrs: dict[str, int] = {}
-            for token in line.split(":")[1].split():
-                if "=" in token:
-                    k, v = token.split("=", 1)
-                    try:
-                        attrs[k] = int(v)
-                    except ValueError:
-                        pass
-            if "min" in attrs and "max" in attrs:
-                result[name_part] = (
-                    attrs["min"], attrs["max"],
-                    attrs.get("step", 1), attrs.get("default", attrs["min"]),
-                )
     except (FileNotFoundError, subprocess.TimeoutExpired, OSError):
-        pass
+        return {}
+    return _parse_v4l2_ctrls_menus(out.stdout)
+
+
+def _parse_v4l2_ctrls_menus(stdout: str) -> dict[str, dict]:
+    """Pure parser for `v4l2-ctl --list-ctrls-menus` output (testable without a device)."""
+    import re
+    result: dict[str, dict] = {}
+    current: str | None = None
+    for raw in stdout.splitlines():
+        if not raw.strip():
+            continue
+        # Menu item line: leading whitespace then "<int>: <label>"
+        item = re.match(r"\s+(\d+):\s+(.+)$", raw)
+        if item and current is not None and result.get(current, {}).get("type") == "menu":
+            result[current]["menu"][int(item.group(1))] = item.group(2).strip()
+            continue
+        line = raw.strip()
+        type_m = re.search(r"\((int|bool|menu|intmenu|button|string|integer64)\)", line)
+        if type_m is None or ":" not in line:
+            continue
+        ctype_raw = type_m.group(1)
+        if ctype_raw in ("button", "string", "integer64"):
+            continue  # not renderable as slider/menu/checkbox
+        ctype = "menu" if ctype_raw in ("menu", "intmenu") else ("bool" if ctype_raw == "bool" else "int")
+        name = line.split("(")[0].split()[0].strip().lower()
+        attrs: dict[str, int] = {}
+        active = True
+        for tok in line.split(":", 1)[1].split():
+            if "=" not in tok:
+                continue
+            k, v = tok.split("=", 1)
+            if k == "flags":
+                if "inactive" in v or "disabled" in v:
+                    active = False
+                continue
+            try:
+                attrs[k] = int(v)
+            except ValueError:
+                pass
+        # A real control line always carries min/max (bool may omit them → 0..1).
+        # Guard against a stray non-control line that happens to contain "(int)" and ":".
+        if ctype != "bool" and "min" not in attrs and "max" not in attrs:
+            continue
+        minimum = attrs.get("min", 0)
+        maximum = attrs.get("max", 1 if ctype == "bool" else minimum)
+        if maximum < minimum:
+            continue
+        default = attrs.get("default", minimum)
+        value = attrs.get("value", default)
+        result[name] = {
+            "type": ctype,
+            "min": minimum, "max": maximum, "step": attrs.get("step", 1),
+            "default": min(max(default, minimum), maximum),
+            "value": min(max(value, minimum), maximum),
+            "active": active, "menu": {},
+        }
+        current = name
     return result
+
+
+def _query_v4l2_controls(device_path: str) -> dict[str, tuple[int, int, int, int]]:
+    """Compat shim: {name: (min, max, step, default)} for the curated auto-tune path."""
+    return {
+        name: (c["min"], c["max"], c["step"], c["default"])
+        for name, c in _query_v4l2_controls_full(device_path).items()
+    }
 
 
 def _query_v4l2_framesizes(device_path: str) -> list[tuple[int, int]]:
@@ -104,6 +155,12 @@ def _open_capture(source: int | str, timeout_sec: float | None = None) -> cv2.Vi
 
 
 def query_camera_capabilities(camera_index: int) -> CameraCapabilities:
+    # [C_CAM Phase 10] Enumerate ALL controls the device reports (typed: int/menu/bool),
+    # not just the curated cv2-mapped subset. Done BEFORE opening cv2: a held cv2 handle
+    # can make `v4l2-ctl --list-ctrls-menus` return nothing (device busy) → we'd silently
+    # fall back to the 7-control subset. v4l2 `value=` is authoritative (no cv2.get needed).
+    full = _query_v4l2_controls_full(f"/dev/video{camera_index}")
+
     cap = _open_capture(camera_index)
     if not cap.isOpened():
         raise WebcamUpscaleError("CAMERA_NOT_FOUND", f"Camera {camera_index} not found")
@@ -112,35 +169,39 @@ def query_camera_capabilities(camera_index: int) -> CameraCapabilities:
     current_height = max(int(cap.get(getattr(cv2, "CAP_PROP_FRAME_HEIGHT", 0)) or 480), 1)
     resolutions = sorted({(current_width, current_height), *COMMON_RESOLUTIONS})
 
-    v4l2_ranges = _query_v4l2_controls(f"/dev/video{camera_index}")
-
+    # Fall back to the cv2 + CAMERA_CONTROL_MAP path only when v4l2-ctl is unavailable.
     controls: list[CameraControlInfo] = []
-    for name, prop_id in CAMERA_CONTROL_MAP.items():
-        if prop_id is None:
-            continue
-        value = cap.get(prop_id)
-        if value == -1:
-            continue
-        current = int(round(value))
-
-        if name in v4l2_ranges:
-            minimum, maximum, step, default = v4l2_ranges[name]
-        elif name in COMMON_CONTROL_RANGES:
-            minimum, maximum, step = COMMON_CONTROL_RANGES[name]
-            default = current
-        else:
-            continue
-
-        controls.append(
-            CameraControlInfo(
-                name=name,
-                min_value=minimum,
-                max_value=maximum,
-                step=step,
-                default_value=max(minimum, min(maximum, default)),
-                current_value=max(minimum, min(maximum, current)),
+    if full:
+        for name, c in full.items():
+            controls.append(
+                CameraControlInfo(
+                    name=name,
+                    min_value=c["min"], max_value=c["max"], step=c["step"],
+                    default_value=c["default"], current_value=c["value"],
+                    control_type=c["type"],
+                    menu_items=(c["menu"] or None) if c["type"] == "menu" else None,
+                    active=c["active"],
+                )
             )
-        )
+    else:
+        for name, prop_id in CAMERA_CONTROL_MAP.items():
+            if prop_id is None:
+                continue
+            value = cap.get(prop_id)
+            if value == -1:
+                continue
+            current = int(round(value))
+            if name in COMMON_CONTROL_RANGES:
+                minimum, maximum, step = COMMON_CONTROL_RANGES[name]
+            else:
+                continue
+            controls.append(
+                CameraControlInfo(
+                    name=name, min_value=minimum, max_value=maximum, step=step,
+                    default_value=max(minimum, min(maximum, current)),
+                    current_value=max(minimum, min(maximum, current)),
+                )
+            )
 
     cap.release()
     return CameraCapabilities(

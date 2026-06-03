@@ -286,6 +286,26 @@ class CameraService:
         self._cmd_queue.put((prop_id, value))
         return True
 
+    def set_control(self, name: str, value: int) -> bool:
+        """[C_CAM Phase 10] Set ANY V4L2 control by name via `v4l2-ctl --set-ctrl`.
+
+        Works for menu/bool/unmapped controls (auto_exposure, exposure_time_absolute,
+        power_line_frequency, white_balance_*) that cv2's CAP_PROP_* cannot reach. Runs as
+        a subprocess against the device node — it does NOT touch the cv2.VideoCapture object,
+        so it is safe to call concurrently with the capture loop (UVC controls are settable
+        on the streaming device). Returns False if v4l2-ctl is unavailable or errors.
+        """
+        import subprocess
+        try:
+            r = subprocess.run(
+                ["v4l2-ctl", "-d", f"/dev/video{self.camera_index}",
+                 "--set-ctrl", f"{name}={int(value)}"],
+                capture_output=True, text=True, timeout=3,
+            )
+            return r.returncode == 0
+        except (FileNotFoundError, subprocess.TimeoutExpired, OSError):
+            return False
+
     def set_resolution(self, width: int, height: int) -> None:
         """Restart capture loop with new resolution."""
         self._requested_width = width

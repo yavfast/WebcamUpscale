@@ -291,6 +291,7 @@ sourceType.addEventListener('change', async () => {
 
 let _cameraControls = [];
 let _applyDebounce = null;
+let _modeRefresh = null;  // [C_CAM Phase 10] debounced re-render after a menu/bool control change
 let _syncInterval = null;
 let _syncPaused = false;
 let _autoTuneToggling = false;
@@ -330,7 +331,7 @@ async function applySingleSetting(name, value) {
   }
 }
 
-async function loadCameraCapabilities() {
+async function loadCameraCapabilities(resetToDefaults = true) {
   const container = $('cameraControls');
   if (sourceType.value !== 'CAMERA') {
     container.innerHTML = '<span class="muted">Camera controls available only for local cameras</span>';
@@ -369,42 +370,62 @@ async function loadCameraCapabilities() {
     }
     container.innerHTML = '';
     const resetSettings = {};
+    // After a menu/bool change, dependent controls flip active (e.g. exposure_time_absolute
+    // becomes active when auto_exposure→Manual) → re-render WITHOUT re-resetting sliders.
+    const refreshAfterMode = () => { clearTimeout(_modeRefresh); _modeRefresh = setTimeout(() => loadCameraCapabilities(false), 250); };
     caps.controls.forEach((ctrl) => {
+      const type = ctrl.control_type || 'int';
       const row = document.createElement('div');
       row.className = 'range-row';
       const lbl = document.createElement('span');
-      lbl.textContent = ctrl.name;
-      const range = document.createElement('input');
-      range.type = 'range';
-      range.min = ctrl.min_value;
-      range.max = ctrl.max_value;
-      range.step = ctrl.step;
-      range.value = ctrl.current_value;
-      range.dataset.controlName = ctrl.name;
-      range.dataset.defaultValue = ctrl.default_value;
-      const val = document.createElement('span');
-      val.className = 'range-val';
-      val.textContent = ctrl.current_value;
-      range.addEventListener('input', () => {
-        val.textContent = range.value;
-        _syncPaused = true;
-        clearTimeout(_applyDebounce);
-        _applyDebounce = setTimeout(() => {
-          applySingleSetting(ctrl.name, Number(range.value));
-          _syncPaused = false;
-        }, 150);
-      });
-      row.append(lbl, range, val);
+      lbl.textContent = ctrl.active ? ctrl.name : `${ctrl.name} (inactive)`;
+      let input, valEl = null;
+      if (type === 'menu' && ctrl.menu_items) {
+        input = document.createElement('select');
+        Object.entries(ctrl.menu_items).forEach(([v, label]) => {
+          const o = document.createElement('option');
+          o.value = v; o.textContent = label; input.appendChild(o);
+        });
+        input.value = String(ctrl.current_value);
+        input.addEventListener('change', () => { applySingleSetting(ctrl.name, Number(input.value)); refreshAfterMode(); });
+      } else if (type === 'bool') {
+        input = document.createElement('input');
+        input.type = 'checkbox';
+        input.checked = !!ctrl.current_value;
+        input.addEventListener('change', () => { applySingleSetting(ctrl.name, input.checked ? 1 : 0); refreshAfterMode(); });
+      } else {
+        input = document.createElement('input');
+        input.type = 'range';
+        input.min = ctrl.min_value; input.max = ctrl.max_value; input.step = ctrl.step; input.value = ctrl.current_value;
+        valEl = document.createElement('span');
+        valEl.className = 'range-val';
+        valEl.textContent = ctrl.current_value;
+        input.addEventListener('input', () => {
+          valEl.textContent = input.value;
+          _syncPaused = true;
+          clearTimeout(_applyDebounce);
+          _applyDebounce = setTimeout(() => { applySingleSetting(ctrl.name, Number(input.value)); _syncPaused = false; }, 150);
+        });
+        resetSettings[ctrl.name] = ctrl.default_value;  // only int image controls auto-reset
+      }
+      input.dataset.controlName = ctrl.name;
+      input.dataset.controlType = type;
+      if (ctrl.default_value !== undefined) input.dataset.defaultValue = ctrl.default_value;
+      if (!ctrl.active) { input.disabled = true; row.classList.add('control-inactive'); }
+      row.append(lbl, input);
+      if (valEl) row.append(valEl);
       container.appendChild(row);
-      resetSettings[ctrl.name] = ctrl.default_value;
     });
-    // Auto-reset to defaults on camera connect
-    try {
-      await fetchJson('/api/camera/configure', {
-        method: 'POST',
-        body: JSON.stringify({ camera_index: idx, settings: resetSettings }),
-      });
-    } catch (_) { /* ignore — server already logged */ }
+    // Auto-reset only the int image controls to defaults on initial camera connect
+    // (NOT on mode-change re-render, and NOT exposure/WB mode — preserve the user's choice).
+    if (resetToDefaults) {
+      try {
+        await fetchJson('/api/camera/configure', {
+          method: 'POST',
+          body: JSON.stringify({ camera_index: idx, settings: resetSettings }),
+        });
+      } catch (_) { /* ignore — server already logged */ }
+    }
     _startControlSync(idx);
   } catch (e) {
     container.innerHTML = `<span class="muted">Camera unavailable — ${escapeHtml(e.message)}</span>`;
@@ -426,12 +447,17 @@ function _stopControlSync() {
 
 function _updateSlidersFromControls(controls) {
   controls.forEach((ctrl) => {
-    const slider = $('cameraControls')?.querySelector(`input[data-control-name="${ctrl.name}"]`);
-    if (!slider || document.activeElement === slider) return;
+    const el = $('cameraControls')?.querySelector(`[data-control-name="${ctrl.name}"]`);
+    if (!el || document.activeElement === el) return;
     const val = ctrl.current_value ?? ctrl.value;
-    if (Number(slider.value) !== val) {
-      slider.value = val;
-      slider.nextElementSibling.textContent = val;
+    const type = el.dataset.controlType || 'int';
+    if (type === 'bool') {
+      el.checked = !!val;
+    } else if (type === 'menu') {
+      if (String(el.value) !== String(val)) el.value = String(val);
+    } else if (Number(el.value) !== val) {
+      el.value = val;
+      if (el.nextElementSibling) el.nextElementSibling.textContent = val;
     }
   });
 }
