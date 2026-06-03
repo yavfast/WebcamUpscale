@@ -217,6 +217,7 @@
 
 ## Shared Activity Log
 
+- 2026-06-03: **Committed ad4672f** — [C_CAM] Phase 10 (full V4L2 control enumeration + auto-exposure). Review PASS, 173 pytest, live FPS 8.3→17.7 — claude-session
 - 2026-06-03: **C_CAM Phase 10 implemented** (the TODO filed earlier) — full typed V4L2 control enumeration (`_query_v4l2_controls_full`/`_parse_v4l2_ctrls_menus`, 12 vs 7 controls), `CameraControlInfo` +control_type/menu_items/active, `CameraService.set_control` (v4l2-ctl --set-ctrl), api capabilities/configure by-name, typed UI (app.js?v=6). **Live: auto_exposure=Manual → camera_fps 8.3→17.7** (solves the FPS finding). 173 pytest (+6), review PASS. Docs: PL_CAM Phase 10 DONE + C_CAM §2.1. Uncommitted — awaiting commit — claude-session
 - 2026-06-03: **Committed c627542** — Phase 5b UMat + C_SND MAD fix + C_PCR pre-correction perf + UI FPS badge + C_CAM TODO (one combined commit; tree entangled Phase 5b with session work in shared files). 167 pytest, all reviewed. Open: DEC_03 (pipeline granularity) → Increment 2 — claude-session
 - 2026-06-03: Camera FPS investigation (ask) → root cause = auto-exposure (Aperture-Priority, ~240ms integration in dim light caps capture ~12fps, not 30; v4l2-confirmed). Filed **TODO in C_CAM** (concept §2.1 callout + PL_CAM Phase 10): dynamic enumeration of ALL V4L2 controls (typed int/menu/bool) + auto-exposure off switch + exposure-time control, replacing hardcoded 7-control CAMERA_CONTROL_MAP. Docs-only — claude-session
