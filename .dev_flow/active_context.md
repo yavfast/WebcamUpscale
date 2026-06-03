@@ -9,7 +9,7 @@ only lists what is active and what has recently completed.
 | Task | Phase | Status | Contributors | Updated |
 |------|-------|--------|--------------|---------|
 | [task_C_SND](tasks/task_C_SND.md) — Sensor Noise Detection & Removal | implement | in-progress ⏸ | claude-session, claude-fix-noise | 2026-05-23 |
-| [task_C_PO](tasks/task_C_PO.md) — Pipeline Processing Optimization | implement | in-progress | claude-session | 2026-06-01 |
+| [task_C_PO](tasks/task_C_PO.md) — Pipeline Processing Optimization | verify | in-progress | claude-session | 2026-06-03 |
 | [task_C_TAC](tasks/task_C_TAC.md) — EMA strategy doc + adaptive-threshold gate | verify | in-progress | claude-session | 2026-05-30 |
 
 > ⏸ **C_SND** is paused: all subtasks done + committed (bc8f734), but `PL_SND`

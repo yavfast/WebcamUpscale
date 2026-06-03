@@ -33,6 +33,7 @@ from .models import (
     NoiseDetectionResult,
     TemporalNoiseProfile,
 )
+from .parallel import parallel_channels, resolve_workers
 from .utils import to_float32, utc_now_iso
 
 logger = logging.getLogger(__name__)
@@ -216,6 +217,10 @@ def detect_and_correct_noise(
     """
     start = time.perf_counter()
     h, w, c = image.shape
+    # [SP_PO_02_03] The MAD detector (2 median filters/channel) and debanding (2 full
+    # medians/channel) are independent per RGB channel → run them concurrently (bit-exact,
+    # ~3× on the heavy stages). Skip the pool overhead on small frames.
+    workers = resolve_workers(None) if (h * w) >= 100_000 else 1
     result = image.astype(np.float32, copy=True)
     dark_frame_applied = False
     flat_field_applied = False
@@ -253,13 +258,22 @@ def detect_and_correct_noise(
         dark_level = float(config.dark_level)
         min_mad = float(config.min_mad)
 
+        # [C_SND_DEC_01] The scale (MAD) is estimated in FLOAT, not uint8. The old
+        # `medianBlur(mad_u8)` quantised small abs-deviations to ~0 → they hit the
+        # min_mad floor → almost every pixel read as a huge deviation (measured:
+        # 12.5% of a *clean* frame flagged, precision 0.01). A separable float box
+        # mean-absolute-deviation (cv2.blur) avoids the quantisation, is cheaper than
+        # a second median, and approximates MAD via meanAD×0.845 (for Gaussian noise
+        # MAD=0.6745σ, meanAD=0.7979σ → MAD≈0.845·meanAD), so hot/dead_threshold keep
+        # their "number of MADs" meaning. local_med stays a uint8 median — it is the
+        # baseline + the defect replacement value, where ±1/255 quantisation is
+        # harmless. See benchmark tests/benchmark_mad_alternatives.py.
+        MEANAD_TO_MAD = 0.845
         for ch in range(c):
             channel = np.clip(result[:, :, ch], 0.0, 1.0)
-            local_med = cv2.medianBlur(channel, ksize)
+            local_med = cv2.medianBlur((channel * 255.0).astype(np.uint8), ksize).astype(np.float32) / 255.0
             abs_dev = np.abs(channel - local_med)
-            # MAD ≈ local median of absolute deviation from local median
-            local_mad = cv2.medianBlur(abs_dev, ksize)
-            local_mad = np.maximum(local_mad, min_mad)
+            local_mad = np.maximum(cv2.blur(abs_dev, (ksize, ksize)) * MEANAD_TO_MAD, min_mad)
             deviation = abs_dev / local_mad
 
             hot_mask = (deviation > hot_k) & (channel > local_med)
@@ -282,14 +296,18 @@ def detect_and_correct_noise(
     #     Critical for closed-lens / low-light: CMOS sensors always exhibit
     #     row or column FPN that single-pixel median cannot remove.
     if config.banding_correction:
-        row_mags: list[float] = []
-        col_mags: list[float] = []
-        for ch in range(c):
-            corrected, rmag, cmag = _debande_channel(
+        def _deband(ch: int):
+            return _debande_channel(
                 result[:, :, ch],
                 config.min_banding_threshold,
                 config.max_banding_correction,
             )
+
+        row_mags: list[float] = []
+        col_mags: list[float] = []
+        # guard=False: debanding is pure np.median (GIL-releasing, no internal threads),
+        # so channel-splitting without pinning cv2 gives ~3× (measured 31→11 ms).
+        for ch, (corrected, rmag, cmag) in enumerate(parallel_channels(_deband, c, workers=workers, guard=False)):
             result[:, :, ch] = corrected
             row_mags.append(rmag)
             col_mags.append(cmag)

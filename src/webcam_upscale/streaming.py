@@ -8,11 +8,16 @@ import threading
 import time
 import uuid
 from collections import deque
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 
 import cv2
 import numpy as np
 
+from .acceleration import (
+    clamp_plan_to_implemented,
+    query_gpu_capabilities,
+    resolve_acceleration_plan,
+)
 from .exceptions import WebcamUpscaleError
 from .fft_filter import apply_fft_filter
 from .models import (
@@ -22,14 +27,17 @@ from .models import (
     Frame,
     FrameSourceType,
     PipelineConfig,
+    PipelineStage,
     PipelineStageFlags,
     PSFEstimationMethod,
+    StageBackend,
     StreamAccumulationStrategy,
     StreamConfig,
     resolve_mode_to_stages,
 )
 from .pre_correction import pre_correct_image
 from .restoration import estimate_psf, restore_image
+from .umat_ops import StageOps, run_with_cpu_fallback
 
 TYPE_CHECKING = False
 if TYPE_CHECKING:
@@ -51,6 +59,9 @@ class StreamStats:
     noise_defects_found: int = 0
     noise_defects_corrected: int = 0
     dark_frame_applied: bool = False
+    # [SP_PO_01_10] EMA-smoothed per-stage profiling: name → {ms, backend, transfer_ms}.
+    # Updated each frame in _processing_loop; surfaced via /api/stream/stats.
+    stage_timings: dict[str, dict] = field(default_factory=dict)
 
 
 class RollingAccumulator:
@@ -533,6 +544,20 @@ class _StreamContext:
         self.stages = config.stages if config.stages is not None else (resolve_mode_to_stages(config.mode) if config.mode else PipelineStageFlags())
         self._dark_frame_dirty = True
 
+    # [SP_PO_01_10] EMA-smoothed per-stage profiling so the live display is stable
+    # (raw per-frame timings jitter). α=0.25 → ~last-4-frame weighting.
+    def _record_stage_timing(self, name: str, ms: float, backend: str, transfer_ms: float = 0.0) -> None:
+        prev = self.stats.stage_timings.get(name)
+        if prev is None:
+            self.stats.stage_timings[name] = {"ms": ms, "backend": backend, "transfer_ms": transfer_ms}
+        else:
+            a = 0.25
+            self.stats.stage_timings[name] = {
+                "ms": (1.0 - a) * float(prev["ms"]) + a * ms,
+                "backend": backend,
+                "transfer_ms": (1.0 - a) * float(prev.get("transfer_ms", 0.0)) + a * transfer_ms,
+            }
+
     def stop(self) -> None:
         self._stop_event.set()
         self.running = False
@@ -671,12 +696,38 @@ class _StreamContext:
             stages = self.stages
             config = self.config
 
+            # [SP_PO_02_01] Resolve the GPU acceleration plan from the (hot-updatable)
+            # config each frame — query is cached, resolve is a tiny dict build. None →
+            # all-CPU (pre-C_PO stream behavior). Level 1 (UMat) covers DeBlur + Upscale;
+            # rolling accumulation (EMA, chroma-aware) stays on CPU.
+            opt = config.optimization
+            if opt is not None:
+                _caps = query_gpu_capabilities()
+                _plan = clamp_plan_to_implemented(resolve_acceleration_plan(opt, _caps), _caps)
+            else:
+                _plan = None
+
+            # Returns (result, backend_label, transfer_ms) — backend reflects what
+            # actually ran (a UMAT-planned stage that did no device op reports CPU).
+            def _dispatch(stage, run):
+                backend = (
+                    _plan.per_stage_backend.get(stage, StageBackend.CPU)
+                    if _plan is not None else StageBackend.CPU
+                )
+                if backend is StageBackend.UMAT:
+                    res, ops = run_with_cpu_fallback(StageBackend.UMAT, run)
+                    if ops.upload_count > 0:
+                        return res, ops.effective_backend.value, ops.transfer_ms
+                    return res, StageBackend.CPU.value, 0.0
+                return run(StageOps()), StageBackend.CPU.value, 0.0
+
             try:
                 current = to_float32(frame.pixels)
 
                 # Pre-correction (defect removal + WB/gamma/levels)
                 if (stages.pre_correction and config.pre_correction is not None
                         and config.pre_correction.enabled):
+                    _t0 = time.perf_counter()
                     pc = pre_correct_image(
                         current, config.pre_correction,
                         dark_frame, defect_mask, flat_field,
@@ -686,9 +737,11 @@ class _StreamContext:
                         self.stats.noise_defects_found = pc.noise_result.defects_found
                         self.stats.noise_defects_corrected = pc.noise_result.defects_corrected
                         self.stats.dark_frame_applied = pc.noise_result.dark_frame_applied
+                    self._record_stage_timing("pre_correction", (time.perf_counter() - _t0) * 1000.0, "CPU")
 
                 # Rolling accumulation
                 if stages.accumulation:
+                    _t0 = time.perf_counter()
                     sc = config.stream or self.stream_config
                     accumulator._alpha = sc.ema_alpha
                     accumulator._strategy = sc.accumulation_strategy
@@ -708,11 +761,13 @@ class _StreamContext:
                     # if BlockMotionConfig differs from the previously applied one).
                     accumulator.apply_block_motion(sc.block_motion)
                     current = accumulator.update(current)
+                    self._record_stage_timing("accumulation", (time.perf_counter() - _t0) * 1000.0, "CPU")
 
                 # [5] DeBlur — mirror of pipeline.run_pipeline batch stage so the
                 # stream honours the UI deblur toggle (was silently skipped).
                 if (stages.deblur and config.restoration is not None
                         and config.restoration.enabled):
+                    _t0 = time.perf_counter()
                     psf = None
                     if config.restoration.deblur_method in {
                         DeblurMethod.WIENER, DeblurMethod.RICHARDSON_LUCY,
@@ -726,18 +781,30 @@ class _StreamContext:
                             config.restoration.psf_sigma,
                             config.restoration.psf_radius,
                         )
-                    current = restore_image(current, config.restoration, psf).image
+                    restoration_config = config.restoration
+                    current, _bk, _xfer = _dispatch(
+                        PipelineStage.RESTORATION,
+                        lambda ops: restore_image(current, restoration_config, psf, ops=ops).image,
+                    )
+                    self._record_stage_timing("deblur", (time.perf_counter() - _t0) * 1000.0, _bk, _xfer)
 
                 # Upscale
                 if stages.upscale and config.upscale is not None:
-                    ur = upscale_image(current, config.upscale)
-                    current = ur.image
+                    _t0 = time.perf_counter()
+                    upscale_config = config.upscale
+                    current, _bk, _xfer = _dispatch(
+                        PipelineStage.UPSCALE,
+                        lambda ops: upscale_image(current, upscale_config, ops=ops).image,
+                    )
+                    self._record_stage_timing("upscale", (time.perf_counter() - _t0) * 1000.0, _bk, _xfer)
 
                 # FFT filter
                 if (stages.fft_filter and config.fft_filter is not None
                         and config.fft_filter.enabled):
+                    _t0 = time.perf_counter()
                     ff = apply_fft_filter(current, config.fft_filter)
                     current = ff.image
+                    self._record_stage_timing("fft_filter", (time.perf_counter() - _t0) * 1000.0, "CPU")
 
                 now = time.monotonic()
                 self._fps_times.append(now)

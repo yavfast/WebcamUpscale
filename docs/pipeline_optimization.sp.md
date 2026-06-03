@@ -637,7 +637,7 @@ Rule: одночасний паралелізм лише на одному рі�
 
 | Invariant | Verification method |
 |-----------|-------------------|
-| **Числова еквівалентність** GPU/0.5 vs CPU | max abs diff ≤ 1e-4 (float32) / ≤ 1 LSB (uint8) на тестовому зображенні |
+| **Числова еквівалентність** GPU/0.5 vs CPU | max abs diff ≤ 1e-4 (float32) / ≤ 1 LSB (uint8) на тестовому зображенні. **Виняток:** UMat FFT-шляхи (`cv2.dft`/Wiener на OpenCL) використовують послаблений поріг ≤ 1e-3 — крос-вендорний OpenCL FFT не дає 1e-4 (PL_PO Phase 5b) |
 | Level-0 ≡ референс numpy.fft | порівняти `_wiener_deblur`/`_richardson_lucy` з numpy-еталоном (≤1e-4) |
 | Прозорість результату | `ExecuteAccelerated` вихід = `run_pipeline` без `optimization` (допуск) |
 | TILE seam-free | різниця тайленого vs нетайленого = 0 у внутрішніх пікселях, ≤ допуск на межах |

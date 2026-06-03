@@ -36,6 +36,7 @@
 | **Accumulation (subpixel align)** | warpAffine + Lanczos4 per frame | O(N × output_pixels) | CPU, cv2.warpAffine/resize — pending L1/L2 |
 | **Accumulation (max-of-min fusion)** | Попарні мінімуми O(n²) | O(n² × pixels) | CPU, numpy loops — pending L1/L2 |
 | **Motion (phase correlation)** | FFT cross-correlation | O(W×H×log(W×H)) | CPU, cv2.phaseCorrelate — pending L1/L2 |
+| **Pre-correction (MAD hot/dead)** | `cv2.medianBlur` + `cv2.blur` (scale) | O(W×H)/канал | ✅ алгоритм оптимізовано ([C_SND_DEC_01](./sensor_noise_detection.concept.md#C_SND_DEC_01)): float box mean-AD замість 2-ї uint8-медіани — over-flag 14.4%→0.18%, трохи швидше. Наступний важіль для стріму: throttle детекції раз на N кадрів (статичні дефекти) |
 | **Shader runtime** | Bilateral filter, YCrCb conversion | O(pixels × filter²) | CPU fallback, cv2 — pending L2 |
 
 **Ключове спостереження:** найважчі операції — FFT, згортки, афінні
@@ -549,6 +550,48 @@ numpy/cv2/scipy виконують важку роботу в C та **відп�
 Найбільший виграш: дорогі локальні стадії на сцені, де змінюється 5–20% кадру
 (типова статична вебкам-сцена) → перерахунок лише ~20% блоків.
 
+**3.1.8. Stream stage-pipelining (стрім-вісь)**  {#C_PO_03_01_08}
+
+Ортогонально до §3.1.6 (паралелізм *усередині* стадії) та §3.1.7 (*уникнення* роботи):
+ця вісь **перекриває стадії між кадрами**. Зараз `StreamManager._processing_loop`
+виконує всі стадії **серійно в одному потоці** → пропускна = `1/Σ(латентності стадій)`,
+зайнято лише одне ядро. Вимір (640×480→1280×960, pre+deblur+upscale): ланцюг ≈119 мс →
+~8 fps, одне ядро ~100%, решта простоюють — «idle» це ілюзія одного ядра.
+
+Механізм — кожна стадія (або збалансована група) у власному потоці; між ними **обмежені
+впорядковані черги**; кадр тече крізь конвеєр:
+
+```
+capture ─▶[q]─▶ stageA(thread) ─▶[q]─▶ stageB(thread) ─▶[q]─▶ … ─▶ encode/output
+            (кадр N+2 в A,  кадр N+1 в B,  кадр N в C — одночасно)
+```
+
+Пропускна → `1/max(латентність стадії)` замість суми. Працює з тієї ж причини, що й
+§3.1.6: cv2/numpy/scipy відпускають GIL, тож потоки стадій реально перекриваються на
+різних ядрах. Приклад: серійні 119 мс (pre 38 + deblur 42 + upscale 21 + accum 8 + …) →
+конвеєр ≈ max(42) → **~24 fps**. **Стеля конвеєра = найповільніша стадія** → має сенс у
+парі з її оптимізацією (тому MAD-фікс зроблено першим).
+
+**Обмеження та інваріанти:**
+- **Впорядкований потік.** Кадри проходять кожну стадію в порядку. **Stateful-стадія
+  (rolling accumulation / EMA — кадр N залежить від N−1)** лишається **однією
+  стадією в одному потоці**, що отримує кадри по порядку — її стан не дублюється.
+- **Back-pressure.** Обмежені черги між стадіями + drop-oldest на переповненні
+  (дзеркало існуючої `input_queue` capture→processing), щоб повільна стадія не роздувала
+  пам'ять і латентність.
+- **Throughput↑, але latency↑.** Кадр тепер проходить N стадій через черги послідовно →
+  наскрізна затримка зростає (для live-прев'ю це видно). Класичний компроміс конвеєра.
+- **Пам'ять:** до N проміжних кадрів «у польоті» (1080p×float32 ≈ 25 МБ кожен).
+- **Hot config-update атомарно.** Зміна конфіга має застосовуватись узгоджено по всіх
+  стадіях (інакше кадр обробляється напів-старим-напів-новим конфігом).
+- **Warmup/resize:** очищення черг і стану при рестарті/зміні розміру.
+
+Залишається **вибірковою**: для дешевого ланцюга (capture-bound, як поточний 640×480
+pre+accum ~48 мс < бюджет камери) конвеєр не потрібен; вмикається коли обчислення —
+вузьке місце (важкі конфіги deblur+upscale). Однопотоковий шлях лишається fallback.
+
+Розвилки гранулярності / латентності — [DEC_03](#C_PO_DEC_03).
+
 ### 3.2. Edge Cases  {#C_PO_03_02}
 
 | Scenario | Behaviour |
@@ -648,6 +691,29 @@ Level 0.5 досягається лише розподілом даних пов
 **Scope guard:** **лише стрім-режим** (у batch міжкадрова відмінність — корисний шум для
 денойзингу) і **лише локальні стадії** (глобальні FFT/Wiener — поза, як і для TILE §3.1.6).
 
+### DEC_03 — Гранулярність stream stage-pipeline (§3.1.8)  {#C_PO_DEC_03}
+
+- **Status:** OPEN — вирішується перед впровадженням §3.1.8.
+- **Context:** як саме розрізати серійний `_processing_loop` на конвеєрні потоки. Stateful
+  accumulation = одна впорядкована стадія в усіх варіантах. Компроміс: дрібніше → вища
+  пропускна (ближче до `max(stage)`), але більше хендофів/черг, більше кадрів у польоті
+  (пам'ять) і вища наскрізна латентність.
+
+**Options considered:**
+| Option | Throughput-стеля* | Латентність / складність |
+|--------|-------------------|--------------------------|
+| A — потік на кожну стадію (pre, accum, deblur, upscale, fft, encode) | ~`max(stage)` ≈ 42 мс → ~24 fps | Найвища пропускна; найбільше черг/пам'яті; найскладніше (race, hot-config по N потоках) |
+| B — 2–3 збалансовані групи за латентністю (напр. [pre+accum] \| [deblur+upscale] \| [encode]) | ~`max(group)` ≈ 63 мс → ~16 fps | Помірна складність; менше кадрів у польоті; легше балансувати |
+| C — винести лише encode (to_uint8+imencode) в окремий потік | мінімальна (знімає лише output з критичного шляху) | Найпростіше; малий виграш на важких конфігах |
+
+`*` за поточними вимірами (640×480→1280×960, після MAD-фіксу).
+
+- **Tentative lean:** **B** — найкраще співвідношення виграш/ризик: відчутний приріст
+  (~8→16 fps) при поміркованій складності й латентності; межі груп тюняться за виміряними
+  латентностями стадій. A лишається наступним кроком, якщо 16 fps замало.
+- **Resolution trigger:** рішення developer-а (нижче) → потім SP_PO-контракт на чергу/
+  back-pressure/порядок + PL_PO-фаза.
+
 ## Changelog
 
 | Date | Change |
@@ -659,3 +725,5 @@ Level 0.5 досягається лише розподілом даних пов
 | 2026-06-01 | Concept body synced to current state: Level 0 promoted from a changelog note to a first-class optimization level in §1.1 (two-level → three-level taxonomy); added "Поточний стан реалізації" status table (L0 landed / L1–L2 not started); refreshed §1.1.1 hotspot-table "Поточний стан" column (Wiener → `cv2.dft` + cached packed filter, R-L → pocketfft + cached kernel spectra, iter now adaptive auto-stop per [C_DBL]; CPU stages annotated pending L1/L2) |
 | 2026-06-01 | Added **Level 0.5 — CPU thread-паралелізм** (channel/frame/tile) as a conditional optimization level (DEC_01): §1.1 level taxonomy + status-table row (proposed), Scope IS updated and IS NOT narrowed to language-level CPU rewrites only, new mechanism §3.1.6 (locality-driven grain selection, what does/doesn't tile, oversubscription + memory-bound limits), new API contract "CPU parallelism strategy", new Design Decisions §5/DEC_01 |
 | 2026-06-01 | Added **Incremental (dirty-region) processing** as an orthogonal optimization axis (DEC_02, variant A): §1.1 axis intro + status row, Scope IS bullet, new mechanism §3.1.7 (per-block dirty-skip + result-cache, reuse [C_MOT] `BlockMotionDetector` mask; stream-only + local-stages-only constraints), [C_MOT] internal dependency, edge cases (warmup/resize/full-motion), API contract "Incremental processing toggle". SP_PO/PL_PO links updated to created (concept stays `draft`) |
+| 2026-06-03 | Added **§3.1.8 Stream stage-pipelining** (new stream-axis: overlap stages across frames in `StreamManager._processing_loop`; throughput → `1/max(stage)` vs `1/Σ`, ordered bounded queues, stateful accumulation = single ordered stage, throughput↑/latency↑ trade-off) + **DEC_03** (granularity fork: per-stage / balanced-groups / encode-only — OPEN, lean B). Motivated by live profiling (serial chain ~119ms→8fps, single-core-idle illusion) |
+| 2026-06-03 | Added **Pre-correction (MAD hot/dead)** row to §1.1.1 hotspot table — the dual-`medianBlur` detector is the dominant pre-correction cost (~24ms @ 640×480), an *algorithmic* lever (not GPU). Benchmark [tests/benchmark_mad_alternatives.py] measured alternatives; the decision + measured table live in [C_SND_DEC_01](./sensor_noise_detection.concept.md#C_SND_DEC_01) (owner concept is C_SND). Cross-ref only — no scope change here |

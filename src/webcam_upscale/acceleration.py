@@ -13,6 +13,7 @@ import logging
 from dataclasses import dataclass, field
 
 import cv2
+import numpy as np
 
 from .exceptions import WebcamUpscaleError
 from .models import (
@@ -20,6 +21,8 @@ from .models import (
     GpuCapabilities,
     GpuMode,
     GpuStageBackend,
+    NumericalValidationConfig,
+    NumericalValidationFailureAction,
     OptimizationConfig,
     ParallelGrain,
     PipelineStage,
@@ -171,3 +174,54 @@ def resolve_acceleration_plan(
             plan.per_stage_backend[stage] = backend
             plan.per_stage_grain[stage] = ParallelGrain.OFF
     return plan
+
+
+# [PL_PO Phase 5b] Level 2 (RESIDENT) is not yet built. Any stage the negotiation placed
+# on RESIDENT is degraded in place to the best *implemented* GPU backend (UMAT if OpenCL,
+# else CPU) so a compute-shader-capable box still exercises the UMat path. This is an
+# allow_fallback-style degradation, logged once per resolve, not an error.
+def clamp_plan_to_implemented(plan: EffectivePlan, caps: GpuCapabilities) -> EffectivePlan:
+    downgraded = [s for s, b in plan.per_stage_backend.items() if b is StageBackend.RESIDENT]
+    if downgraded:
+        target = StageBackend.UMAT if caps.opencl_available else StageBackend.CPU
+        logger.info(
+            "RESIDENT (Level 2) not implemented; degrading %d stage(s) to %s",
+            len(downgraded), target.value,
+        )
+        for stage in downgraded:
+            plan.per_stage_backend[stage] = target
+    return plan
+
+
+# [SP_PO_02_10] ValidateNumericalEquivalence — compare an accelerated stage output against
+# its CPU reference and apply the on_failure policy. Returns (report-tuple, use_accel):
+#   - (max_abs_diff, passed): the per-stage diff and whether it is within tolerance
+#   - use_accel: whether the caller should keep the accelerated result (False only for
+#     FALLBACK on a failed check). RAISE raises NUMERICAL_DIVERGENCE on failure.
+def validate_numerical_equivalence(
+    stage: PipelineStage,
+    cpu_output: np.ndarray,
+    accel_output: np.ndarray,
+    cfg: NumericalValidationConfig,
+) -> tuple[float, bool, bool]:
+    diff = float(np.max(np.abs(cpu_output.astype(np.float32) - accel_output.astype(np.float32))))
+    passed = diff <= cfg.float_tolerance
+    if passed:
+        return diff, True, True
+    if cfg.on_failure is NumericalValidationFailureAction.RAISE:
+        raise WebcamUpscaleError(
+            "NUMERICAL_DIVERGENCE",
+            f"{stage.value} accelerated output diverged from CPU by {diff:.3e}",
+            details={"stage": stage.value, "max_abs_diff": diff, "tolerance": cfg.float_tolerance},
+        )
+    if cfg.on_failure is NumericalValidationFailureAction.FALLBACK:
+        logger.warning(
+            "%s diverged by %.3e > %.3e; using CPU result (FALLBACK)",
+            stage.value, diff, cfg.float_tolerance,
+        )
+        return diff, False, False
+    logger.warning(
+        "%s diverged by %.3e > %.3e (WARN; keeping accelerated result)",
+        stage.value, diff, cfg.float_tolerance,
+    )
+    return diff, False, True

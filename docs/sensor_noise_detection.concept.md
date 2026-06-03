@@ -207,9 +207,9 @@ For each channel C ∈ {R, G, B}:
     For each pixel P(x, y):
         neighbors = values of same-channel pixels in window (e.g., 5×5)
                     excluding P itself
-        local_median = median(neighbors)
-        local_mad = median(|neighbors - local_median|)
-
+        local_median = median(neighbors)                  // uint8 median (baseline + replacement)
+        local_mad = 0.845 * mean(|x - local_median|)       // [C_SND_DEC_01] float box mean-AD ≈ MAD
+                                                           //   (NOT a 2nd median — see §3.1.1a)
         if local_mad < min_mad_threshold:
             local_mad = min_mad_threshold  // flat region safety
 
@@ -254,6 +254,48 @@ P_corrected(C) = median(valid_neighbors(C))
 
 де valid_neighbors — сусіди у вікні, які не позначені як дефектні.
 Якщо всі сусіди дефектні (кластер) — розширити вікно до 7×7, 9×9.
+
+**3.1.1a. Оптимізація оцінки масштабу (MAD) — виміряні варіанти**  {#C_SND_03_01_01a}
+
+**Історія:** до 2026-06-03 крок [c] виконував **2× `cv2.medianBlur` на канал** — `local_med`
+(базова лінія + значення заміни) і `local_mad` (масштаб) — 6 медіанних фільтрів/кадр,
+**~24 мс @ 640×480, ~64 мс @ 1280×720** (а не «~12 мс» застарілого [PL_SND](./sensor_noise_detection.plan.md)).
+[C_PO] позначив це домінантою. **Тепер** `local_mad` рахується float box mean-AD
+(`cv2.blur`), `local_med` лишається uint8-медіаною — деталі та вимір нижче.
+
+Бенчмарк [tests/benchmark_mad_alternatives.py](../tests/benchmark_mad_alternatives.py)
+порівняв кандидатів на синтетичній сцені з відомими дефектами (час + precision/recall/F1
+проти ground truth). Виміряно (640×480, median з 9 прогонів, RTX-бокс):
+
+| Варіант | мс/кадр | speedup | precision | recall | F1 | flagged % |
+|---------|--------:|--------:|----------:|-------:|---:|----------:|
+| **current** (2× medianBlur uint8) | 23.8 | 1.00× | 0.010 | 1.00 | 0.021 | **12.5 %** |
+| **A** local median + глобальний MAD (`np.median`) | 24.5 | 0.97× | 0.235 | 1.00 | 0.381 | 0.55 % |
+| **B** local median + box mean-abs-dev (`cv2.blur`, float) | **18.1** | **1.32×** | 0.298 | 1.00 | 0.460 | 0.44 % |
+| **C** morphological open/close (float32) | 32.1 | 0.75× | **0.897** | 1.00 | **0.946** | 0.15 % |
+| **C2** morphological open/close (uint8) | 33.4 | 0.73× | 0.692 | 1.00 | 0.818 | 0.19 % |
+
+**Ключові висновки (виміряні, дещо спростовують початкову інтуїцію):**
+
+1. **Головна проблема — не швидкість, а якість.** Поточний детектор флагує **12.5 %
+   пікселів на чистій сцені** (precision 0.01). Корінь — **uint8-квантування
+   MAD-масштабу** (`mad_u8`): у шумній області abs-dev квантується до ~0, впирається
+   в `min_mad`-підлогу → масштаб мікроскопічний → майже кожен піксель читається як
+   величезне відхилення. Обчислення масштабу **у float** (варіант B) усуває це.
+2. **«Дешевий глобальний MAD» (A) насправді повільніший** — `np.median` по всьому
+   каналу це O(n log n) і дорожче за uint8-`medianBlur`. Інтуїцію спростовано виміром.
+3. **B (float box mean-abs-dev)** — найкращий баланс: одночасно **швидше (1.3×)** і
+   ×30 краща precision. Найнижчий ризик.
+4. **Морфологія (C)** дає найвищу якість (F1 0.95), але **повільніша** (4 morph-проходи
+   + `np.median`/канал; uint8 не рятує). Кандидат, коли якість важливіша за швидкість.
+
+> Абсолютні precision A/B (0.23–0.30) сценарно-залежні; робастні висновки —
+> *відносний* порядок, ефект uint8-квантування та перевага float-масштабу. Будь-яке
+> рішення вимагає **перетюнення `hot_threshold`/`dead_threshold`** і ламає поточну
+> bit-exact еквівалентність → окремий `fix`-цикл з quality-тестами (precision/recall),
+> а не лише регресія.
+
+Див. Design Decision [C_SND_DEC_01](#C_SND_DEC_01).
 
 **3.1.2. Dark Frame Calibration (карта шуму на закритому об'єктиві)**  {#C_SND_03_01_02}
 
@@ -535,10 +577,35 @@ user-defined name, заданий при конфігурації джерела
 | **Get defect statistics** | Статистика дефектів per-channel: кількість, класифікація (hot/dead/stuck/RTS), порівняння з попередніми картами (деградація) |
 | **Export defect list** | Експорт defect map у `.badpixels` формат (dcraw-сумісний) або FITS для зовнішніх інструментів |
 
+## Design Decisions  {#C_SND_DEC}
+
+### C_SND_DEC_01 — Заміна dual-medianBlur MAD-детектора  {#C_SND_DEC_01}
+
+- **Status:** RESOLVED — варіант **B (float box mean-AD)** реалізовано 2026-06-03 (`noise_detection.py` крок [c]); регресійні тести [tests/test_noise_detection_quality.py]. Перетюнення порогів не знадобилось — float-масштаб повернув `hot/dead_threshold=5` їхній правильний MAD-сенс.
+- **Context:** [C_PO] позначив крок [c] (2× `cv2.medianBlur`/канал = 6 медіан/кадр)
+  домінантою вартості pre-correction (~24 мс @ 640×480). Бенчмарк
+  [tests/benchmark_mad_alternatives.py](../tests/benchmark_mad_alternatives.py)
+  виміряв 4 кандидати — таблиця та аналіз у [§3.1.1a](#C_SND_03_01_01a).
+- **Виміряні факти:** (1) поточний детектор переоцінює дефекти — 12.5 % флагів,
+  precision 0.01 — через **uint8-квантування MAD-масштабу**; (2) «дешевий глобальний
+  MAD» (A) виявився **повільнішим** (`np.median` O(n log n)); (3) **B** (float box
+  mean-abs-dev) одночасно швидший (1.3×) і ×30 точніший; (4) **морфологія (C)** дає
+  найвищу якість (F1 0.95), але повільніша.
+- **Рішення:** **B (float box mean-AD)** — реалізовано. Заміряний результат на
+  **реальному кадрі камери**: флагованість дефектів **14.4 % → 0.18 %**; на синтетиці з
+  реалістичними дефектами (hot~1.0, dead~0.0) recall лишається **1.0** при flagged 0.4 %.
+  Виявилось, що мистюнінг порогів був **наслідком** uint8-квантування масштабу, а не
+  окремою проблемою — float-масштаб усунув і переоцінку, без зміни порогів.
+- **Не обрано C (morphology):** найвища якість на синтетиці, але вимірювання показало, що
+  вона **повільніша** (4 morph-проходи/канал) — лишається опцією, якщо B виявиться
+  недостатнім на реальних сенсорах.
+
 ## Changelog
 
 | Date | Change |
 |------|--------|
 | 2026-05-22 | Initial version — 5 noise detection/correction methods, per-camera calibration profiles, camera fingerprinting |
+| 2026-06-03 | §3.1.1a + DEC_01 — measured benchmark of MAD-detector alternatives ([tests/benchmark_mad_alternatives.py]). Key finding: current detector over-flags (12.5 %, precision 0.01) due to uint8-quantised MAD scale; float box mean-abs-dev (B) is both faster (1.3×) and far more precise; morphology (C) best quality but slower. Proposal only — not implemented (breaks bit-exact, needs threshold re-tune). Cross-ref [C_PO] |
+| 2026-06-03 | **DEC_01 RESOLVED — variant B implemented.** `local_mad` now float box mean-AD (`cv2.blur`×0.845), `local_med` stays uint8 median. Real-frame over-flagging **14.4 % → 0.18 %**; synthetic recall stays 1.0 on realistic hot/dead defects. No threshold re-tune needed. §3.1.1 pseudocode + §3.1.1a updated; regression tests [tests/test_noise_detection_quality.py]. Research project — bit-exact not required |
 | 2026-05-22 | v1.1 — Adaptive defect map persistence for reuse and degradation analysis. Storage format standards: .badpixels (dcraw-compatible), .npy (NumPy), FITS export, sidecar JSON metadata (EMVA 1288 inspired). Self-healing for transient defects. Export/statistics contracts added |
 | 2026-06-01 | Status `draft`→`active` — concept validated through the pipeline gate; SP_SND + PL_SND authored and core implementation landed (phases 1-7 + algorithm restore, committed 2e2d384/bc8f734). Remaining PL_SND phases (calibration UI wiring) are plan-level work, not concept changes |

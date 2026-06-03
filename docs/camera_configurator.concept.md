@@ -73,10 +73,28 @@
 | **white_balance_temperature** | V4L2_CID_WHITE_BALANCE_TEMPERATURE | Color temperature (K) | 2800..6500 | 4600 | Auto WB preferred; fallback 4600K | Так |
 | **power_line_frequency** | V4L2_CID_POWER_LINE_FREQUENCY | Anti-flicker filter | DISABLED(0) / 50HZ(1) / 60HZ(2) / AUTO(3) | 1 (50Hz) | AUTO(3) якщо підтримується, інакше 50Hz | Ні |
 | **exposure_auto** | V4L2_CID_EXPOSURE_AUTO | Auto exposure mode | AUTO(3) / MANUAL(1) / SHUTTER_PRIORITY / APERTURE_PRIORITY | 3 (AUTO) | AUTO як відправна точка; в adaptive — fine-tune | Так |
+| **exposure_time_absolute** | V4L2_CID_EXPOSURE_ABSOLUTE | Integration time (одиниці 100µs) | 8..16384 | 512 | Manual + clamp ≤ 1/fps для стабільного FPS; інакше inactive під auto | Так |
 
 **Важливо:** діапазони в таблиці — типові для UVC-камер (Logitech C920/C922, Microsoft LifeCam тощо).
 Фактичний діапазон завжди визначається через `v4l2-ctl --list-ctrls` або OpenCV `cap.get()`.
 Якщо запитане значення виходить за межі [min, max] камери — clamp до найближчого допустимого.
+
+> **TODO [C_CAM] — повна експозиція V4L2-контролів + ручний режим експозиції.**
+> Поточна реалізація ([capture.py](../src/webcam_upscale/capture.py) `CAMERA_CONTROL_MAP`) експонує
+> лише **жорстко зашитий підмножину 7 контролів** (brightness, contrast, saturation, gain,
+> sharpness, gamma, backlight_compensation). Контролі, **задокументовані вище, але відсутні в коді**:
+> `exposure_auto`, `exposure_time_absolute`, `white_balance_temperature` (+ auto-WB), `power_line_frequency`,
+> `hue`. Потрібно:
+> 1. **Динамічно перелічувати ВСІ контролі**, які камера реально повідомляє (`v4l2-ctl --list-ctrls`),
+>    а не фіксований мапінг — з типами (int-слайдер / menu-дропдаун / bool-тоглер) і прапорцями
+>    (inactive/disabled), щоб у налаштуваннях камери були **всі доступні опції**.
+> 2. **Додати керування авто-експозицією** (`exposure_auto` menu + `exposure_time_absolute`) — зокрема
+>    **можливість вимкнути авто-експозицію** (Manual) і обмежити витримку, бо Aperture-Priority подовжує
+>    інтеграцію в тьмяному світлі й **роняє FPS з 30 до ~12** (фізичне обмеження, не софт — підтверджено
+>    `v4l2-ctl`: `auto_exposure=3`, `exposure_time_absolute≈2407×100µs`). Компроміс FPS↔яскравість — за
+>    користувачем.
+> 3. Враховувати **залежність auto/manual** (наприклад, `exposure_time_absolute` inactive поки
+>    `exposure_auto ≠ Manual`) у UI та при застосуванні. Деталі плану — [PL_CAM Phase 10](./camera_configurator.plan.md).
 
 ### 2.2. Gamma — інтерпретація значень  {#C_CAM_02_02}
 
@@ -496,6 +514,7 @@ Camera Configurator [1]                    Pre-Correction [2]
 
 | Date | Change |
 |------|--------|
+| 2026-06-03 | §2.1 — added `exposure_time_absolute` row + **TODO callout**: surface ALL camera-reported V4L2 controls (currently a hardcoded 7-control subset) + add an auto-exposure off switch / manual exposure. Motivated by the [C_PO] FPS finding (Aperture-Priority auto-exposure caps capture to ~12 fps in dim light, no UI to disable). Plan: [PL_CAM Phase 10](./camera_configurator.plan.md) |
 | 2026-05-23 | v1.5 — 4.1: replaced percentiles with direct histogram analysis (hist_start/hist_end/clip_low/clip_high); priority-based brightness (clipping → range centering); contrast reduces on clipping; 4.2: one-sided saturation spread (only increase, target 160); gamma activation: flatness<0.3 + peak>5.0; 4.7: SceneAnalysis fields updated (removed histogram_percentiles, added hist_start/hist_end/clip_low/clip_high/median_brightness); 4.8: two independent auto-tune modes (brightness/saturation); v4l2-based control detection |
 | 2026-05-23 | v1.4 — **Breaking rewrite of 4.1-4.3:** 4.1 now Brightness+Contrast coupled pair (percentile auto-levels + PID, targets: p50≈128, spread≈220); 4.2 now Saturation+Gamma coupled pair (flatness/entropy/spread PID, targets: spread>200, flatness>0.5); removed old 4.3 (colorfulness-based), merged into 4.2; 4.7 SceneAnalysis: added sat_percentiles, sat_flatness, sat_entropy, sat_peak_ratio, luma_stddev; 4.8 updated to two independent PID loops with coupled pairs and explicit apply order |
 | 2026-05-22 | v1.3 — Updated: 4.1 rewritten to histogram-adaptive proportional controller (p5/p50/p95 targets instead of fixed brightness=120); 4.3 rewritten to colorfulness-target (C≈40) instead of default-relative; 4.8 updated to command-queue architecture in CameraService capture loop; Added: 4.9 Real-Time Histogram Visualization — UI layout, percentile markers (p5 blue, p50 green, p95 red), gradient fill, HiDPI, saturation histogram |

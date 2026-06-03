@@ -28,11 +28,13 @@ Fields:
 | auto_levels | bool | no | false | — | Автоматичне розтягування динамічного діапазону |
 | levels_clip_percent | float | no | 0.5 | ∈ (0.0, 5.0) | Відсоток відсікання з кожного краю гістограми для auto_levels |
 | exposure_compensation | float | no | 0.0 | ∈ (-2.0, 2.0) | Програмна компенсація експозиції (EV). 0.0 = без зміни |
+| param_sample_step | int | no | 8 | ≥ 1 | Крок страйдової підвибірки для **оцінки параметрів** корекції (WB-середнє, gamma-яскравість, auto-levels перцентилі). 1 = повний кадр. Сама корекція застосовується до всіх пікселів |
 
 Invariants:
 - `enabled == false` → весь етап пропускається, інші поля ігноруються
 - Порядок застосування: white_balance → exposure_compensation → gamma_correction → auto_levels
 - Кожен підметод незалежний: можна увімкнути лише white_balance без gamma
+- `param_sample_step` впливає **лише на оцінку параметрів** (статистики `result[::N,::N]`), не на множину коригованих пікселів; WB-середнє рахується один раз і перевикористовується для gamma-яскравості (luma = dot(channel means, ваги ITU-R 601), пропагуючись крізь лінійні WB/exposure)
 
 ### 01_02. PreCorrectionResult  {#SP_PCR_01_02}
 
@@ -88,24 +90,30 @@ Processing logic (pseudocode):
         wb_gains = null
         applied_gamma = null
 
-        // 1. White balance (gray world assumption)
+        // Parameter estimation uses a strided subsample; corrections touch all pixels.
+        // mean_ch = running subsampled per-channel mean, computed once and propagated
+        // through the LINEAR stages (WB, exposure) so WB and Gamma share one reduction.
+        step = config.param_sample_step      // ≥1; 8 = 1/64 of pixels
+        mean_ch = null
+
+        // 1. White balance (gray world assumption) — subsampled mean
         IF config.white_balance:
-            mean_per_channel = MEAN(result, axis=(0,1))  // [mean_R, mean_G, mean_B]
-            gray_mean = MEAN(mean_per_channel)
-            wb_gains = (gray_mean / mean_per_channel[R],
-                        gray_mean / mean_per_channel[G],
-                        gray_mean / mean_per_channel[B])
+            mean_ch = MEAN(result[::step, ::step], axis=(0,1))  // [mean_R, mean_G, mean_B]
+            gray_mean = MEAN(mean_ch)
+            wb_gains = (gray_mean / mean_ch[R], gray_mean / mean_ch[G], gray_mean / mean_ch[B])
             result = result * wb_gains
+            mean_ch = mean_ch * wb_gains     // propagate (mean is linear)
 
         // 2. Exposure compensation
         IF config.exposure_compensation != 0.0:
             factor = 2.0 ^ config.exposure_compensation
             result = result * factor
+            IF mean_ch != null: mean_ch = mean_ch * factor
 
-        // 3. Gamma correction
+        // 3. Gamma correction — brightness REUSES mean_ch (luma = dot(channel means, weights))
         IF config.gamma_correction:
-            // Auto-gamma: аналіз гістограми для підбору gamma
-            mean_brightness = MEAN(TO_GRAYSCALE(result))
+            IF mean_ch == null: mean_ch = MEAN(result[::step, ::step], axis=(0,1))
+            mean_brightness = DOT(CLIP(mean_ch, 0, 1), [0.299, 0.587, 0.114])  // ITU-R 601 luma
             IF mean_brightness < 0.4:
                 applied_gamma = 0.7  // brighten
             ELSE IF mean_brightness > 0.7:
@@ -113,11 +121,12 @@ Processing logic (pseudocode):
             ELSE:
                 applied_gamma = config.gamma_target
             result = POWER(result, 1.0 / applied_gamma)
+            mean_ch = null               // gamma is non-linear → cached mean invalid
 
-        // 4. Auto-levels
+        // 4. Auto-levels — percentiles from the subsample (sort is costly)
         IF config.auto_levels:
-            low = PERCENTILE(result, config.levels_clip_percent)
-            high = PERCENTILE(result, 100 - config.levels_clip_percent)
+            low = PERCENTILE(result[::step, ::step], config.levels_clip_percent)
+            high = PERCENTILE(result[::step, ::step], 100 - config.levels_clip_percent)
             result = (result - low) / (high - low)
 
         result = CLIP(result, 0.0, 1.0)
@@ -182,3 +191,4 @@ Processing logic (pseudocode):
 | Date | Change |
 |------|--------|
 | 2026-05-22 | v1.0 — Extracted from [SP_WUS](./webcam_upscale.sp.md) as standalone stage specification |
+| 2026-06-03 | Perf optimization (no contract change to output): added `param_sample_step` (default 8) — correction PARAMETERS estimated on a strided subsample; WB per-channel mean computed once and reused for gamma brightness (analytic luma) instead of a separate cvtColor. Also: overcorrection warning made diagnostic-only/conditional, removed redundant final astype, all-off → passthrough. PreCorrectImage pseudocode updated. Measured ~1.8× (WB+gamma) / ~2.6× (with auto-levels) @640×480; output stays float32∈[0,1], within tol of full-res |

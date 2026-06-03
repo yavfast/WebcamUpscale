@@ -248,6 +248,26 @@ def _pipeline_result_payload(run_id: str, result: Any) -> dict[str, Any]:
             "processing_time_sec": result.ai_result.processing_time_sec,
         },
         "stage_images": {stage: f"/api/results/{run_id}/image/{stage}" for stage in result.stage_image_paths},
+        # [SP_PO_01_11] Per-stage timing report (None unless any accelerated stage ran).
+        "timing": None
+        if getattr(result, "timing", None) is None
+        else {
+            "total_ms": result.timing.total_ms,
+            "total_transfer_ms": result.timing.total_transfer_ms,
+            "upload_count": result.timing.upload_count,
+            "readback_count": result.timing.readback_count,
+            "stages": [
+                {
+                    "stage": t.stage.value,
+                    "backend": t.backend.value,
+                    "grain": t.grain.value,
+                    "compute_ms": t.compute_ms,
+                    "transfer_ms": t.transfer_ms,
+                    "total_ms": t.total_ms,
+                }
+                for t in result.timing.stages
+            ],
+        },
     }
     return payload
 
@@ -1010,11 +1030,19 @@ def create_app(project_root: Path | None = None, output_root: Path | None = None
                 return {}
             nc = ctx.config.pre_correction
             active = nc is not None and nc.noise_detection is not None and nc.noise_detection.enabled
+            # Raw camera capture FPS (pre-processing) — lets the UI show the original
+            # frame rate alongside the processed one, surfacing any processing-induced drop.
+            camera_fps = (
+                ctx.camera_service.get_fps() if ctx.camera_service is not None else 0.0
+            )
             return {
                 "noise_active": active,
                 "noise_defects_found": ctx.stats.noise_defects_found,
                 "noise_defects_corrected": ctx.stats.noise_defects_corrected,
                 "dark_frame_applied": ctx.stats.dark_frame_applied,
+                "camera_fps": camera_fps,
+                # [SP_PO_01_10] EMA-smoothed per-stage profiling (name → {ms, backend, transfer_ms})
+                "stage_timings": ctx.stats.stage_timings,
             }
 
         try:

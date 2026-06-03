@@ -41,7 +41,7 @@
 - [x] Phase 2 — Level 0.5: parallel-execution helper (`parallel.py`) + unit tests
 - [x] Phase 3 — Level 0.5: wire parallelism into stages (accumulation fusion; see finding)
 - [x] Phase 4 — Level 0.5: timing report + integration tests
-- [~] Phase 5 — Level 1: UMat/OpenCL — 5a foundation done (config/caps/resolve), 5b UMat wrappers TODO (current)
+- [x] Phase 5 — Level 1: UMat/OpenCL — 5a foundation + 5b UMat hot-path wrappers wired into `run_pipeline` (pending review + live verify)
 - [backlog] Phase 6 — Level 2: GPU-resident pipeline (blocked on SP_PO_DEC_05)
 
 ## Phases
@@ -147,10 +147,14 @@ Note: AI_CORRECTION/PRE_CORRECTION not timed (outside the SP_PO_01_15 accelerate
 - `acceleration.py` (new): `query_gpu_capabilities` (cv2.ocl + reuse `list_external_shader_runtimes`; cached, never raises) and `resolve_acceleration_plan` → `EffectivePlan` with AUTO→RESIDENT→UMAT→CPU negotiation, fallback, and `GPU_BACKEND_UNAVAILABLE` ([SP_PO_04_01]). CPU stages with cpu-parallelism enabled → CPU_PARALLEL+grain.
 - Tests: `tests/test_acceleration.py` (12) — negotiation matrix on synthetic caps, capability query, vram validation. Decision layer only — no hot-path change (dormant, like the Level 0.5 foundation).
 
-**Phase 5b — UMat hot-path wrappers [TODO]:**
-- Wrap UMat-amenable ops (resize, warpAffine, GaussianBlur/bilateral, dft) for stages whose `EffectivePlan` backend is UMAT, with `np.ndarray↔cv2.UMat` at stage boundaries and CPU fallback on failure. Apply numerical validation ([SP_PO_02_10]) given OpenCL FP differences.
-- Wire `resolve_acceleration_plan` into `run_pipeline`/`StreamManager` (the plan currently has no runtime consumer). Needs live verify on the OpenCL device (RTX 2080 Ti present).
-- **Carry-over (Phase 3 review):** limit `scipy.fft` workers inside the worker op, not via the main-thread `single_thread_backends` context.
+**Phase 5b — UMat hot-path wrappers [DONE — pending review + live verify]:**
+- `umat_ops.py` (new): `StageOps` (CPU identity) / `UMatOps` (OpenCL) share one cv2-op code path through every stage — only `to_device`/`to_host` differ; `UMatOps` tracks upload/readback/transfer_ms. `run_with_cpu_fallback` re-runs a UMAT stage on CPU on any `cv2.error` ([SP_PO_02_02]).
+- Threaded `ops` into UPSCALE (resize + GaussianBlur), ACCUMULATION (`_align_on_hr_grid` resize+warpAffine, `_fuse_ibp` back-projection warps), RESTORATION Wiener (`_wiener_deblur` dft→mulSpectrums→idft). R-L (scipy/pocketfft) + `measure_focus` stay CPU (not cv2/UMat-amenable).
+- `run_pipeline`: resolves the plan once (`query_gpu_capabilities` → `resolve_acceleration_plan` → `clamp_plan_to_implemented`), dispatches per-stage UMAT with CPU fallback + opt-in one-shot numerical validation ([SP_PO_02_10], `validate_numerical_equivalence`). UMAT ⊥ CPU_PARALLEL per oversubscription guard ([SP_PO_04_03]). Timing report now carries `transfer_ms`/`upload_count`/`readback_count`; `NumericalValidationReport` attached to `PipelineExecutionResult.validation`.
+- RESIDENT (Level 2, unbuilt) degrades in place to UMAT (OpenCL) / CPU via `clamp_plan_to_implemented`.
+- Tests: `tests/test_umat_ops.py` (18) — CPU-identity, UMat↔CPU op equivalence (≤1e-4, OpenCL-gated), CPU fallback on cv2.error, validation policy matrix (WARN/FALLBACK/RAISE), RESIDENT clamp, pipeline-level UMAT≡CPU transparency + backend/transfer tagging + validation report. 142 pytest pass.
+- **StreamManager wiring [DONE]** — `_processing_loop` resolves the plan per-frame from `self.config.optimization` (hot-updatable) and dispatches DeBlur + Upscale through `run_with_cpu_fallback`; rolling EMA accumulation stays CPU. UI: `gpuMode` select (OFF/AUTO/UMAT) in the Pipeline section → `optimization.gpu.mode`, carried into both batch and stream configs by `buildPipelineConfig()`. Realises SP_PO_05_03 hot-update-stream scenario. Caveat: per-frame UMat transfer may not improve FPS on small frames.
+- **Carry-over (Phase 3 review) still deferred:** no `scipy.fft` stage (RESTORATION R-L / MOTION) is CPU-parallelized in this increment, so the inside-the-worker `workers=` fix has no consumer yet — revisit if/when those stages get CHANNEL parallelism.
 
 > **Carry-over from Phase 3 review:** when a `scipy.fft` stage (RESTORATION/MOTION) is
 > parallelized under Level 0.5, limit scipy workers *inside the worker op* via the
@@ -168,7 +172,8 @@ Note: AI_CORRECTION/PRE_CORRECTION not timed (outside the SP_PO_01_15 accelerate
 
 - Level 2 GPU-resident pipeline (Phase 6) — research-stage, behind DEC_05.
 - FFT_FILTER (homomorphic/bandpass) CHANNEL parallelism — clean per-channel target on full RGB; deferred (optional stage, only when enabled + a measured bottleneck).
-- CAMERA_CONFIG / PRE_CORRECTION / AI_CORRECTION parallelism — only if a measured bottleneck appears (mininality).
+- PRE_CORRECTION [DONE — measured bottleneck, 2026-06-01]: MAD medianBlur f32→uint8 (~2.5×/call); debanding (np.median) channel-parallel via `parallel_channels(guard=False)` (cv2 already multi-threads medianBlur, so only the non-cv2 debanding benefits from channel splitting). 640×480 pre_correction ~57→40 ms, bit-exact. **Open follow-ups:** (a) ~24 ms MAD floor → needs algorithmic change (downscaled detection or throttle every N frames), not threading; (b) MAD over-flagging (~92% pixels) is a per-scene threshold tuning issue (quality, not speed).
+- CAMERA_CONFIG / AI_CORRECTION parallelism — only if a measured bottleneck appears (minimality).
 
 ## Design Decisions  {#PL_PO_DEC}
 
@@ -214,3 +219,4 @@ Note: AI_CORRECTION/PRE_CORRECTION not timed (outside the SP_PO_01_15 accelerate
 | 2026-06-01 | Phases 1–3 implemented. Phase 3 scope refined by a code finding: RESTORATION is luma-only (CHANNEL no-op) and MOTION is grayscale → wired only ACCUMULATION fusion (TILE, bit-exact); FFT_FILTER CHANNEL moved to backlog. 108 pytest pass |
 | 2026-06-01 | Phase 4 implemented — StageBackend/StageTiming/PipelineTimingReport models + per-stage timing in run_pipeline (attached to PipelineExecutionResult.timing); accumulation tagged CPU_PARALLEL+grain when enabled. 110 pytest pass |
 | 2026-06-01 | Phase 5a (Level 1 foundation) — GpuMode/GpuStageBackend/GpuAccelerationConfig/GpuCapabilities models + `acceleration.py` (query_gpu_capabilities, resolve_acceleration_plan with negotiation/fallback). Dormant decision layer; UMat hot-path wrappers = 5b. OpenCL present on dev box (RTX 2080 Ti). 122 pytest pass |
+| 2026-06-01 | Phase 5b (Level 1 UMat hot-path) — `umat_ops.py` (StageOps/UMatOps dispatch + CPU fallback + transfer counters); UMat wrappers threaded into UPSCALE/ACCUMULATION/RESTORATION-Wiener; `resolve_acceleration_plan` wired into `run_pipeline` with opt-in numerical validation + RESIDENT→UMAT/CPU clamp; NumericalValidationReport model. Scope: all UMat-amenable stages, `run_pipeline` only (stream deferred). 142 pytest pass (+18). Pending review + live verify |

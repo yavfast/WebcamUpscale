@@ -15,12 +15,51 @@ from webcam_upscale.models import (
 )
 from webcam_upscale.parallel import (
     enforce_grain_compatibility,
+    parallel_channels,
     parallel_map,
     parallel_tile_reduce,
     resolve_workers,
     select_grain,
     single_thread_backends,
 )
+
+
+# --- parallel_channels ------------------------------------------------------
+
+
+def test_parallel_channels_serial_when_single_worker():
+    calls = []
+    out = parallel_channels(lambda ch: calls.append(ch) or ch * 2, 3, workers=1)
+    assert out == [0, 2, 4]
+    assert calls == [0, 1, 2]  # order preserved
+
+
+def test_parallel_channels_preserves_order_and_multi_output():
+    # op returns a tuple per channel — results must come back in channel order.
+    out = parallel_channels(lambda ch: (ch, ch * ch), 3, workers=4, guard=False)
+    assert out == [(0, 0), (1, 1), (2, 4)]
+
+
+def test_parallel_channels_guarded_runs():
+    out = parallel_channels(lambda ch: ch + 1, 3, workers=4, guard=True)
+    assert out == [1, 2, 3]
+
+
+def test_noise_debanding_parallel_bit_exact():
+    import webcam_upscale.noise_detection as nd
+    from webcam_upscale.models import NoiseDetectionConfig
+
+    cfg = NoiseDetectionConfig(enabled=True, adaptive_detection=True, banding_correction=True)
+    img = np.random.default_rng(0).random((220, 240, 3), dtype=np.float32)
+    orig = nd.resolve_workers
+    try:
+        nd.resolve_workers = lambda _m: 1
+        serial = nd.detect_and_correct_noise(img, cfg)[0].image
+        nd.resolve_workers = lambda _m: 8
+        parallel = nd.detect_and_correct_noise(img, cfg)[0].image
+    finally:
+        nd.resolve_workers = orig
+    assert np.array_equal(serial, parallel)  # channel-parallel debanding is bit-exact
 
 
 @pytest.fixture

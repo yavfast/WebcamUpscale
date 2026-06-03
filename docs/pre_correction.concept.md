@@ -71,6 +71,30 @@ Pre-correction працює на рівні software — обробка пікс
 3. Gamma correction (тональний розподіл)
 4. Levels (динамічний діапазон)
 
+### 3.1a. Performance: parameter estimation  {#C_PCR_03_01a}
+
+Параметри кожної корекції — це **глобальні статистики** (WB: поканальне середнє;
+gamma: середня яскравість; auto-levels: перцентилі), а не попіксельні величини. Тому:
+
+- **Підвибірка для оцінки** (`param_sample_step`, дефолт 8): статистики рахуються на
+  `result[::N,::N]` (1/N² пікселів) — оцінка майже не змінюється (тисячі семплів), а
+  редукції/перцентилі дешевшають у ~N². **Сама корекція застосовується до всіх пікселів.**
+  Перцентилі auto-levels (сортування) виграють найбільше.
+- **Одне середнє на WB+gamma:** яскравість для gamma — це luma-комбінація поканальних
+  середніх (`dot(mean_ch, [0.299,0.587,0.114])`), тож WB-середнє рахується раз і
+  пропагується крізь лінійні WB/exposure замість окремого `cvtColor`.
+- **No-op коли вимкнено:** незмінений кадр повертається без clip/scan/astype;
+  overcorrection-warning діагностична й умовна (не впливає на результат).
+
+Заміряно ~1.8× (WB+gamma) / ~2.6× (з auto-levels) @640×480; вихід лишається float32∈[0,1]
+в межах допуску повнокадрового розрахунку.
+
+> **Нюанс (сатурація):** яскравість для gamma тепер = `dot(clip(mean_ch), luma)` (кліп
+> *середнього*), а раніше — середнє *кліпнутої* luma. Коли WB/exposure виганяють канальне
+> середнє >1 (дуже яскрава сцена + сильний gain), оцінки розходяться і авто-вибір gamma-гілки
+> (brighten/target/darken) може відрізнятись. Це адаптивна евристика — вихід завжди валідний;
+> у типових конфігах (середні ≤1) збіг ~0.01.
+
 ### 3.2. Integration Effects  {#C_PCR_03_02}
 
 **Зв'язок з наступними етапами:**
@@ -109,3 +133,4 @@ Pre-correction працює на рівні software — обробка пікс
 | Date | Change |
 |------|--------|
 | 2026-05-22 | v1.0 — Extracted from [C_WUS](./webcam_upscale.concept.md) as standalone stage document |
+| 2026-06-03 | Added §3.1a Performance — correction parameters estimated on a strided subsample (`param_sample_step`), single shared per-channel mean for WB+gamma, no-op passthrough when disabled. Optimization only; correction semantics unchanged ([C_PO] data-path work) |

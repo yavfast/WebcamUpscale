@@ -9,6 +9,12 @@ from typing import Callable, Any
 import cv2
 import numpy as np
 
+from .acceleration import (
+    clamp_plan_to_implemented,
+    query_gpu_capabilities,
+    resolve_acceleration_plan,
+    validate_numerical_equivalence,
+)
 from .accumulation import accumulate_frames
 from .ai_correction import ai_correct_image
 from .capture import adaptive_configure_camera, capture_frames, configure_camera
@@ -26,6 +32,7 @@ from .models import (
     Frame,
     FrameSourceType,
     MotionClass,
+    NumericalValidationReport,
     ParallelGrain,
     PipelineConfig,
     PipelineMode,
@@ -46,6 +53,7 @@ from .models import (
 from .motion import analyze_motion
 from .pre_correction import pre_correct_image
 from .restoration import estimate_psf, restore_image
+from .umat_ops import StageOps, run_with_cpu_fallback
 from .upscale import upscale_image
 from .utils import clip_image, describe_source, ensure_dir, load_image, save_image, to_float32
 
@@ -68,24 +76,28 @@ class PipelineExecutionResult:
     frame_count: int
     # [SP_PO_01_11] Per-run performance breakdown (None until any stage runs)
     timing: PipelineTimingReport | None = None
+    # [SP_PO_01_13] GPU↔CPU equivalence report (None unless numerical_validation enabled)
+    validation: NumericalValidationReport | None = None
 
 
-# [SP_PO_02_11] BuildTimingReport — append a per-stage timing entry (compute-only;
-# transfer_ms stays 0 for CPU/CPU_PARALLEL backends until GPU levels land).
+# [SP_PO_02_11] BuildTimingReport — append a per-stage timing entry. transfer_ms is the
+# measured CPU↔GPU transfer for UMAT stages (0 for CPU/CPU_PARALLEL); total_ms is the
+# stage wall time so compute_ms = total − transfer (≥ 0, satisfies SP_PO_01_10).
 def _record_stage(
     timings: list[StageTiming],
     stage: PipelineStage,
     elapsed_ms: float,
     backend: StageBackend = StageBackend.CPU,
     grain: ParallelGrain = ParallelGrain.OFF,
+    transfer_ms: float = 0.0,
 ) -> None:
     timings.append(
         StageTiming(
             stage=stage,
             backend=backend,
             grain=grain,
-            compute_ms=elapsed_ms,
-            transfer_ms=0.0,
+            compute_ms=max(elapsed_ms - transfer_ms, 0.0),
+            transfer_ms=transfer_ms,
             total_ms=elapsed_ms,
         )
     )
@@ -174,6 +186,54 @@ def run_pipeline(
     stages = _resolve_stages(config)
     # [SP_PO_01_11] Per-stage timing collected as the pipeline runs.
     stage_timings: list[StageTiming] = []
+
+    # [SP_PO_02_01] Resolve the acceleration plan once (None → all-CPU, pre-C_PO behavior).
+    opt = config.optimization
+    accel_plan = None
+    if opt is not None:
+        caps = query_gpu_capabilities()
+        accel_plan = clamp_plan_to_implemented(resolve_acceleration_plan(opt, caps), caps)
+    val_cfg = opt.numerical_validation if (opt and opt.numerical_validation.enabled) else None
+    val_report = NumericalValidationReport(
+        tolerance_used=val_cfg.float_tolerance if val_cfg else 1.0e-4
+    )
+    accel_uploads = 0
+    accel_readbacks = 0
+    accel_transfer_ms = 0.0
+
+    def _backend_for(stage: PipelineStage) -> StageBackend:
+        if accel_plan is None:
+            return StageBackend.CPU
+        return accel_plan.per_stage_backend.get(stage, StageBackend.CPU)
+
+    # [SP_PO_02_02] Run a UMAT-planned stage with CPU fallback + optional one-shot
+    # numerical validation (SP_PO_02_10). `run(ops)` must return a result with `.image`.
+    # Returns (result, effective_backend, transfer_ms, uploads, readbacks). A UMAT-planned
+    # stage that performs no device op (e.g. mean accumulation, R-L deblur) reports CPU.
+    def _dispatch_umat(stage: PipelineStage, run):
+        backend = _backend_for(stage)
+        if backend is not StageBackend.UMAT:
+            return run(StageOps()), StageBackend.CPU, 0.0, 0, 0
+        if val_cfg is not None:
+            # Run UMAT first: a stage that did no device op (e.g. mean accumulation,
+            # R-L deblur) has nothing to validate — skip the CPU reference entirely.
+            umat_res, ops = run_with_cpu_fallback(StageBackend.UMAT, run)
+            if ops.upload_count == 0:
+                return umat_res, StageBackend.CPU, 0.0, 0, 0
+            cpu_res = run(StageOps())
+            diff, passed, use_accel = validate_numerical_equivalence(
+                stage, cpu_res.image, umat_res.image, val_cfg
+            )
+            val_report.per_stage[stage] = diff
+            val_report.max_abs_diff = max(val_report.max_abs_diff, diff)
+            val_report.passed = val_report.passed and passed
+            if not use_accel:
+                return cpu_res, StageBackend.CPU, 0.0, 0, 0
+            return umat_res, StageBackend.UMAT, ops.transfer_ms, ops.upload_count, ops.readback_count
+        res, ops = run_with_cpu_fallback(StageBackend.UMAT, run)
+        if ops.upload_count == 0:
+            return res, StageBackend.CPU, 0.0, 0, 0
+        return res, ops.effective_backend, ops.transfer_ms, ops.upload_count, ops.readback_count
 
     if run_dir is not None:
         save_pipeline_config(run_dir / "config.json", config, redact_secrets=True)
@@ -296,16 +356,30 @@ def run_pipeline(
 
         _record_stage(stage_timings, PipelineStage.MOTION, (time.perf_counter() - _mot_t0) * 1000.0)
         _emit(progress_callback, "ACCUMULATING", "Accumulating usable frames", usable_frames=len(usable_frames))
-        # [SP_PO_02_02] Level 0.5: pass CPU-parallelism config (None → serial, unchanged)
-        cpu_parallelism = config.optimization.cpu_parallelism if config.optimization else None
         _acc_t0 = time.perf_counter()
-        accumulation_result = accumulate_frames(usable_frames, config.accumulation, masks, cpu=cpu_parallelism)  # type: ignore[arg-type]
-        _acc_parallel = cpu_parallelism is not None and cpu_parallelism.enabled
+        # [SP_PO_02_02] UMAT (GPU) and CPU_PARALLEL are mutually exclusive (oversubscription
+        # guard SP_PO_04_03): a stage placed on UMAT uses the device ops path, not the pool.
+        if _backend_for(PipelineStage.ACCUMULATION) is StageBackend.UMAT:
+            accumulation_result, acc_backend, acc_tr, acc_ul, acc_rb = _dispatch_umat(
+                PipelineStage.ACCUMULATION,
+                lambda ops: accumulate_frames(usable_frames, config.accumulation, masks, ops=ops),  # type: ignore[arg-type]
+            )
+            acc_grain = ParallelGrain.OFF
+        else:
+            # [SP_PO_02_02] Level 0.5: pass CPU-parallelism config (None → serial, unchanged)
+            cpu_parallelism = opt.cpu_parallelism if opt else None
+            accumulation_result = accumulate_frames(usable_frames, config.accumulation, masks, cpu=cpu_parallelism)  # type: ignore[arg-type]
+            _acc_parallel = cpu_parallelism is not None and cpu_parallelism.enabled
+            acc_backend = StageBackend.CPU_PARALLEL if _acc_parallel else StageBackend.CPU
+            acc_grain = cpu_parallelism.default_grain if _acc_parallel else ParallelGrain.OFF  # type: ignore[union-attr]
+            acc_tr, acc_ul, acc_rb = 0.0, 0, 0
+        accel_uploads += acc_ul
+        accel_readbacks += acc_rb
+        accel_transfer_ms += acc_tr
         _record_stage(
             stage_timings, PipelineStage.ACCUMULATION,
             (time.perf_counter() - _acc_t0) * 1000.0,
-            backend=StageBackend.CPU_PARALLEL if _acc_parallel else StageBackend.CPU,
-            grain=cpu_parallelism.default_grain if _acc_parallel else ParallelGrain.OFF,  # type: ignore[union-attr]
+            backend=acc_backend, grain=acc_grain, transfer_ms=acc_tr,
         )
         current_image = accumulation_result.image
         _save_stage(run_dir, "accumulated", current_image, stage_paths)
@@ -313,6 +387,7 @@ def run_pipeline(
     # [5] DeBlur
     if stages.deblur and config.restoration is not None and config.restoration.enabled:
         _emit(progress_callback, "RESTORING", "Running restoration stage")
+        restoration_config = config.restoration
         psf = None
         if config.restoration.deblur_method in {DeblurMethod.WIENER, DeblurMethod.RICHARDSON_LUCY}:
             estimation_method = config.restoration.psf_estimation
@@ -326,8 +401,18 @@ def run_pipeline(
                 config.restoration.psf_radius,
             )
         _res_t0 = time.perf_counter()
-        restoration_result = restore_image(current_image, config.restoration, psf)
-        _record_stage(stage_timings, PipelineStage.RESTORATION, (time.perf_counter() - _res_t0) * 1000.0)
+        restoration_result, res_backend, res_tr, res_ul, res_rb = _dispatch_umat(
+            PipelineStage.RESTORATION,
+            lambda ops: restore_image(current_image, restoration_config, psf, ops=ops),
+        )
+        accel_uploads += res_ul
+        accel_readbacks += res_rb
+        accel_transfer_ms += res_tr
+        _record_stage(
+            stage_timings, PipelineStage.RESTORATION,
+            (time.perf_counter() - _res_t0) * 1000.0,
+            backend=res_backend, transfer_ms=res_tr,
+        )
         current_image = restoration_result.image
         _save_stage(run_dir, "restored", current_image, stage_paths)
 
@@ -337,6 +422,9 @@ def run_pipeline(
     is_mfsr_neural = config.mode == PipelineMode.MFSR_NEURAL
     if stages.upscale and config.upscale is not None:
         _emit(progress_callback, "UPSCALING", "Upscaling image")
+        upscale_config = config.upscale
+        up_backend = StageBackend.CPU
+        up_tr = 0.0
         _up_t0 = time.perf_counter()
         if is_mfsr:
             if accumulation_result is None:
@@ -359,7 +447,13 @@ def run_pipeline(
             desired_width = frames[0].width * config.upscale.scale_factor
             neural_scale = max(2, config.upscale.scale_factor // 2)
             adjusted_upscale = config.upscale.model_copy(update={"scale_factor": neural_scale})
-            adjusted_result = upscale_image(current_image, adjusted_upscale)
+            adjusted_result, up_backend, up_tr, up_ul, up_rb = _dispatch_umat(
+                PipelineStage.UPSCALE,
+                lambda ops: upscale_image(current_image, adjusted_upscale, ops=ops),
+            )
+            accel_uploads += up_ul
+            accel_readbacks += up_rb
+            accel_transfer_ms += up_tr
             final_image = adjusted_result.image
             processing_time = adjusted_result.processing_time_sec
             if final_image.shape[0] != desired_height or final_image.shape[1] != desired_width:
@@ -371,8 +465,18 @@ def run_pipeline(
                 processing_time_sec=processing_time,
             )
         else:
-            upscale_result = upscale_image(current_image, config.upscale)
-        _record_stage(stage_timings, PipelineStage.UPSCALE, (time.perf_counter() - _up_t0) * 1000.0)
+            upscale_result, up_backend, up_tr, up_ul, up_rb = _dispatch_umat(
+                PipelineStage.UPSCALE,
+                lambda ops: upscale_image(current_image, upscale_config, ops=ops),
+            )
+            accel_uploads += up_ul
+            accel_readbacks += up_rb
+            accel_transfer_ms += up_tr
+        _record_stage(
+            stage_timings, PipelineStage.UPSCALE,
+            (time.perf_counter() - _up_t0) * 1000.0,
+            backend=up_backend, transfer_ms=up_tr,
+        )
         current_image = upscale_result.image
         _save_stage(run_dir, "upscaled", current_image, stage_paths)
 
@@ -409,13 +513,14 @@ def run_pipeline(
         save_json(run_dir / "run_summary.json", summary)
 
     _emit(progress_callback, "COMPLETED", "Pipeline finished", metrics=summary["metrics"], stage_images=stage_paths)
-    # [SP_PO_02_11] Assemble the per-run timing report (CPU-only: no transfers/readbacks).
+    # [SP_PO_02_11] Assemble the per-run timing report. Transfer/up/readback counts are 0
+    # for an all-CPU run; non-zero once any stage actually ran on UMAT.
     timing = PipelineTimingReport(
         stages=stage_timings,
         total_ms=sum(t.total_ms for t in stage_timings),
-        total_transfer_ms=0.0,
-        upload_count=0,
-        readback_count=0,
+        total_transfer_ms=accel_transfer_ms,
+        upload_count=accel_uploads,
+        readback_count=accel_readbacks,
     ) if stage_timings else None
     return PipelineExecutionResult(
         upscale_result=upscale_result,
@@ -429,6 +534,7 @@ def run_pipeline(
         source_description=source_description,
         frame_count=len(frames),
         timing=timing,
+        validation=val_report if val_cfg is not None and val_report.per_stage else None,
     )
 
 

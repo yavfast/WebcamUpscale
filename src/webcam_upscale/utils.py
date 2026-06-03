@@ -32,7 +32,16 @@ def to_float32(image: np.ndarray) -> np.ndarray:
 
 
 def to_uint8(image: np.ndarray) -> np.ndarray:
-    return (np.clip(to_float32(image), 0.0, 1.0) * 255.0).round().astype(np.uint8)
+    # Single-pass: avoid the redundant to_float32 (extra astype-copy + double clip).
+    # Bit-identical values to the previous clip(to_float32(x))*255 form.
+    # NOTE: for a uint8 input the SAME array is returned (not a copy) — callers must
+    # treat the result as read-only (all current consumers: imwrite/imencode/cvtColor are).
+    array = np.asarray(image)
+    if array.dtype == np.uint8:
+        return array
+    if array.dtype != np.float32:
+        array = array.astype(np.float32)
+    return (np.clip(array, 0.0, 1.0) * 255.0).round().astype(np.uint8)
 
 
 def to_gray(image: np.ndarray) -> np.ndarray:

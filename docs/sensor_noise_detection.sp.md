@@ -455,7 +455,12 @@ Processing logic (pseudocode):
                         IF LEN(neighbors) < 3: CONTINUE
 
                         local_median = MEDIAN(neighbors)
-                        local_mad = MEDIAN(ABS(neighbors - local_median))
+                        // [C_SND_DEC_01] scale estimated in FLOAT via box mean-abs-dev,
+                        // NOT a 2nd median: MEAN over the window of |x − local_median|,
+                        // scaled 0.845 to approximate MAD (Gaussian: MAD≈0.845·meanAD).
+                        // The old uint8 median-of-abs-dev collapsed small deviations to
+                        // the min_mad floor → ~12 % over-flagging on clean frames.
+                        local_mad = 0.845 * MEAN_OVER_WINDOW(ABS(channel - local_median))
                         local_mad = MAX(local_mad, config.min_mad)
                         deviation = ABS(channel[y, x] - local_median) / local_mad
 
@@ -1082,3 +1087,4 @@ State diagram:
 | 2026-05-22 | Initial version — 12 data structures, 11 contracts, per-camera calibration, 5 noise correction methods, .badpixels export |
 | 2026-05-22 | v1.1 — Review fixes: CameraIdSource promoted to standalone enum (SP_SND_01_03a). NoiseDetectionResult counting semantics clarified (defects_found = unique positions, per_channel_defects counts per channel independently). Extension of SP_WUS PreCorrectionConfig/Result formally documented |
 | 2026-05-23 | Implementation alignment — code restored to SP_SND_02_02 (MAD-relative adaptive detection via cv2.medianBlur on |x − med|; vectorized hot+dead per channel). Row/column banding correction and flat-field normalization wired into `detect_and_correct_noise` and `pre_correct_image(flat_field=...)`. Helper `get_calibration_arrays()` returns `(dark, mask, flat)` for pipeline/streaming. No spec changes — clarification only |
+| 2026-06-03 | SP_SND_02_02 scale estimator updated ([C_SND_DEC_01]): `local_mad` now float box mean-abs-dev (0.845·meanAD) instead of uint8 median-of-abs-dev — the latter over-flagged clean frames (~12-14 %, real-frame 14.4 %→0.18 %). `local_median` unchanged. Pseudocode updated; behaviour-changing (research project, no bit-exact constraint) |

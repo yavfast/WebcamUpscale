@@ -9,6 +9,7 @@ from scipy.fft import irfftn, next_fast_len, rfftn
 
 from .exceptions import WebcamUpscaleError
 from .models import BlurType, DeblurMethod, FFTEnhanceMethod, FocusMeasure, PSFEstimate, PSFEstimationMethod, RestorationConfig, RestorationResult
+from .umat_ops import StageOps
 from .utils import available_gpu, clip_image, to_float32, to_gray
 
 _logger = logging.getLogger(__name__)
@@ -145,16 +146,23 @@ def _wiener_filter_packed(kernel: np.ndarray, shape: tuple[int, int], snr_db: fl
     return packed
 
 
-def _wiener_deblur(image: np.ndarray, kernel: np.ndarray, snr_db: float) -> np.ndarray:
+# [SP_PO_02_02] Wiener's per-channel dft → mulSpectrums → idft chain runs on the stage
+# backend (UMat when planned); the cached packed filter is uploaded once. The [...,0]
+# real-part slice happens on host after readback (UMat has no fancy indexing).
+def _wiener_deblur(
+    image: np.ndarray, kernel: np.ndarray, snr_db: float, ops: StageOps | None = None
+) -> np.ndarray:
+    ops = ops or StageOps()
     array = to_float32(image)
     filt = _wiener_filter_packed(kernel, array.shape[:2], snr_db)
+    filt_d = ops.to_device(filt)
     restored_channels = []
 
     for channel in range(array.shape[2]):
         chan = np.ascontiguousarray(array[..., channel], dtype=np.float32)
-        spectrum = cv2.dft(chan, flags=cv2.DFT_COMPLEX_OUTPUT)
-        product = cv2.mulSpectrums(spectrum, filt, 0)
-        restored = cv2.idft(product, flags=cv2.DFT_SCALE)[..., 0]
+        spectrum = ops.dft(ops.to_device(chan), cv2.DFT_COMPLEX_OUTPUT)
+        product = ops.mul_spectrums(spectrum, filt_d, 0)
+        restored = ops.to_host(ops.idft(product, cv2.DFT_SCALE))[..., 0]
         restored_channels.append(restored)
 
     return clip_image(np.stack(restored_channels, axis=-1))
@@ -283,19 +291,20 @@ def _ensure_3d(image: np.ndarray) -> np.ndarray:
     return image
 
 
-def _apply_deblur(luma: np.ndarray, config: RestorationConfig, psf_estimate: PSFEstimate | None) -> tuple[np.ndarray, PSFEstimate | None]:
+def _apply_deblur(luma: np.ndarray, config: RestorationConfig, psf_estimate: PSFEstimate | None, ops: StageOps | None = None) -> tuple[np.ndarray, PSFEstimate | None]:
     work = _ensure_3d(luma)
     if config.deblur_method == DeblurMethod.WIENER:
         if psf_estimate is None:
             raise WebcamUpscaleError("PSF_REQUIRED", "Wiener deblur requires PSF")
-        return _ensure_3d(_wiener_deblur(work, psf_estimate.kernel, config.wiener_snr)), psf_estimate
+        return _ensure_3d(_wiener_deblur(work, psf_estimate.kernel, config.wiener_snr, ops)), psf_estimate
     if config.deblur_method == DeblurMethod.RICHARDSON_LUCY:
         if psf_estimate is None:
             raise WebcamUpscaleError("PSF_REQUIRED", "Richardson-Lucy deblur requires PSF")
+        # R-L uses the scipy (pocketfft) backend, not cv2 → stays on CPU (no UMat path).
         return _ensure_3d(_richardson_lucy(work, psf_estimate.kernel, config.rl_max_iterations, config.rl_alpha)), psf_estimate
     if config.deblur_method == DeblurMethod.BLIND:
         psf_estimate = estimate_psf(work, PSFEstimationMethod.FFT_AUTO, config.psf_kernel_size)
-        return _ensure_3d(_wiener_deblur(work, psf_estimate.kernel, config.wiener_snr)), psf_estimate
+        return _ensure_3d(_wiener_deblur(work, psf_estimate.kernel, config.wiener_snr, ops)), psf_estimate
     if not config.deblur_model_path:
         raise WebcamUpscaleError("DEBLUR_MODEL_NOT_FOUND", "Neural deblur model path is required")
     return _ensure_3d(_compat_neural_deblur(work, config.deblur_method)), psf_estimate
@@ -316,6 +325,8 @@ def restore_image(
     image: np.ndarray,
     config: RestorationConfig,
     psf: PSFEstimate | None = None,
+    *,
+    ops: StageOps | None = None,
 ) -> RestorationResult:
     if config.device.value == "GPU" and not available_gpu():
         raise WebcamUpscaleError("GPU_UNAVAILABLE", "GPU inference is unavailable")
@@ -335,7 +346,7 @@ def restore_image(
         chroma = None
 
     if config.deblur_method != DeblurMethod.NONE:
-        luma, psf_estimate = _apply_deblur(luma, config, psf_estimate)
+        luma, psf_estimate = _apply_deblur(luma, config, psf_estimate, ops)
 
     if config.fft_enhance != FFTEnhanceMethod.NONE:
         luma = _apply_fft(luma, config)

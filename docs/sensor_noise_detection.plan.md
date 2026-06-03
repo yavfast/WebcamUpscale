@@ -34,7 +34,7 @@
 | Camera ID (IP) | URL hostname parsing | urllib.parse, вже є redact_stream_url в utils.py |
 | Noise map storage | NumPy .npy + JSON metadata | Lossless float32, швидке збереження/завантаження; JSON для metadata |
 | Defect list export | Plain text .badpixels | Сумісність з dcraw/RawTherapee |
-| Adaptive detection | cv2.medianBlur (float32, ksize 3/5) | ~12ms/frame at 640x480, 84 fps; ksize >5 not supported for float32 |
+| Adaptive detection | cv2.medianBlur (uint8, 2×/channel) | **Measured ~24ms @ 640×480, ~64ms @ 1280×720** (not the earlier "~12ms" estimate — corrected 2026-06-03). uint8 path supports ksize>5. Over-flagging + faster/better alternatives benchmarked in [tests/benchmark_mad_alternatives.py] → see [C_SND_DEC_01](./sensor_noise_detection.concept.md#C_SND_DEC_01) |
 | Banding correction | NumPy per-row/col median | Vectorized, без зовнішніх залежностей |
 | Profile directory | `{XDG_DATA_HOME}/webcam_upscale/noise_profiles/` | Стандартний Linux шлях для application data |
 | Hash function | hashlib.sha256, hex[:16] | Коротший, достатньо унікальний для camera_id |
@@ -45,7 +45,7 @@
 
 - [x] Phase 1 — Data models & enums
 - [x] Phase 2 — Camera identification
-- [x] Phase 3 — Noise detection & correction core (vectorized MAD-adaptive hot/dead detection per SP_SND_02_02; ~12ms/frame)
+- [x] Phase 3 — Noise detection & correction core (vectorized MAD-adaptive hot/dead detection per SP_SND_02_02; measured ~24ms/frame @ 640×480 — earlier "~12ms" was an estimate)
 - [x] Phase 4 — Calibration procedures (dark frame + flat-field + defect-mask wired into detect_and_correct_noise)
 - [x] Phase 5 — Profile storage (load/save/list/delete)
 - [ ] Phase 6 — Temporal profiling (code exists, not wired)
@@ -362,6 +362,12 @@ Notes:
 
 ## Backlog
 
+- ~~**MAD detector quality + perf rework**~~ ✅ **DONE 2026-06-03** ([C_SND_DEC_01](./sensor_noise_detection.concept.md#C_SND_DEC_01)) —
+  variant **B** implemented: `local_mad` = float box mean-abs-dev (`cv2.blur`×0.845), `local_med` stays uint8 median.
+  Real-frame over-flagging **14.4 % → 0.18 %**, synthetic recall stays 1.0; no threshold re-tune needed. Regression
+  tests [tests/test_noise_detection_quality.py]; benchmark [tests/benchmark_mad_alternatives.py]. Morphology (C) left
+  as a quality-max fallback. *Still open:* per-frame detection is unchanged — for streaming, **throttling detection
+  (static defects → detect every N frames, cache mask)** is the next speed lever (see C_SND plan UI note on `adaptive_detection_interval`).
 - **FITS export** — export dark_frame/flat_field as FITS files for astronomy software interoperability. Low priority, no current consumer.
 - **GPU-accelerated adaptive detection** — cv2.cuda.medianFilter for GPU path. Deferred to C_PO GPU optimization.
 - **Temperature-aware dark frame** — track sensor temperature for dark current compensation. Webcams don't expose temperature sensors.
@@ -373,3 +379,4 @@ Notes:
 |------|--------|
 | 2026-05-22 | Initial version — 9 phases + backlog, vectorized detection strategy, integration plan with existing Pre-Corrector |
 | 2026-05-22 | v1.1 — Review fixes: switched from cv2.medianBlur (uint8) to scipy.ndimage.median_filter (float32-native). Defect replacement now uses spec-correct median of valid neighbors instead of cv2.inpaint. CameraIdSource spec ref corrected to SP_SND_01_03a |
+| 2026-06-03 | Corrected stale perf claim: adaptive detection measured ~24ms @ 640×480 (not ~12ms); code runs cv2.medianBlur uint8 (reverted from scipy float32 for speed). Added "MAD detector quality + perf rework" backlog item + benchmark harness ([tests/benchmark_mad_alternatives.py]) per [C_SND_DEC_01](./sensor_noise_detection.concept.md#C_SND_DEC_01) |

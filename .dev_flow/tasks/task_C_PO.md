@@ -4,7 +4,7 @@
 |-------|-------|
 | **Task ID** | C_PO |
 | **Created** | 2026-05-21 |
-| **Last updated** | 2026-06-01 |
+| **Last updated** | 2026-06-03 |
 | **Status** | in-progress |
 | **Contributors** | claude-session |
 
@@ -104,14 +104,93 @@
 - [x] models.py: GpuMode/GpuStageBackend/GpuAccelerationConfig/GpuCapabilities; gpu field on OptimizationConfig
 - [x] acceleration.py: query_gpu_capabilities (cv2.ocl + shader probes, cached) + resolve_acceleration_plan (negotiation/fallback)
 - [x] tests/test_acceleration.py (12) — negotiation matrix on synthetic caps
-- [ ] Phase 5b — UMat hot-path wrappers + wire resolve into run_pipeline (separate increment, needs live verify)
+- [x] Phase 5b — UMat hot-path wrappers + wire resolve into run_pipeline (done in the Phase 5b subtask below; pending review + live verify)
 
 **Activity:**
 - 2026-06-01: Confirmed OpenCL available on dev box (NVIDIA RTX 2080 Ti, 10.8 GB) → Level 1 is live-verifiable. Split Phase 5 into 5a (foundation, this) + 5b (UMat wrappers).
 - 2026-06-01: Implemented decision layer (dormant — no runtime consumer yet, mirrors Level 0.5 foundation/wiring split). 122 pytest pass; uncommitted, pending review.
 
+### Subtask: Level 1 Phase 5b — UMat hot-path wrappers + pipeline wiring
+
+- **Author:** claude-session
+- **Status:** in-progress
+- **Goal:** Wrap UMat-amenable ops for UPSCALE/ACCUMULATION/RESTORATION, wire `resolve_acceleration_plan` into `run_pipeline` (batch only), CPU fallback + numerical validation
+
+**Scope (user-decided 2026-06-01):** *all* UMat-amenable stages (UPSCALE resize/blur, ACCUMULATION align+IBP warps, RESTORATION Wiener dft chain); wired into `run_pipeline` only (StreamManager = follow-up). R-L (scipy) + measure_focus stay CPU.
+
+**Progress:**
+- [x] NumericalValidationReport model + PipelineExecutionResult.validation field
+- [x] umat_ops.py — StageOps/UMatOps dispatch + transfer counters + CPU fallback
+- [x] Thread ops into upscale / accumulation / restoration Wiener
+- [x] acceleration.py: clamp_plan_to_implemented (RESIDENT→UMAT/CPU) + validate_numerical_equivalence
+- [x] Wire plan + per-stage UMAT dispatch into run_pipeline
+- [x] tests/test_umat_ops.py + pipeline-level UMAT equivalence tests (18; OpenCL-gated skip cleanly)
+- [x] pytest green (142 pass, +18) + dev server restarted
+- [x] pre-commit review (clean-context subagent) — PASS, warnings only; 3 applied
+- [ ] user live verify on RTX 2080 Ti
+
+**Activity:**
+- 2026-06-01: Scoped UMat-amenable ops per stage (grep); stopped dev server for bulk edit. OpenCL confirmed available on dev box.
+- 2026-06-01: pre_correction perf (user: "30ms на прості операції — багато"). Profiled: it's not simple ops — MAD hot/dead = 6× medianBlur/frame + debanding = 6× np.median/frame, per channel. **Measured-driven** fixes (chose parallel+uint8, but measurement corrected the lever): (1) MAD medianBlur f32→**uint8** (~2.5×/call: 5.9→2.35ms) — kept cv2-internal-threaded, NOT channel-parallel (cv2 already saturates cores → splitting is a wash). (2) Debanding (np.median, GIL-releasing) **channel-parallel WITHOUT cv2 guard** → 31→11ms isolated. Added `parallel.parallel_channels(op, n, workers, guard=False)` (guard pins cv2 only when the op self-threads). Full pipeline 640×480: 57.5→40ms serial→parallel, **bit-exact** (array_equal). Gated <100k px → serial (no pool overhead). 148 pytest (+4 parallel_channels/debanding bit-exact). **Finding for future:** the ~24ms MAD floor needs an algorithmic change (downscaled detection / throttle every N frames), not threading. Also flagged separately: 92% pixels flagged as defects = MAD threshold mistuned for the scene (quality, not speed).
+- 2026-06-01: Per-stage profiling (user request) + answered "чому FPS однаковий CPU vs UMat": FPS is **capture-bound** (capture loop paced by camera/`fps_limit`; processing waits on input_queue), so backend doesn't move FPS unless compute is the bottleneck — need per-stage compute, not FPS. Added: stream EMA per-stage timing (`StreamStats.stage_timings`, `_record_stage_timing`, α=0.25) for pre_correction/accumulation/deblur/upscale/fft + backend label via `_dispatch`; `/api/stream/stats` exposes `stage_timings`; batch `_pipeline_result_payload` now returns `timing` (PipelineTimingReport serialized). UI: `#stageProfile` panel (table: stage/backend-badge/compute+xfer) rendered live in stream poll + after batch run; app.js?v=4. 144 pytest (+1 stream-timings). Server restarted.
+- 2026-06-01: Stream UMat wiring (user report: "FPS не змінюється" — gpu mode was inert in live stream). Root cause: `StreamManager._processing_loop` called restore_image/upscale_image without `ops=` and never read `optimization.gpu`. Fixed: loop now resolves the plan per-frame from `self.config.optimization` (hot-updatable; query cached) and dispatches DeBlur + Upscale via `run_with_cpu_fallback` (rolling EMA accumulation stays CPU). No app.js change — stream start/update already POST `buildPipelineConfig()` which carries `optimization`. Stream-loop equivalence test added (UMAT≡CPU ≤1e-3). 143 pytest. Caveat surfaced to user: per-frame UMat transfer may not raise FPS on small frames.
+- 2026-06-01: UI knob added (user request) — `gpuMode` select (OFF/AUTO/UMAT) in the Pipeline section ([static/index.html]); app.js `buildOptimizationConfig()` attaches `optimization.gpu.mode` to both config builders (flexible + legacy), OFF → key omitted → `optimization=None` (pre-C_PO path). Registered in `_STATE_FIELDS` (persists/restores). Found+fixed a latent gap: `optimization` was previously **never** mapped from UI → `PipelineConfig` (only reachable via curl). RESIDENT omitted from the dropdown (Level 2 unbuilt). Batch-only (stream doesn't consume gpu yet). Static-only edit (no server restart); JS `node --check` OK; payload parse verified (UMAT→GpuMode.UMAT, OFF→None).
+- 2026-06-01: Implemented full Phase 5b. `umat_ops.StageOps`/`UMatOps` (shared cv2-op bodies, only to_device/to_host differ; UMatOps tracks upload/readback/transfer_ms). Threaded `ops` into upscale (resize+blur), accumulation align+IBP warps, Wiener dft chain (R-L/measure_focus stay CPU). `run_pipeline` resolves the plan once, dispatches per-stage UMAT with CPU fallback (`run_with_cpu_fallback`) + opt-in one-shot validation; UMAT⊥CPU_PARALLEL (oversubscription guard). RESIDENT degrades via `clamp_plan_to_implemented`. Timing report now carries transfer_ms/upload/readback. 142 pytest pass. Server back up on :8000.
+- 2026-06-03: **Automated live verify** (server launched via systemd, :8000 active). Confirmed live: OpenCL/RTX 2080 Ti detected by `query_gpu_capabilities` (10820 MB, OPENGL_GLSL best); `gpuMode` field present in `/api/ui/state`. Batch run (test/data ×5, ACCUM+WIENER+UPSCALE) via `/api/pipeline/run` → `/api/results`: UMAT mode dispatched RESTORATION+UPSCALE on **UMAT** (xfer_ms 4.1 / 31.9), MOTION+ACCUMULATION stayed **CPU** (xfer 0); OFF baseline all-CPU — backend/transfer labelling honest. **UMAT≡CPU equivalence confirmed in-process** on real frames upscaled to 1920×2560: max abs diff **1.3e-6** (≤ 1e-3 tol). Caveat reproduced: on these frames UMAT total 335 ms > CPU 239 ms (UPSCALE 156 vs 89) — transfer overhead, as previously flagged. **Remaining gate: user manual visual verify on the live UI.**
+
+### Subtask: MAD-detector alternatives — benchmark + doc proposals
+
+- **Author:** claude-session
+- **Status:** done
+- **Goal:** Benchmark replacements for the dual-`medianBlur` MAD hot/dead detector; record measured proposals in the right docs
+
+**Progress:**
+- [x] Build benchmark harness ([tests/benchmark_mad_alternatives.py]) — synthetic frame w/ known defects, time + precision/recall/F1
+- [x] Measure current + 4 variants (A global MAD, B box mean-AD, C morph f32, C2 morph u8) at 640×480 + 1280×720
+- [x] Write proposals into **C_SND** (concept §3.1.1a + DEC_01; plan: fix stale ~12ms + backlog item) + **C_PO** (hotspot row cross-ref) — per user decision
+- [x] Correctness gate [tests/test_mad_alternatives.py] (12 tests); full suite 160 pass
+
+**Activity:**
+- 2026-06-03: User asked for a faster `cv2.medianBlur` alternative + docs + benchmark. Surfaced placement fork (MAD detector is C_SND-owned, not C_PCR which scopes noise out); user chose **C_SND + C_PO cross-ref**. Left pre_correction.*.md untouched (avoids contradicting C_PCR scope).
+- 2026-06-03: Benchmark **overturned intuition**: (1) `current` over-flags 12.5% @ precision 0.01 on a *clean* frame — root cause is **uint8 quantisation of the MAD scale** collapsing to the `min_mad` floor; (2) "cheap global MAD" (A) is *slower* (`np.median` O(n log n)); (3) **B** (float box mean-AD) is the sweet spot — 1.3× faster AND ×30 precision; (4) morphology (C) best F1 0.95 but slower (uint8 doesn't help). Recorded measured table + DEC_01 (status OPEN, proposal only — breaks bit-exact, needs threshold re-tune via a dedicated fix cycle).
+
+### Subtask: Stream data-path profiling + cheap copy wins (Increment 1)
+
+- **Author:** claude-session
+- **Status:** done
+- **Goal:** Investigate user's "FPS drops while CPU/GPU idle" hypothesis (copies + single-thread); land safe copy-reduction wins
+
+**Progress:**
+- [x] Map stream data path (capture/processing/MJPEG threads, queue, double-buffer)
+- [x] Live gap analysis (`/api/stream/stats`) + full instrumented chain on a real camera frame (CPU vs UMAT)
+- [x] Increment 1: `to_uint8` single-pass + drop redundant `pre_correct` copy (bit-identical, 160 pytest)
+- [ ] Increment 2: cross-stage pipelining (needs concept/spec — separate increment)
+
+**Activity:**
+- 2026-06-03: User pushed back on the MAD micro-opt framing — suspects copies + single-threadedness (FPS drops while CPU/GPU idle). **Confirmed with measurement** (research project — bit-exact not required). Full chain @ 640×480→1280×960: processing-thread serial chain ≈119ms CPU → ~8.4 fps; UMAT ≈140ms (WORSE — per-stage upload/readback, no residency). **"Not loaded" = single-core illusion** (1 core ~100%, ~12% aggregate). Dominant = compute stages (pre_correction MAD 47ms + Wiener 42ms + upscale 21ms), copies secondary @ 640×480 but balloon @ 1080p (to_float32 27ms, to_uint8 39ms). Live current config (precorrect+accum) is pre_correction-bound (41ms of 60ms budget). estimate_psf negligible for Gaussian (0.07ms — my earlier flag overblown).
+- 2026-06-03: Increment 1 landed — `utils.to_uint8` single-pass (no redundant `to_float32` astype+double-clip; bit-identical; 23% faster @1080p, ~0 @640×480) + removed redundant `.copy()` in `pre_correct_image` (to_float32 already fresh; −1 full-frame copy/frame). 160 pytest pass; server restarted. Honest impact: resolution-scaling, small @640×480. Real levers remain pipeline (#1) + MAD (#2). UMAT size-gate deferred to GPU/residency track (threshold = a design decision).
+
+### Subtask: pre_correct_image param-estimation optimization (fix)
+
+- **Author:** claude-session
+- **Status:** done
+- **Goal:** Cut pre_correction overhead — subsample correction-parameter estimation + reuse one mean for WB+gamma
+
+**Progress:**
+- [x] `param_sample_step` field on PreCorrectionConfig (default 8, ≥1)
+- [x] WB/gamma/auto-levels params estimated on `result[::N,::N]`; corrections still full-frame
+- [x] WB per-channel mean computed once, propagated through linear WB/exposure, reused for gamma luma (drop cvtColor)
+- [x] Tests (5) + 167 pytest; review PASS; docs propagated (C_PCR concept §3.1a, SP_PCR field/pseudocode); live verify
+
+**Activity:**
+- 2026-06-03: User asked (ask) why WB & gamma recompute means separately and whether params can be estimated on a pixel subset. Measured: WB mean full 32ms@1080p vs [::8] 0.58ms; auto-levels percentile 128ms→2.8ms; gamma luma analytic = dot(channel means, ITU-R 601) Δ≈0. Implemented both (fix). Live pre_correction WB+gamma+noise ~35→27ms @640×480; tests assert subsample within tol of full-res + analytic luma within 0.01 of cvtColor. Review PASS — non-blocking: gamma branch can flip under saturation (mean>1); documented in C_PCR §3.1a caveat (heuristic, output valid).
+
 ## Coordination Notes
 
+- 2026-06-03 [claude-session] — **MAD fix-cycle done (C_SND_DEC_01 resolved → variant B).** `noise_detection.py` step [c]: `local_mad` now float box mean-AD (`cv2.blur`×0.845) instead of uint8 median-of-abs-dev; `local_med` unchanged. **Live verify:** defects 44316→3078 (~14%→~1%), pre_correction 41→35ms, fps 16.7 (capture-bound at this config). Synthetic recall 1.0 on realistic hot/dead. +2 regression tests; 162 pytest. Docs propagated: C_SND concept §3.1.1/§3.1.1a/DEC_01, SP_SND_02_02 pseudocode, PL_SND backlog→done, C_PO hotspot row. **Pre-commit review (clean-context subagent): PASS** — bit-identical to_uint8 confirmed, .copy() removal safe (no in-place mutation; noise path copies input), box mean-AD sound (0.845, min_mad floor, per-channel determinism preserved). 2 cosmetic warnings applied (to_uint8 aliasing docstring; benchmark dead const). **Open:** user manual live verify → commit. Next speed lever for stream: throttle detection every N frames (static defects).
+- 2026-06-03 [claude-session] — Phase 5b automated live verify PASS (see Phase 5b Activity). **Finding (minor, deferred):** when `numerical_validation.enabled=true`, the `NumericalValidationReport` is computed in `run_pipeline` and set on `PipelineExecutionResult.validation`, but `_pipeline_result_payload` does **not** serialize it → the report never reaches the API/UI (`/api/results` shows `validation: <none>`). Defaults off; equivalence is covered by 18 pytest. Candidate for a propagate/follow-up (surface validation in the batch payload + stream stats). Does not block commit.
+- 2026-06-01 [claude-session] — Phase 5b pre-commit review (clean-context subagent): **PASS** (no blocking). Confirmed UMAT results genuinely used, honest backend/transfer reporting (no-op UMAT stage → CPU), cv2.error CPU fallback, UMAT⊥CPU_PARALLEL, Wiener post-readback `[...,0]` slice correct, `compute_ms=max(total−transfer,0)`, `optimization=None`/`OFF` bit-identical. **Applied 3 of 5 warnings:** (1) reordered validation double-run to run UMAT first → CPU reference skipped entirely for no-op stages; (2) reuse `passed` from `validate_numerical_equivalence` instead of recomputing; (3) SP_PO_05_02 note that UMat FFT paths use relaxed ≤1e-3. **Deferred (recorded):** MOTION/FFT_FILTER inert plan entries (in `_PLAN_STAGES` but not dispatch-routed — out of Phase 5b scope, report CPU honestly); RESIDENT→CPU clamp drops CPU_PARALLEL for restoration/upscale (edge-only, those stages aren't parallelized). 142 pytest pass after fixes.
+- 2026-06-01 [claude-session] — Phase 5b started. User chose full UMat scope (all 3 stages) + run_pipeline-only wiring. Design: `umat_ops.StageOps`/`UMatOps` (cv2 ops dispatch on ndarray vs cv2.UMat, identical method bodies — only to_device/to_host differ); CPU fallback on cv2.error re-runs the stage with CPU ops; transfer/upload/readback counters tracked on the ops instance for the timing report. RESIDENT (Level 2, unbuilt) degrades to UMAT/CPU via clamp_plan_to_implemented. scipy carry-over (Phase 3 review) stays deferred — no scipy stage is parallelized in this increment.
 - 2026-06-01 [claude-session] — Phase 5a pre-commit review (clean-context subagent): **PASS** (no blocking, no warnings). Full negotiation matrix traced clean; enum-identity risk sidestepped via `.value` comparison; query never raises; cache+force sound; `gpu` default_factory no regression. Closed nit: added SP_PO_03_01 warning (mode==OFF + explicit per_stage/runtime_preference ignored) + 2 tests → 124 pytest. Deferred (recorded): vram auto-detect → Level 2, runtime_preference → Phase 6.
 - 2026-06-01 [claude-session] — Phase 4 pre-commit review (clean-context subagent): **PASS** (no blocking, no warnings). Verified all `_*_t0` markers defined before use, type-ignore on grain access is sound (short-circuited by `_acc_parallel`), models match SP_PO_01_10/01_11, CPU-run zero-transfer invariant holds, no regression from defaulted `timing` dataclass field. Closed one nit: added MOTION assertion to the timing test. 110 pytest pass.
 - 2026-06-01 [claude-session] — Pre-commit review (clean-context subagent): **WARNINGS, no blocking issues**. Verified bit-exact TILE reduction (2D+3D), edge-tile halo math, ex.map order-preserving merge, pydantic enum-key round-trip, cpu=None ≡ serial. One non-blocking warning: scipy half of oversubscription guard is inert for the wired (numpy) accumulation path and not reliably thread-local — cv2 half is the effective lever. Fixed docstring to state this accurately + recorded PL_PO Phase 5 carry-over (limit scipy workers inside the worker op for RESTORATION/MOTION). No code-behavior change.
@@ -138,7 +217,16 @@
 
 ## Shared Activity Log
 
-- 2026-06-01: PL_PO Phase 5a (Level 1 foundation) — GPU config models + acceleration.py (caps query + plan resolution); dormant decision layer. 122 pytest. Uncommitted, pending review — claude-session
+- 2026-06-03: Camera FPS investigation (ask) → root cause = auto-exposure (Aperture-Priority, ~240ms integration in dim light caps capture ~12fps, not 30; v4l2-confirmed). Filed **TODO in C_CAM** (concept §2.1 callout + PL_CAM Phase 10): dynamic enumeration of ALL V4L2 controls (typed int/menu/bool) + auto-exposure off switch + exposure-time control, replacing hardcoded 7-control CAMERA_CONTROL_MAP. Docs-only — claude-session
+- 2026-06-03: pre_correct_image param-estimation optimized (fix): `param_sample_step` (def 8) subsamples WB/gamma/levels stats; one shared per-channel mean for WB+gamma (analytic luma, drops cvtColor). Live ~35→27ms; 167 pytest; review PASS; C_PCR docs propagated — claude-session
+- 2026-06-03: pre_correct_image no-op overhead cut (Increment 1): `modified` flag gates the final clip; overcorrection-warning now conditional (modified + logger.isEnabledFor — it's diagnostic-only, no effect on output); dropped redundant final `astype`; untouched frame returns to_float32 passthrough. All-OFF stream path ~4ms→~1.6ms, bit-identical, 162 pytest. Parallelism rejected for elementwise ops (memory-bandwidth-bound → ~no gain); win is fewer passes — claude-session
+- 2026-06-03: UI — added raw-camera FPS badge to the Original frame (`/api/stream/stats` now returns `camera_fps` from `CameraService.get_fps()`; app.js `#originalFps` in pollFps; app.js?v=5). Lets user compare raw vs processed FPS directly. Live: raw 20.0 / proc 19.9. 162 pytest — claude-session
+- 2026-06-03: MAD detector fix landed (C_SND_DEC_01→B): float box mean-AD scale; over-flag 44316→3078 live (~14%→~1%), pre_correction 41→35ms, recall 1.0; +2 tests, 162 pytest; review PASS; docs propagated. Open: user verify → commit — claude-session
+- 2026-06-03: Stream data-path profiled (live + instrumented chain) — confirmed user's hypothesis: serial single-thread chain (~119ms→8fps, "idle" = single-core illusion), UMAT worse (no residency), copies scale with resolution. Increment 1 landed: `to_uint8` single-pass + dropped redundant `pre_correct` copy (bit-identical, 160 pytest). Next: pipelining (concept/spec) — claude-session
+- 2026-06-03: MAD-detector alternatives benchmarked ([tests/benchmark_mad_alternatives.py]) — current over-flags (12.5%, prec 0.01) via uint8-MAD quantisation; B (float box mean-AD) faster+more precise, C (morph) best quality. Proposals → C_SND (§3.1.1a, DEC_01, plan backlog) + C_PO hotspot row; 12 correctness tests; 160 pytest. Proposal only (not implemented) — claude-session
+- 2026-06-03: PL_PO Phase 5b automated live verify PASS — server up (:8000), OpenCL/RTX live, UMAT dispatch + honest backend/transfer labelling confirmed via API, UMAT≡CPU max diff 1.3e-6. Minor deferred finding: validation report not serialized to payload. Open: user manual visual verify → then commit — claude-session
+- 2026-06-01: PL_PO Phase 5b implemented (uncommitted) — UMat hot-path (`umat_ops.py`) for UPSCALE/ACCUMULATION/RESTORATION-Wiener + `resolve_acceleration_plan` wired into `run_pipeline`; CPU fallback + opt-in numerical validation + transfer timing. 142 pytest pass (+18). Pending: pre-commit review + user live verify — claude-session
+- 2026-06-01: Committed **63c3767** — PL_PO Phase 5a (Level 1 foundation: GPU config + acceleration.py decision layer). Review PASS, 124 pytest. Next: Phase 5b (UMat wrappers + wire into pipeline, needs scope + live verify) — claude-session
 - 2026-06-01: Committed **03b7451** — PL_PO Phase 4 (timing report). Review PASS, 110 pytest. Level 0.5 complete (Phases 1–4). Remaining: Levels 1–2, Incremental SP/PL propagation — claude-session
 - 2026-06-01: PL_PO Phase 4 done (uncommitted) — timing report models + per-stage instrumentation in run_pipeline; 110 pytest. Pending pre-commit review + commit. Remaining: Levels 1–2, Incremental SP/PL propagation — claude-session
 - 2026-06-01: Committed **75660bc** — C_PO Level 0.5 (Phases 1–3) + SP_PO + PL_PO + Incremental axis. Review WARNINGS-only, 108 pytest. Remaining: PL_PO Phase 4 (timing report), Levels 1–2 — claude-session

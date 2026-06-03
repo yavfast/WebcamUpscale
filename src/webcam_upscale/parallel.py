@@ -127,6 +127,28 @@ def single_thread_backends():
         cv2.setNumThreads(prev)
 
 
+# [SP_PO_02_03] Run a per-channel op concurrently and return its results in channel
+# order. Unlike `parallel_map` (which restacks an HxW result), `op(ch_index)` may return
+# any value — a tuple of (corrected_channel, count, mask) etc. — so multi-output
+# per-channel stages (e.g. sensor-noise detection) can parallelize across the 3 RGB
+# channels. Bit-exact vs serial: channels are independent. Guarded against
+# oversubscription (cv2 pinned to 1 thread inside the pool).
+# `guard` pins cv2 to one thread inside the pool (SP_PO_04_03) — REQUIRED when the op
+# itself calls a cv2 routine that multithreads internally (else cv2-threads × pool
+# oversubscribe). Pass guard=False for pure-numpy ops (e.g. np.median debanding): they
+# don't self-thread, so the guard would only forfeit cv2's own parallelism elsewhere and
+# give no benefit. (Measured: cv2.medianBlur already saturates cores, so channel-splitting
+# it is a wash; np.median does not, so channel-splitting it without the guard is ~3×.)
+def parallel_channels(
+    op: Callable[[int], object], n_channels: int, *, workers: int, guard: bool = True
+) -> list:
+    if workers <= 1 or n_channels <= 1:
+        return [op(ch) for ch in range(n_channels)]
+    ctx = single_thread_backends() if guard else contextlib.nullcontext()
+    with ThreadPoolExecutor(max_workers=min(workers, n_channels)) as ex, ctx:
+        return list(ex.map(op, range(n_channels)))
+
+
 # --- split / merge primitives ----------------------------------------------
 
 

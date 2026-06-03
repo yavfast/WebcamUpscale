@@ -63,6 +63,14 @@
           </select>
         </label>
         <label id="modeLabel"><span>Mode</span><select id="mode"></select></label>
+        <label><span>GPU Acceleration</span>
+          <select id="gpuMode">
+            <option value="OFF">Off (CPU only)</option>
+            <option value="AUTO">Auto (best available)</option>
+            <option value="UMAT">UMat (OpenCL)</option>
+          </select>
+        </label>
+        <span class="muted" style="font-size:0.8em">Level&nbsp;1 GPU offload for batch runs (UPSCALE / ACCUMULATION / Wiener); CPU fallback always available.</span>
       </details>
 
       <details class="panel stage-panel" data-stage="2" open>
@@ -303,16 +311,17 @@
         <div class="output-grid">
           <figure class="output-frame">
             <img id="imageOriginal" alt="Original" />
-            <figcaption>Original</figcaption>
+            <figcaption>Original <span id="originalFps" class="fps-badge">-- fps</span></figcaption>
           </figure>
           <figure class="output-frame">
             <img id="imageCorrected" alt="Corrected" />
             <figcaption>Corrected <span id="processedFps" class="fps-badge">-- fps</span></figcaption>
           </figure>
         </div>
+        <div id="stageProfile" class="stage-profile" style="display:none"></div>
       </div>
     </section>
   </main>
-  <script type="module" src="/static/app.js?v=3"></script>
+  <script type="module" src="/static/app.js?v=5"></script>
 </body>
 </html>

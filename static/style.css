@@ -315,3 +315,14 @@ output { display: inline-block; min-width: 2.5em; text-align: right; color: var(
   .workspace { grid-template-columns: 1fr; height: auto; overflow: auto; }
   .left-col { border-right: none; border-bottom: 1px solid var(--border); }
 }
+
+/* [SP_PO_01_10/01_11] Per-stage profiling panel (stream + batch) */
+.stage-profile { margin-top: 0.6rem; }
+.profile-table { width: 100%; border-collapse: collapse; font-size: 0.8rem; }
+.profile-table th, .profile-table td { text-align: left; padding: 2px 6px; border-bottom: 1px solid var(--border); }
+.profile-table td.num, .profile-table th:last-child { text-align: right; }
+.profile-total { font-size: 0.75rem; margin-top: 3px; }
+.backend-badge { font-size: 0.7rem; padding: 1px 5px; border-radius: 3px; font-weight: 600; }
+.backend-badge.umat { background: #1d6f42; color: #fff; }
+.backend-badge.par { background: #555; color: #fff; }
+.backend-badge.cpu { background: var(--border); color: var(--fg, #ccc); }

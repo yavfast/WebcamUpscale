@@ -171,6 +171,7 @@ function clearOutputs() {
   imageOriginal?.removeAttribute('src');
   imageCorrected?.removeAttribute('src');
   setCorrectedPlaceholder();
+  renderStageProfile(null);
 }
 
 function updateSourceFields() {
@@ -912,7 +913,18 @@ function buildFlexibleConfig() {
   }
   const stream = buildStreamConfig();
   if (stream) config.stream = stream;
+  const optimization = buildOptimizationConfig();
+  if (optimization) config.optimization = optimization;
   return config;
+}
+
+// [SP_PO_01_01] Optional acceleration config. OFF → omit the key entirely so the
+// backend sees optimization=None (pre-C_PO bit-identical CPU path). Level 1 (UMat) is
+// wired into batch run_pipeline only — see PL_PO Phase 5b.
+function buildOptimizationConfig() {
+  const gpuMode = $('gpuMode')?.value || 'OFF';
+  if (gpuMode === 'OFF') return null;
+  return { gpu: { mode: gpuMode } };
 }
 
 function buildPipelineConfig(modeOverride = null, upscaleMethodOverride = null) {
@@ -938,6 +950,8 @@ function buildPipelineConfig(modeOverride = null, upscaleMethodOverride = null) 
   }
   const restoration = buildRestorationConfig();
   if (restoration && restorationModes.includes(pm)) config.restoration = restoration;
+  const optimization = buildOptimizationConfig();
+  if (optimization) config.optimization = optimization;
   return config;
 }
 
@@ -1003,6 +1017,21 @@ function renderResults(stageImages) {
       if (h) setCorrectedHistograms(h.brightness, h.saturation);
     };
   }
+}
+
+// [SP_PO_01_10/01_11] Render per-stage profiling (shared by live stream + batch result).
+// rows: [{name, backend, ms, transfer_ms}]. Empty/falsy → hide the panel.
+function renderStageProfile(rows, totalLabel) {
+  const el = $('stageProfile');
+  if (!el) return;
+  if (!rows || !rows.length) { el.style.display = 'none'; el.innerHTML = ''; return; }
+  const body = rows.map((r) => {
+    const xfer = (r.transfer_ms || 0) > 0.05 ? ` <span class="muted">+${r.transfer_ms.toFixed(1)} xfer</span>` : '';
+    const cls = r.backend === 'UMAT' ? 'umat' : (r.backend === 'CPU_PARALLEL' ? 'par' : 'cpu');
+    return `<tr><td>${r.name}</td><td><span class="backend-badge ${cls}">${r.backend}</span></td><td class="num">${r.ms.toFixed(1)} ms${xfer}</td></tr>`;
+  }).join('');
+  el.innerHTML = `<table class="profile-table"><thead><tr><th>Stage</th><th>Backend</th><th>Compute</th></tr></thead><tbody>${body}</tbody></table>${totalLabel ? `<div class="muted profile-total">${totalLabel}</div>` : ''}`;
+  el.style.display = '';
 }
 
 function updateProgress(stage) {
@@ -1102,6 +1131,13 @@ async function runPipeline() {
   try {
     const result = await waitForResult(start.run_id);
     renderResults(result.stage_images);
+    if (result.timing && result.timing.stages?.length) {
+      const rows = result.timing.stages.map((t) => ({ name: t.stage, backend: t.backend, ms: t.compute_ms, transfer_ms: t.transfer_ms }));
+      const tm = result.timing;
+      renderStageProfile(rows, `total ${tm.total_ms.toFixed(1)} ms · xfer ${tm.total_transfer_ms.toFixed(1)} ms · upload ${tm.upload_count} / readback ${tm.readback_count}`);
+    } else {
+      renderStageProfile(null);
+    }
     const upInfo = result.upscale ? `${result.upscale.method} ${result.upscale.scale_factor}x` : 'no upscale';
     let summary = `${result.source} | ${result.frame_count}fr | ${upInfo}`;
     if (result.pre_correction?.noise) {
@@ -1200,6 +1236,19 @@ async function pollFps() {
         if (s.dark_frame_applied) info += ' | DF';
       }
       $('processedFps').textContent = info;
+      // Raw camera capture FPS on the Original frame — shows any processing-induced drop.
+      const origFps = $('originalFps');
+      if (origFps) {
+        origFps.textContent = (typeof s.camera_fps === 'number' && s.camera_fps > 0)
+          ? `${s.camera_fps.toFixed(1)} fps` : '-- fps';
+      }
+      // [SP_PO_01_10] Live per-stage profiling under the FPS badge.
+      const st = s.stage_timings;
+      if (st && Object.keys(st).length) {
+        const rows = Object.entries(st).map(([name, t]) => ({ name, backend: t.backend, ms: t.ms, transfer_ms: t.transfer_ms || 0 }));
+        const perFrame = rows.reduce((a, r) => a + r.ms, 0);
+        renderStageProfile(rows, `per-frame compute ≈ ${perFrame.toFixed(1)} ms (cap ≈ ${perFrame > 0 ? (1000 / perFrame).toFixed(0) : '∞'} fps); actual fps is capture-bound`);
+      }
       const noiseInfo = $('noiseProfileInfo');
       if (noiseInfo && s.noise_active) {
         let status = `Active — ${s.noise_defects_found} defects`;
@@ -1239,7 +1288,7 @@ function pushStreamConfig() {
 
 const _STATE_FIELDS = [
   'sourceType', 'cameraIndex', 'cameraResolution', 'streamUrl', 'maxFrames', 'fpsLimit', 'timeoutSec',
-  'pipelineType', 'mode', 'motionMethod', 'motionThreshold', 'staticPixelThreshold', 'minOverlapRatio',
+  'pipelineType', 'mode', 'gpuMode', 'motionMethod', 'motionThreshold', 'staticPixelThreshold', 'minOverlapRatio',
   'accumulationStrategy', 'noiseEstimation', 'subpixelFusion', 'scaleFactor', 'upscaleMethod',
   'shaderRuntime', 'upscaleModelPath', 'deblurMethod', 'fftEnhance', 'deblurModelPath',
   'wienerSnr', 'rlMaxIterations', 'rlAlpha', 'psfEstimation', 'psfKernelSize', 'psfSigma', 'psfRadius',

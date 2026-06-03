@@ -828,6 +828,11 @@ class PreCorrectionConfig(ModelBase):
     auto_levels: bool = False
     levels_clip_percent: float = 0.5
     exposure_compensation: float = 0.0
+    # [C_PCR] Correction PARAMETERS (WB per-channel mean, gamma brightness, auto-levels
+    # percentiles) are global statistics — estimated on a strided subsample `result[::N,::N]`
+    # for ~N²× cheaper reductions/percentiles. The correction itself still applies to every
+    # pixel. 1 = full image (no subsampling); 8 = 1/64 of pixels (default).
+    param_sample_step: int = 8
 
     @model_validator(mode="after")
     def validate_pre_correction(self) -> "PreCorrectionConfig":
@@ -837,6 +842,8 @@ class PreCorrectionConfig(ModelBase):
             raise ValueError("levels_clip_percent must be in (0.0, 5.0)")
         if not -2.0 <= self.exposure_compensation <= 2.0:
             raise ValueError("exposure_compensation must be in [-2.0, 2.0]")
+        if self.param_sample_step < 1:
+            raise ValueError("param_sample_step must be >= 1")
         return self
 
 
@@ -1303,6 +1310,15 @@ class NumericalValidationConfig(ModelBase):
         if self.uint8_tolerance_lsb < 0:
             raise ValueError("uint8_tolerance_lsb must be >= 0")
         return self
+
+
+# [SP_PO_01_13] NumericalValidationReport — outcome of one-shot GPU↔CPU equivalence
+# checks (SP_PO_02_10), one max-abs-diff per validated stage.
+class NumericalValidationReport(ModelBase):
+    per_stage: dict[PipelineStage, float] = Field(default_factory=dict)
+    max_abs_diff: float = 0.0
+    tolerance_used: float = 1.0e-4
+    passed: bool = True
 
 
 # [SP_PO_01_02] CpuParallelismConfig — Level 0.5 thread-level data parallelism.

@@ -16,6 +16,7 @@ from .models import (
     SubpixelFusion,
 )
 from .parallel import parallel_tile_reduce, resolve_workers
+from .umat_ops import StageOps
 from .utils import clip_image, to_float32, to_gray
 
 
@@ -72,28 +73,34 @@ def _masked_median(float_frames: list[np.ndarray], masks: list[np.ndarray]) -> n
     return clip_image(result)
 
 
-def _align_on_hr_grid(float_frames: list[np.ndarray], scale: int = 2) -> tuple[list[np.ndarray], list[tuple[float, float]]]:
+def _align_on_hr_grid(
+    float_frames: list[np.ndarray], scale: int = 2, ops: StageOps | None = None
+) -> tuple[list[np.ndarray], list[tuple[float, float]]]:
+    ops = ops or StageOps()
     reference = float_frames[0]
     reference_gray = to_gray(reference).astype(np.float32)
     height, width = reference.shape[:2]
     aligned: list[np.ndarray] = []
     offsets: list[tuple[float, float]] = []
 
+    # [SP_PO_02_02] phaseCorrelate stays on host (reduction, not UMat-amenable); the
+    # resize+warpAffine chain runs on the stage backend, one upload/readback per frame.
     for frame in float_frames:
         gray = to_gray(frame).astype(np.float32)
         shift, _ = cv2.phaseCorrelate(reference_gray, gray)
         dx, dy = float(shift[0]), float(shift[1])
         offsets.append((dx, dy))
-        upscaled = cv2.resize(frame, (width * scale, height * scale), interpolation=cv2.INTER_LANCZOS4)
+        src = ops.to_device(frame)
+        upscaled = ops.resize(src, (width * scale, height * scale), cv2.INTER_LANCZOS4)
         matrix = np.array([[1.0, 0.0, -dx * scale], [0.0, 1.0, -dy * scale]], dtype=np.float32)
-        warped = cv2.warpAffine(
+        warped = ops.warp_affine(
             upscaled,
             matrix,
             (width * scale, height * scale),
-            flags=cv2.INTER_LANCZOS4,
-            borderMode=cv2.BORDER_REPLICATE,
+            cv2.INTER_LANCZOS4,
+            cv2.BORDER_REPLICATE,
         )
-        aligned.append(clip_image(warped))
+        aligned.append(clip_image(ops.to_host(warped)))
 
     return aligned, offsets
 
@@ -124,21 +131,35 @@ def _fuse_max_of_min(frames: list[np.ndarray]) -> np.ndarray:
     return clip_image(running_max)
 
 
-def _fuse_ibp(frames: list[np.ndarray], offsets: list[tuple[float, float]], scale: int, iterations: int = 5) -> np.ndarray:
+def _fuse_ibp(
+    frames: list[np.ndarray],
+    offsets: list[tuple[float, float]],
+    scale: int,
+    iterations: int = 5,
+    ops: StageOps | None = None,
+) -> np.ndarray:
+    ops = ops or StageOps()
     estimate = clip_image(np.mean(np.stack(frames, axis=0), axis=0))
     height, width = frames[0].shape[:2]
 
+    # [SP_PO_02_02] Both back-projection warps run on the stage backend; the estimate is
+    # uploaded once per iteration and reused across frames for the forward warp.
     for _ in range(iterations):
         correction = np.zeros_like(estimate)
+        estimate_d = ops.to_device(estimate)
         for frame, (dx, dy) in zip(frames, offsets):
             hr_dx, hr_dy = dx * scale, dy * scale
             shift_back = np.array([[1.0, 0.0, hr_dx], [0.0, 1.0, hr_dy]], dtype=np.float32)
-            simulated = cv2.warpAffine(estimate, shift_back, (width, height),
-                                       flags=cv2.INTER_LANCZOS4, borderMode=cv2.BORDER_REPLICATE)
+            simulated = ops.to_host(
+                ops.warp_affine(estimate_d, shift_back, (width, height),
+                                cv2.INTER_LANCZOS4, cv2.BORDER_REPLICATE)
+            )
             diff = frame - simulated
             shift_fwd = np.array([[1.0, 0.0, -hr_dx], [0.0, 1.0, -hr_dy]], dtype=np.float32)
-            back_projected = cv2.warpAffine(diff, shift_fwd, (width, height),
-                                            flags=cv2.INTER_LANCZOS4, borderMode=cv2.BORDER_REPLICATE)
+            back_projected = ops.to_host(
+                ops.warp_affine(ops.to_device(diff), shift_fwd, (width, height),
+                                cv2.INTER_LANCZOS4, cv2.BORDER_REPLICATE)
+            )
             if back_projected.ndim == 2 and estimate.ndim == 3:
                 back_projected = back_projected[..., np.newaxis]
             correction += back_projected
@@ -183,10 +204,11 @@ def _fuse_on_hr_grid(
     fusion: SubpixelFusion = SubpixelFusion.MEAN,
     scale: int = 2,
     cpu: CpuParallelismConfig | None = None,
+    ops: StageOps | None = None,
 ) -> tuple[np.ndarray, list[tuple[float, float]]]:
-    aligned, offsets = _align_on_hr_grid(float_frames, scale)
+    aligned, offsets = _align_on_hr_grid(float_frames, scale, ops)
     if fusion == SubpixelFusion.IBP:
-        return _fuse_ibp(aligned, offsets, scale), offsets
+        return _fuse_ibp(aligned, offsets, scale, ops=ops), offsets
     return _run_simple_fusion(fusion, aligned, cpu), offsets
 
 
@@ -195,6 +217,7 @@ def accumulate_frames(
     config: AccumulationConfig,
     masks: list[np.ndarray | None] | None = None,
     cpu: CpuParallelismConfig | None = None,
+    ops: StageOps | None = None,
 ) -> AccumulationResult:
     _validate_frames(frames)
     prepared_masks = _prepare_masks(frames, masks)
@@ -231,7 +254,7 @@ def accumulate_frames(
             image = clip_image(weighted_sum / count)
         return AccumulationResult(image=image, frame_count=len(frames), strategy=config.strategy)
 
-    image, offsets = _fuse_on_hr_grid(float_frames, fusion=config.subpixel_fusion, cpu=cpu)
+    image, offsets = _fuse_on_hr_grid(float_frames, fusion=config.subpixel_fusion, cpu=cpu, ops=ops)
     return AccumulationResult(
         image=image,
         frame_count=len(frames),
