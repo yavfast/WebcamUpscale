@@ -43,7 +43,7 @@
 - [x] Phase 8 — Updated Adaptive Pipeline Integration
 - [x] Phase 9 — Stable Saturation Algorithm (p50 control, gamma decoupled, UI race fix)
 - [x] Phase 10 — Full dynamic V4L2 control enumeration + exposure mode
-- [ ] Phase 11 — Mathematically-grounded auto-exposure (photometric law + entropy max)
+- [x] Phase 11 — Mathematically-grounded auto-exposure (photometric law + entropy max)
 
 ## Phases
 
@@ -629,7 +629,7 @@ FPS (Aperture-Priority extends integration in dim light → ~8–12 fps; confirm
   duplicate logic (tech debt — unify later).
 - Cross-ref: [C_CAM_02_01], [C_PO] stream-FPS investigation. Tests: [tests/test_camera_controls.py].
 
-### Phase 11 — Mathematically-grounded auto-exposure (`capture.py`, `camera_service.py`, `models.py`, `api.py`, `app.js`) [TODO]
+### Phase 11 — Mathematically-grounded auto-exposure (`capture.py`, `camera_service.py`, `models.py`, `api.py`, `app.js`) [DONE 2026-06-07, commit 1fdf7f2]
 
 **Depends on:** Phase 10 (set-by-name `v4l2-ctl --set-ctrl`, typed control enumeration)
 **Implements:** [C_CAM_04_03](./camera_configurator.concept.md#C_CAM_04_03), [SP_CAM_02_05](./camera_configurator.sp.md#SP_CAM_02_05) ComputeExposure, [SP_CAM_01_01](./camera_configurator.sp.md#SP_CAM_01_01) CameraConfig fields, [SP_CAM_01_04](./camera_configurator.sp.md#SP_CAM_01_04) SceneAnalysis.luma_entropy

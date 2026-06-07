@@ -3,7 +3,7 @@
 > **Task ID:** `task_C_CAM_auto_exposure`
 > **Created:** 2026-06-07 08:20
 > **Last updated:** 2026-06-07 08:20
-> **Status:** `in-progress`
+> **Status:** `done`
 > **Contributors:** `claude-session`
 
 ## Current Work Item
@@ -37,7 +37,7 @@ scenes, and integration time is never optimized.
 ## Subtasks
 
 ### Subtask: AE method through concept→spec→plan→implement
-> Author: `claude-session` — Created: 08:20 — Last updated: 08:20 — Status: `in-progress`
+> Author: `claude-session` — Created: 08:20 — Last updated: 09:20 — Status: `done`
 
 **Goal:** Author C_CAM §4.3 (concept), extend SP_CAM (CameraConfig fields,
 SceneAnalysis.luma_entropy, ConfigureCamera AE behavior, verification), add
@@ -57,13 +57,14 @@ PL_CAM Phase 11, then implement pure AE functions + wire the live autotune tick
 - [x] Verify (automated): 184 pytest green; live endpoint smoke-test OK; dev camera exposes auto_exposure + exposure_time_absolute
 - [x] Verify (live, USER): "Цей функціонал працює нормально" — AE confirmed working
 - [x] UI cleanup (user request): removed "FPS target" (Camera Settings) + "FPS"/"Timeout" (Source); fps_target now fixed server default (30), API override kept; backend fps_limit/connection_timeout_sec retained with defaults
-- [ ] **Next:** commit approval (await user reload-confirm of cleaned UI)
+- [x] Committed 1fdf7f2 (PL_CAM Phase 11 DONE)
 
 **Activity:**
 - 08:20 — task created; design forks resolved (hybrid photometric+entropy; exposure-only, gain=min, FPS ceiling)
 - 08:40 — concept/spec/plan authored; pure AE fns + live tick + API + UI implemented; 184 pytest pass
 - 08:55 — review PASS; removed dead CameraConfig fields (AE now autotune-only via AutoTuneRequest), moved gray into exposure branch; 184 pytest re-pass; server restarted; endpoint smoke-test green
 - 09:10 — user confirmed AE works live; UI cleanup per request: removed FPS target (Camera) + FPS/Timeout (Source); app.js?v=8; 184 pytest; server restarted; served HTML clean
+- 09:20 — committed 1fdf7f2 (13 files, +732/-41); PL_CAM Phase 11 DONE; task done
 
 ## Coordination Notes
 
