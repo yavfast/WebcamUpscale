@@ -153,6 +153,43 @@ def test_measure_focus_cv2_matches_numpy_reference() -> None:
     assert abs(got.score - ref_score) < 1e-5
 
 
+def test_measure_focus_mask_cache_is_deterministic() -> None:
+    # [fix 2026-06-07] The cached radial mask must yield a bit-identical score on repeat
+    # calls (and across distinct arrays of the same shape) — pure speedup, no drift.
+    from webcam_upscale.restoration import _FOCUS_MASK_CACHE, measure_focus
+
+    _FOCUS_MASK_CACHE.clear()
+    img = _blurred((90, 120, 3), sigma=1.5).astype(np.float32)
+    s1 = measure_focus(img).score
+    s2 = measure_focus(img).score
+    assert s1 == s2
+    assert len(_FOCUS_MASK_CACHE) == 1  # one (h, w, threshold) entry, reused
+
+
+def test_measure_focus_downsample_noop_on_small_image() -> None:
+    # [fix 2026-06-07] For images already within the cap, downsample_max_dim must be a
+    # no-op — identical to the default full-res score.
+    from webcam_upscale.restoration import measure_focus
+
+    img = _blurred((96, 128, 3), sigma=2.0).astype(np.float32)
+    full = measure_focus(img).score
+    capped = measure_focus(img, downsample_max_dim=256).score
+    assert full == capped
+
+
+def test_measure_focus_downsample_preserves_blur_ordering() -> None:
+    # [fix 2026-06-07] The stream focus-revert guard downscales to a ≤256px proxy; the
+    # relative sharp > blurred ordering (the only thing the guard relies on) must hold.
+    from webcam_upscale.restoration import measure_focus
+
+    sharp = (_blurred((600, 800, 3), sigma=0.4) + np.random.default_rng(0).random((600, 800, 3)) * 0.05).astype(np.float32)
+    blurred = _blurred((600, 800, 3), sigma=3.0).astype(np.float32)
+    sf = measure_focus(sharp, downsample_max_dim=256)
+    bf = measure_focus(blurred, downsample_max_dim=256)
+    assert 0.0 <= sf.score <= 1.0 and 0.0 <= bf.score <= 1.0
+    assert sf.score > bf.score
+
+
 def test_wiener_filter_cache_reuses_entry() -> None:
     from webcam_upscale import restoration as r
     r._WIENER_FILTER_CACHE.clear()

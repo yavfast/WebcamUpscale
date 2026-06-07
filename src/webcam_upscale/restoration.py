@@ -31,14 +31,62 @@ def _irfft2(spectrum: np.ndarray, shape: list[int]) -> np.ndarray:
     return np.asarray(irfftn(spectrum, shape))  # type: ignore[arg-type]
 
 
+# [C_PO/fix 2026-06-07] The radial high-freq mask depends only on (height, width,
+# threshold) — never on pixel content — but was rebuilt (ogrid + sqrt over the whole
+# frame) on every call. measure_focus runs twice per frame on the stream hot path, so
+# cache the mask by shape. Pure speedup: the returned mask is bit-identical to the
+# inline build, so focus scores are unchanged.
+_FOCUS_MASK_CACHE: dict[tuple[int, int, float], np.ndarray] = {}
+
+# Longest-side cap for the restore_image focus-revert guard's relative measurement.
+_FOCUS_GUARD_MAX_DIM = 256
+
+
+def _high_freq_mask(height: int, width: int, high_freq_threshold: float) -> np.ndarray:
+    key = (height, width, round(float(high_freq_threshold), 6))
+    mask = _FOCUS_MASK_CACHE.get(key)
+    if mask is None:
+        yy, xx = np.ogrid[:height, :width]
+        cy = (height - 1) / 2.0
+        cx = (width - 1) / 2.0
+        distance = np.sqrt((yy - cy) ** 2 + (xx - cx) ** 2)
+        max_radius = max(float(distance.max()), 1.0)
+        mask = distance > (high_freq_threshold * max_radius)
+        # Returned to callers and shared across frames — lock it read-only so a stray
+        # in-place write can never corrupt every subsequent cached read.
+        mask.flags.writeable = False
+        if len(_FOCUS_MASK_CACHE) >= 16:
+            _FOCUS_MASK_CACHE.clear()
+        _FOCUS_MASK_CACHE[key] = mask
+    return mask
+
+
 def measure_focus(
     image: np.ndarray,
     high_freq_threshold: float = 0.3,
     focus_threshold: float = 0.15,
+    *,
+    downsample_max_dim: int | None = None,
 ) -> FocusMeasure:
     array = to_float32(image)
     if float(np.max(array)) == 0.0:
         raise WebcamUpscaleError("ZERO_IMAGE", "Focus cannot be measured on an empty image")
+
+    # [C_PO/fix 2026-06-07] Optional ≤downsample_max_dim downscale for the stream
+    # focus-revert guard. The focus score is a relative high-freq-energy ratio used
+    # comparatively (before vs after deblur), so a low-res proxy preserves the
+    # comparison at a fraction of the full-frame to_gray + cv2.dft cost. Downscale the
+    # RGB array *before* to_gray so the colour conversion is cheap too. Default None =
+    # full-res, bit-identical to the numpy DFT reference (test_restoration_perf).
+    if downsample_max_dim is not None:
+        longest = max(array.shape[0], array.shape[1])
+        if longest > downsample_max_dim:
+            scale = downsample_max_dim / longest
+            array = cv2.resize(
+                array,
+                (max(1, round(array.shape[1] * scale)), max(1, round(array.shape[0] * scale))),
+                interpolation=cv2.INTER_AREA,
+            )
 
     # [C_PO] cv2.dft magnitude is ~2× faster than np.abs(np.fft.fft2(...)) and
     # numerically identical for this energy ratio. measure_focus runs twice per
@@ -49,13 +97,7 @@ def measure_focus(
     energy = magnitude ** 2
     total_energy = float(np.sum(energy))
 
-    height, width = gray.shape
-    yy, xx = np.ogrid[:height, :width]
-    cy = (height - 1) / 2.0
-    cx = (width - 1) / 2.0
-    distance = np.sqrt((yy - cy) ** 2 + (xx - cx) ** 2)
-    max_radius = max(float(distance.max()), 1.0)
-    high_mask = distance > (high_freq_threshold * max_radius)
+    high_mask = _high_freq_mask(gray.shape[0], gray.shape[1], high_freq_threshold)
     high_freq_energy = float(np.sum(energy[high_mask]))
     score = high_freq_energy / total_energy
     return FocusMeasure(
@@ -153,7 +195,10 @@ def _wiener_deblur(
     image: np.ndarray, kernel: np.ndarray, snr_db: float, ops: StageOps | None = None
 ) -> np.ndarray:
     ops = ops or StageOps()
-    array = to_float32(image)
+    # [fix 2026-06-07] restore_image already normalised to float32 in [0,1] and the
+    # output is clipped below, so re-running to_float32 here only burns a redundant
+    # full-plane clip-copy each frame. Accept the float32 luma directly.
+    array = image if image.dtype == np.float32 else to_float32(image)
     filt = _wiener_filter_packed(kernel, array.shape[:2], snr_db)
     filt_d = ops.to_device(filt)
     restored_channels = []
@@ -333,7 +378,11 @@ def restore_image(
 
     start = time.perf_counter()
     array = to_float32(image)
-    focus_before = measure_focus(array)
+    # [C_PO/fix 2026-06-07] The before/after focus comparison only needs a relative
+    # sharpness measure, so run it on a ≤256px proxy — this is the dominant deblur cost
+    # at full res (full-frame to_gray + cv2.dft ×2). Both sides use the same downscale,
+    # so the revert decision is preserved.
+    focus_before = measure_focus(array, downsample_max_dim=_FOCUS_GUARD_MAX_DIM)
     psf_estimate = psf
     is_color = array.shape[2] == 3
 
@@ -362,7 +411,7 @@ def restore_image(
     else:
         result = luma
 
-    focus_after = measure_focus(result)
+    focus_after = measure_focus(result, downsample_max_dim=_FOCUS_GUARD_MAX_DIM)
     if focus_after.score < focus_before.score:
         _logger.warning(
             "Restoration degraded focus (%.4f -> %.4f), reverting to original",

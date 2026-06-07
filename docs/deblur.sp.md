@@ -3,7 +3,7 @@
 > **Code:** SP_DBL
 > **Status:** active
 > **Created:** 2026-05-22
-> **Updated:** 2026-06-01 (v1.2 — adaptive auto-stop RL: rl_max_iterations + rl_alpha)
+> **Updated:** 2026-06-07 (v1.3 — MeasureFocus perf: opt-in downsample for the revert guard + cached radial mask)
 >
 > **Concept:** [C_DBL](./deblur.concept.md)
 > **Depends on specs:** [SP_WUS](./webcam_upscale.sp.md) (shared types: Frame, PipelineConfig)
@@ -133,6 +133,9 @@ Input:
 | image | ndarray[H, W, C] | yes | float32; значення ∈ [0.0, 1.0] |
 | high_freq_threshold | float | no | 0.3 | ∈ (0.0, 1.0); частка Nyquist-частоти |
 | focus_threshold | float | no | 0.15 | ∈ (0.0, 1.0) | Поріг для класифікації is_in_focus (score > focus_threshold → in focus) |
+| downsample_max_dim | int \| None | no | None | keyword-only; якщо задано і max(H,W) > значення — зображення зменшується (INTER_AREA) до цього розміру по довшій стороні **перед** to_gray/FFT. None = повна роздільність (бітово-ідентично до numpy-FFT референсу) |
+
+> **Perf [C_PO/fix 2026-06-07]:** `score` — це **відносний** ratio високочастотної енергії, тож для порівняльних викликів (focus-revert guard у RestorePipeline, який міряє before/after) `MeasureFocus` запускається на ≤256px проксі (`downsample_max_dim=256`). Це найдорожча частина deblur на повній роздільності (full-frame to_gray + cv2.dft ×2/кадр): deblur 47.7→27.6мс @640×480, 215→106мс @1080p. Радіальна high-freq маска залежить лише від (H,W,threshold) і кешується за формою (без зміни score). FFT_AUTO-оцінка PSF і всі дефолтні виклики лишаються на повній роздільності.
 
 Output:
 | Field | Type | Description |
@@ -363,3 +366,4 @@ Processing logic (pseudocode):
 | 2026-05-22 | v1.0 — Extracted from [SP_WUS](./webcam_upscale.sp.md) as standalone stage specification |
 | 2026-06-01 | v1.1 — Note: deblur/PSF params now user-configurable in UI panel [5] (conditional per method, persisted, stream hot-update) |
 | 2026-06-01 | v1.2 — **Breaking:** RestorationConfig `rl_iterations` removed; replaced by `rl_max_iterations` (cap, default 50) + `rl_alpha` (auto-stop regularization weight, default 4.0). RICHARDSON_LUCY now uses Khetkeeree-2020 modified-Tikhonov auto-stop (see [C_DBL_03 §3.1.5](./deblur.concept.md#C_DBL_03)). RestoreImage RL pseudocode, DEBLUR_DIVERGED guidance, and verification criteria updated |
+| 2026-06-07 | v1.3 — MeasureFocus perf (additive, non-breaking): new keyword-only `downsample_max_dim` (default None = unchanged, bit-identical to numpy-FFT reference). RestorePipeline focus-revert guard now measures on a ≤256px proxy (focus score is a relative ratio → before/after comparison preserved); radial high-freq mask cached by (H,W,threshold). Deblur 47.7→27.6ms @640×480, 215→106ms @1080p. Root cause was the double full-res MeasureFocus, not copies (measured). See [task_20260607_deblur-focus-perf](../.dev_flow/tasks/task_20260607_deblur-focus-perf.md) |
