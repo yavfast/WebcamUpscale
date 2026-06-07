@@ -57,7 +57,7 @@ operators across docs + code + UI + tests.
 - [x] Review phase: all gates PASS, rules compliant; user verified live + approved commit
 
 **Activity:**
-- 10:05 — Review PASS, user verified live + approved commit. Subtask done; committed 33e64f8 [C_PCR][SP_PCR][PL_PCR].
+- 10:05 — Review PASS, user verified live + approved commit. Subtask done; committed 6577cf7 [C_PCR][SP_PCR][PL_PCR].
 - 10:15 — Implemented + tested; 196 pytest pass. WB clamp reordered (luma-preserve→clamp last). Next: review.
 - 09:40 — Audited 4 corrections; confirmed gamma inversion numerically; user approved Option A.
 

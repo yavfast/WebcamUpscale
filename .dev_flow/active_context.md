@@ -22,7 +22,7 @@ only lists what is active and what has recently completed.
 
 | Task | Phase | Completed | Contributors | Result |
 |------|-------|-----------|--------------|--------|
-| [task_C_PCR_softening](tasks/task_C_PCR_softening.md) — Pre-correction adaptive tone curve (anti-clipping) | commit | 2026-06-07 | claude-session | Root-cause: inverted adaptive-gamma branches (dark→darker). Replaced with grounded tone curve γ=ln(t)/ln(m) (damped) + sine inverse-S; WB log-damp+clamp+luma-preserve; exposure inverse-exp shoulder; soft auto-levels (headroom+cap+blend). 9 new config fields. C_PCR §3.1b+DEC_01/02, SP_PCR v1.1, PL_PCR Phase 2; 196 pytest; user-verified live; commit 33e64f8 |
+| [task_C_PCR_softening](tasks/task_C_PCR_softening.md) — Pre-correction adaptive tone curve (anti-clipping) | commit | 2026-06-07 | claude-session | Root-cause: inverted adaptive-gamma branches (dark→darker). Replaced with grounded tone curve γ=ln(t)/ln(m) (damped) + sine inverse-S; WB log-damp+clamp+luma-preserve; exposure inverse-exp shoulder; soft auto-levels (headroom+cap+blend). 9 new config fields. C_PCR §3.1b+DEC_01/02, SP_PCR v1.1, PL_PCR Phase 2; 196 pytest; user-verified live; commit 6577cf7 |
 | [task_C_CAM_auto_exposure](tasks/task_C_CAM_auto_exposure.md) — Math-grounded auto-exposure | commit | 2026-06-07 | claude-session | Hybrid photometric law + entropy/Sobel max over exposure family; exposure_time only (gain=min), FPS ceiling (resolves C_PO 8→18); C_CAM §4.3 v1.7 + DEC_01, SP_CAM 02_05 ComputeExposure + luma_entropy, PL_CAM Phase 11; AE autotune-only (review W1); removed FPS target + Source FPS/Timeout UI; 184 pytest; user-verified live; commit 1fdf7f2 |
 | [task_20260601_ui-state-restore](tasks/task_20260601_ui-state-restore.md) — Fix: UI dropdowns not restored on refresh | fix | 2026-06-01 | claude-session | `_applyFields` matched option by [value=] attr; bare `<option>` selects never matched → restore skipped. Now matches `.value` property. Verified via DOM-stub harness; 88 pytest. commit 33fefa8 |
 | [task_C_DBL](tasks/task_C_DBL.md) — Adaptive auto-stop Richardson-Lucy (Khetkeeree 2020) | commit | 2026-06-01 | claude-session | Fixed-N RL → modified-Tikhonov auto-stop; rl_max_iterations+rl_alpha (breaking); C_DBL §3.1.5 + DEC_01..04; SP_DBL v1.2; 88 pytest; commit a86d115. Open: user live verify |
@@ -30,7 +30,7 @@ only lists what is active and what has recently completed.
 
 ## Notes
 
-2026-06-07: Pre-correction adaptive tone curve (C_PCR Phase 2) shipped — commit 33e64f8; moved to Recently Completed. Recently Completed trimmed to latest 5; row for `task_20260601_fix-stream-deblur` (9fd508a) dropped from the dashboard (task file retained in `tasks/`).
+2026-06-07: Pre-correction adaptive tone curve (C_PCR Phase 2) shipped — commit 6577cf7; moved to Recently Completed. Recently Completed trimmed to latest 5; row for `task_20260601_fix-stream-deblur` (9fd508a) dropped from the dashboard (task file retained in `tasks/`).
 
 2026-06-07: Auto-exposure (C_CAM Phase 11) shipped — commit 1fdf7f2; moved to Recently Completed. Recently Completed trimmed to latest 5; rows for `task_C_MOT_stream_gate` (238b154) and `task_20260524_ui_cleanup` (adea70d) dropped from the dashboard (task files retained in `tasks/`).
 
