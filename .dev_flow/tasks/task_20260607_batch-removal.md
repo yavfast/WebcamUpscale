@@ -5,7 +5,7 @@
 | **Task ID** | 20260607_batch-removal |
 | **Created** | 2026-06-07 |
 | **Last updated** | 2026-06-07 |
-| **Status** | review-pending |
+| **Status** | done |
 | **Contributors** | claude-session |
 
 ## Current Work Item
@@ -13,7 +13,7 @@
 | Field | Value |
 |-------|-------|
 | **Document** | `docs/webcam_upscale.{concept,sp,plan}.md` |
-| **Phase** | review |
+| **Phase** | commit |
 | **Traceable ID** | C_WUS / SP_WUS / PL_WUS |
 
 ## Description
@@ -33,14 +33,14 @@ modules, subpixel-fusion helpers) that the stream consumes.
 ### Subtask: Pre-commit review + leftover sweep
 
 - **Author:** claude-session
-- **Status:** review-pending
+- **Status:** done
 - **Goal:** Clean-context review of the batch-removal diff; sweep dead-code leftovers
 
 **Progress:**
 - [x] Clean-context reviewer subagent on full diff — WARNINGS, no blocking issues
 - [x] Swept removal-introduced dead code: app.js orphaned `updateProgress`/`stageOrder`/`progressFill` + `.progress-bar` DOM; dead `QualityMetrics` model; 2 stale "batch" comments
 - [x] JS `node --check` OK; no residual dead refs; `models` imports; 180 pytest pass; app.js?v=8→9; server restarted (HTTP 200)
-- [ ] User manual live visual verify → then commit
+- [x] Committed 731882f (one combined commit: code + docs + tests + context)
 
 **Activity:**
 - 2026-06-07: Review (WARNINGS-only). Swept dead `updateProgress`/`stageOrder`/`progressFill`+progress-bar (batch SSE-driven, orphaned), dead `QualityMetrics`, stale comments. 180 pytest still green. Deferred pre-existing (not this change): `GET /api/sources` files/dirs payload now unconsumed by UI; unused `import numpy as np` in api.py:17.
@@ -63,4 +63,5 @@ modules, subpixel-fusion helpers) that the stream consumes.
 
 ## Shared Activity Log
 
+- 2026-06-07: **Committed 731882f** — batch mode removed (sole mode = stream). Two clean-context reviews (PASS, warnings-only); dead code swept (`updateProgress`/`stageOrder`/`progressFill`/progress-bar, `QualityMetrics`+dependents, `clearOutputs`); 180 pytest. Docs C_WUS v2.1 / SP_WUS v2.3 / PL_WUS v2.4 / CLAUDE.md. Task done — claude-session
 - 2026-06-07: Pre-commit review PASS-with-warnings; dead-code leftovers swept; 180 pytest; server restarted. Awaiting user live verify → commit — claude-session
