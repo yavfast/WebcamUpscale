@@ -15,6 +15,7 @@ This directory holds **per-task context files**.
 
 ## Recently Completed
 
+- [task_20260607_accum-perf](task_20260607_accum-perf.md) — `claude-session` — `done` — Accumulator perf: stream ROLLING_MEAN+block drop redundant buffer-purge (composite owns dead-zone) 92→15ms (≤0.023 transient, approved) + _ycrcb_to_rgb cv2.merge + batch incremental MEAN/WEIGHTED; SP_TAC v1.7; commit COMMIT_HASH
 - [task_20260607_pcr-perf](task_20260607_pcr-perf.md) — `claude-session` — `done` — Pre-correction perf regression (~40→~22ms): tone-curve/exposure vmax-domain integer LUT + affine auto-levels + subsample scan; output <1/255; new rule lut-perf-safety; commit 1696cc5
 - [task_C_PCR_softening](task_C_PCR_softening.md) — `claude-session` — `done` — Pre-correction adaptive tone curve: grounded γ=ln(t)/ln(m)+sine inverse-S; fixes inverted gamma, unbounded WB, clipping levels/exposure; 9 new fields; user-verified live; commit 6577cf7
 - [task_C_CAM_auto_exposure](task_C_CAM_auto_exposure.md) — `claude-session` — `done` — Math-grounded auto-exposure (hybrid photometric law + entropy max; exposure-only, gain=min, FPS ceiling; user-verified live; commit 1fdf7f2)

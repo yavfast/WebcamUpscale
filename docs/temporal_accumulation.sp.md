@@ -3,7 +3,7 @@
 > **Code:** SP_TAC
 > **Status:** active
 > **Created:** 2026-05-22
-> **Updated:** 2026-05-27 (v1.6 — adaptive-threshold EMA config SP_TAC_01_04 + Design Decisions §05)
+> **Updated:** 2026-06-07 (v1.7 — MEAN/WEIGHTED dead-zone via composite, buffer purge removed [PL_TAC perf])
 >
 > **Concept:** [C_TAC](./temporal_accumulation.concept.md)
 > **Depends on specs:** [SP_WUS](./webcam_upscale.sp.md) (shared types: Frame, PipelineConfig), [SP_MOT](./motion_analysis.sp.md) (BlockMotionConfig, BlockMaskResult)
@@ -157,14 +157,20 @@ Processing logic (pseudocode):
             IF NOT result.is_warmup:
                 zone_mask = result.mask
 
-        // base strategy receives the mask. For rolling buffer strategies
-        // (MEAN/WEIGHTED/SUBPIXEL) it builds a dead_zone = OR(zone_mask,
-        // every mask still in _window_masks) and overwrites all in-buffer
-        // frames at dead_zone with `frame` before computing the blend.
-        // Then it appends `frame` to _window AND `zone_mask` to _window_masks
-        // in lockstep (both FIFO with maxlen = window_size). The strategy
-        // also stashes dead_zone on self._last_dead_zone for the composite
-        // phase below.
+        // base strategy receives the mask. For rolling buffer strategies it
+        // builds a dead_zone = OR(zone_mask, every mask still in _window_masks),
+        // appends `frame` to _window AND `zone_mask` to _window_masks in lockstep
+        // (both FIFO, maxlen = window_size), and stashes dead_zone on
+        // self._last_dead_zone for the composite phase below.
+        //   - MEAN/WEIGHTED (v1.7): do NOT purge the buffer. The composite below
+        //     overrides every dead_zone pixel with `frame`, so a physical purge of
+        //     the luma buffer + running_sum rebuild each frame produced values the
+        //     composite discards (O(window) per frame for nothing). running_sum is
+        //     kept incremental; chroma-EMA state reset is retained (persists across
+        //     frames → not covered by the per-frame composite).
+        //   - SUBPIXEL: still purges before fusion — the fuse warps buffered frames
+        //     by their subpixel shift, so a ghost there lands at a DIFFERENT pixel
+        //     than the composite would override (smear). Purge stays for SUBPIXEL.
         blended = base_strategy.update(frame, zone_mask)
 
         // [SP_TAC_02_02 v1.5] Composite mask selection:
@@ -207,11 +213,20 @@ Invariants:
 - Глобальний рух (вся сцена змінилася) природно дає mask ≈ all-True; composite
   поверне `frame` як є — окремий global-shift детектор не потрібен.
 - **Buffer-lifetime mask history**: `_window_masks` is a deque parallel to
-  `_window` with identical `maxlen`. A motion block stays in the dead-zone of
-  every subsequent purge until its mask falls out of `_window_masks` via FIFO.
-  This eliminates residual ghosts in `blended` after a block returns from motion
-  to static — its buffer entries have already been overwritten with successive
-  current frames.
+  `_window` with identical `maxlen`. A motion block stays in the dead-zone until
+  its mask falls out of `_window_masks` via FIFO, so the composite overrides it
+  (and SUBPIXEL purges it) for the buffer's whole lifetime — eliminating residual
+  ghosts after a block returns from motion to static.
+- **MEAN/WEIGHTED luma dead-zone via composite, not buffer purge (v1.7, [PL_TAC perf])**:
+  for MEAN/WEIGHTED the dead-zone is applied ONLY by the `update()` composite (which
+  overrides those exact pixels with the current frame). The earlier per-frame physical
+  purge of the luma buffer + float64 `running_sum` rebuild (O(window) ≈ 80 ms at
+  window 16 / 640×480) was redundant with the composite and is removed; `running_sum`
+  is maintained incrementally. **Output difference vs the purge version is a motion-edge
+  transient ≤ ~0.023 (≈6/255) that decays to 0 within window_size frames** — sub-noise,
+  not the large chroma ghost v1.5 addressed (still suppressed by the composite + the
+  retained chroma reset). Measured ~83 → ~15 ms/frame (≈6×). SUBPIXEL keeps its purge
+  (warp-smear, see pseudocode).
 - EMA strategy has no multi-frame buffer; mask history does not apply. EMA
   relies on its exponential decay to forget pre-motion state.
 - **Adaptive-threshold EMA ([SP_TAC_01_04](#SP_TAC_01_04))**: коли EMA-стратегію
@@ -432,3 +447,4 @@ Processing logic (pseudocode):
 | 2026-05-24 | v1.4 — Detector dependency upgraded to [SP_MOT v1.3](./motion_analysis.sp.md): `BlockMotionDetector` now tracks scene via self-maintained EMA reference (catches slow sub-threshold drift). No accumulator code change — contract surface stable, ghost-reduction is purely a detector-side fix |
 | 2026-05-24 | v1.5 — `UpdateRollingAccumulator` composite now uses the buffer-lifetime `dead_zone` (not just the current frame's mask) for **rolling** strategies (MEAN, WEIGHTED, SUBPIXEL). Fixes chroma-EMA ghost on MEAN/WEIGHTED (chroma had a ~24-frame time constant and was not mask-aware) and subpixel-fusion smearing on SUBPIXEL (warped past frames' purged pixels landed at fractional positions, blurring after MEAN fuse). Chroma EMA in MEAN/WEIGHTED is also mask-aware now (`np.copyto(result_cr, cr_cur, where=dead_zone)`). Latency-side optimizations included: buffer purge uses `np.copyto` in-place instead of `np.where`-with-alloc, and composite likewise — eliminates one (H,W,3) float32 allocation per past frame per call. EMA strategy unchanged. Contract surface unchanged |
 | 2026-05-27 | v1.6 — Added **AdaptiveEmaThresholdConfig** ([SP_TAC_01_04]) — per-pixel adaptive threshold for the EMA strategy: `thr = k·√(noise_floor + shot_slope·y)` (read-noise floor + shot), `HARD`\|`SOFT` apply modes via gain `g`, independent of the block-motion gate, default off (bit-exact EMA). Updated [SP_TAC_02_02] (EMA adaptive pseudocode + invariant), validation [SP_TAC_03_02], verification [SP_TAC_04_01/04_03]; added §05 Design Decisions ([SP_TAC_DEC_01]: nested config + k+(a,b) parametrization). Embedded into StreamConfig [SP_WUS_01_28] as `ema_adaptive_threshold`. Spec-only — implementation pending plan |
+| 2026-06-07 | v1.7 — Perf ([PL_TAC perf]): MEAN/WEIGHTED rolling strategies no longer physically purge the buffer + rebuild `running_sum` each frame — the `update()` composite already overrides the dead-zone with the current frame, so the purge was redundant (O(window) ≈ 80 ms at window 16). `running_sum` kept incremental; chroma-EMA reset retained. Output differs only by a motion-edge transient ≤ ~0.023 (decays to 0 within window frames; not the v1.5 ghost). SUBPIXEL keeps its purge (warp-smear). Measured ~83 → ~15 ms/frame. Pseudocode comment + invariants updated. Contract surface unchanged |
