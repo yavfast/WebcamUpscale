@@ -3,7 +3,7 @@
 > **Code:** PL_CAM
 > **Status:** in-progress
 > **Created:** 2026-05-22
-> **Updated:** 2026-05-23 (v1.6 — phase 9 done; p50 proportional saturation, gamma decoupled, outlier filtering, UI race fix)
+> **Updated:** 2026-06-07 (v1.8 — Phase 11 [TODO]: mathematically-grounded auto-exposure)
 >
 > **Concept:** [C_CAM](./camera_configurator.concept.md)
 > **Specification:** [SP_CAM](./camera_configurator.sp.md)
@@ -42,6 +42,8 @@
 - [x] Phase 7 — Histogram-Based Coupled-Pair Algorithms
 - [x] Phase 8 — Updated Adaptive Pipeline Integration
 - [x] Phase 9 — Stable Saturation Algorithm (p50 control, gamma decoupled, UI race fix)
+- [x] Phase 10 — Full dynamic V4L2 control enumeration + exposure mode
+- [ ] Phase 11 — Mathematically-grounded auto-exposure (photometric law + entropy max)
 
 ## Phases
 
@@ -627,10 +629,78 @@ FPS (Aperture-Priority extends integration in dim light → ~8–12 fps; confirm
   duplicate logic (tech debt — unify later).
 - Cross-ref: [C_CAM_02_01], [C_PO] stream-FPS investigation. Tests: [tests/test_camera_controls.py].
 
+### Phase 11 — Mathematically-grounded auto-exposure (`capture.py`, `camera_service.py`, `models.py`, `api.py`, `app.js`) [TODO]
+
+**Depends on:** Phase 10 (set-by-name `v4l2-ctl --set-ctrl`, typed control enumeration)
+**Implements:** [C_CAM_04_03](./camera_configurator.concept.md#C_CAM_04_03), [SP_CAM_02_05](./camera_configurator.sp.md#SP_CAM_02_05) ComputeExposure, [SP_CAM_01_01](./camera_configurator.sp.md#SP_CAM_01_01) CameraConfig fields, [SP_CAM_01_04](./camera_configurator.sp.md#SP_CAM_01_04) SceneAnalysis.luma_entropy
+
+**11a. Model changes** (`models.py`, `api.py`):
+- `SceneAnalysis` += `luma_entropy: float = 0.0` (validator: `∈ [0, 8]`; default keeps it
+  backward-compatible — existing constructors need not pass it).
+- AE is **autotune-only**, NOT a CameraConfig field (keeps CameraConfig digital-only and
+  avoids dead fields — see Review W1). The toggle + FPS target travel via `AutoTuneRequest`
+  (`api.py`) += `exposure: bool | None`, `fps_target: float | None` → `CameraService`.
+
+**11b. Scene metric** (`capture.py: analyze_scene`):
+- Compute `luma_entropy` = Shannon entropy of the luminance histogram (reuse the `hist`
+  already computed for hist_start/end; `-Σ p·log2 p` over non-zero bins). Pass to SceneAnalysis.
+
+**11c. Pure AE functions** (`capture.py`):
+
+| Function | Input | Output | Ref |
+|----------|-------|--------|-----|
+| `_exposure_information_metric(gray_u8, lam=0.5)` | uint8 ndarray | float J = H_norm + λ·G_norm | [C_CAM_04_03] |
+| `_compute_exposure(scene, gray_u8, ctrl_e, current_e, target_brightness, fps_target)` | → int new_exposure | [SP_CAM_02_05] |
+
+- `_compute_exposure`: Level 1 photometric `ratio = target/median` (clip_high-guarded, clamp 0.5..2.0)
+  → Level 2 entropy max over `k∈{0.71,0.84,1.0,1.19,1.41}` inside luma band `target±32` when in
+  deadband (|median-target|<6, no clip) → `t = round(current_e·ratio)` clamped to
+  `[min, min(max, floor(10000/fps_target))]`. Pure, no camera access.
+- Downscale gray to ≤320px wide before the 5-candidate metric loop (cheap per tick).
+
+**11d. Live autotune tick** (`camera_service.py: _run_autotune_tick` + flags):
+- Add `_autotune_exposure: bool` flag (mirrors `_autotune_brightness/_saturation`).
+- When set: ensure `auto_exposure`→Manual via `self.set_control("auto_exposure", manual_value)`
+  (resolve the Manual menu value from `_query_v4l2_controls_full`); pin `gain`→min; read current
+  `exposure_time_absolute`; call `_compute_exposure(...)`; apply via `self.set_control(
+  "exposure_time_absolute", new_e)` (v4l2-ctl — exposure isn't a reliable cv2 CAP_PROP).
+- When `_autotune_exposure` ON, **skip the gain last-resort** branch in the brightness path.
+- Add `exposure_time` + `luma_entropy` to `_autotune_state["scene"]`/`applied` for monitoring.
+
+**11e. Toggle plumbing** (`camera_service.py`, `api.py`, `app.js`):
+- `set_autotune(..., exposure: bool | None = None)` sets `_autotune_exposure`.
+- `/api/camera/auto-tune` accepts an `exposure` flag (mirror brightness/saturation).
+- UI: third checkbox "Auto Exposure" + `fps_target` numeric (coerce client-side per
+  rule `client-config-validity` so configs never 422); manual change of the exposure slider
+  turns the toggle off (`_autoTuneToggling` guard, same pattern as Phase 9c).
+
+**11f. Batch path** (`capture.py: adaptive_configure_camera`) — **DEFERRED**:
+- Rationale: exposure controls are reached via `v4l2-ctl --set-ctrl` through the
+  single device-owner `CameraService`; the batch path opens its own short-lived
+  `cv2.VideoCapture` and would create V4L2 contention. The pure `_compute_exposure`
+  is available for batch reuse, but wiring it into `adaptive_configure_camera`
+  cleanly requires routing exposure through CameraService — deferred until a batch
+  use-case needs it. AE stays live-only (the FPS-vs-brightness trade-off the method
+  resolves is inherently a streaming concern).
+
+**11g. Tests** (`tests/test_camera_controls.py` or new `tests/test_auto_exposure.py`):
+- `_compute_exposure`: underexposed→longer, overexposed/clip→shorter, FPS ceiling cap,
+  deadband entropy selection, dark-at-ceiling hold. `luma_entropy` range. Pure-function — no camera.
+
+**C_PO compliance:** `cv2.Sobel`, `np.histogram`, `cv2.resize` (downscale) — vectorized libs;
+metric on a small frame; not hot path but bounded per tick.
+
+**Auto-discovered rule candidate:** "hardware signal level (exposure) is preferred over digital
+gain for brightness; gain stays at min under auto-exposure" — add to `.dev_flow/rules/` if it
+recurs (default severity `should`).
+
+---
+
 ## Changelog
 
 | Date | Change |
 |------|--------|
+| 2026-06-07 | Added **Phase 11 [TODO]** — mathematically-grounded auto-exposure: pure `_compute_exposure` (photometric law + Shannon-entropy/Sobel max over an exposure family, FPS ceiling) + `_exposure_information_metric`/`_histogram_entropy`; SceneAnalysis `luma_entropy`; live `_autotune_exposure` tick (set_control auto_exposure=Manual, gain=min, exposure_time via v4l2-ctl); autotune-only toggle via AutoTuneRequest (`exposure`/`fps_target`) + UI (app.js?v=7); batch path deferred. Ref [C_CAM_04_03], [SP_CAM_02_05] |
 | 2026-06-03 | Added **Phase 10 [TODO]** — dynamic enumeration of ALL V4L2 controls (typed: int/menu/bool) + auto-exposure off switch + exposure-time control, replacing the hardcoded 7-control `CAMERA_CONTROL_MAP`. Driven by the C_PO FPS finding: auto-exposure (Aperture-Priority) caps capture to ~12 fps in dim light with no UI to disable it. Concept [C_CAM_02_01] table extended (exposure_time_absolute row) + TODO callout |
 | 2026-06-03 | **Phase 10 DONE** — `_query_v4l2_controls_full`/`_parse_v4l2_ctrls_menus` (typed int/menu/bool + menu items + inactive flag); `CameraControlInfo` += control_type/menu_items/active; `CameraService.set_control` (v4l2-ctl --set-ctrl); `/api/camera/{capabilities,configure}` enumerate/set all controls by name; typed UI widgets (app.js?v=6). 12 controls vs 7 on dev camera. Live: auto_exposure=Manual → camera_fps 8.3→17.7. 173 pytest (+6 [tests/test_camera_controls.py]). Deferred: inline FPS↔brightness UI note; unify the duplicate capabilities enumeration in api.py vs capture.py |
 | 2026-05-23 | v1.6 — Phase 9 DONE. Saturation: replaced spread-based algorithm with p50 proportional control (target≈100, deadband±8, Kp=0.10). Gamma decoupled — no longer adjusted by Auto Saturation. Histogram outlier filtering: 5-bin median on histogram before computing peak_ratio/flatness. UI: race condition fix (_autoTuneToggling flag), histogram p98 normalization with clipped-bin highlighting. Convergence: 6-11 ticks monotonic, no oscillation |

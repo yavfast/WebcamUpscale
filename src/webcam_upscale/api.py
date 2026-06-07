@@ -83,6 +83,8 @@ class AutoTuneRequest(BaseModel):
     enabled: bool | None = None
     brightness: bool | None = None
     saturation: bool | None = None
+    exposure: bool | None = None          # [C_CAM_04_03] math-grounded auto-exposure
+    fps_target: float | None = None       # exposure FPS ceiling target
 
 
 class NoiseCalibrateRequest(BaseModel):
@@ -499,11 +501,12 @@ def create_app(project_root: Path | None = None, output_root: Path | None = None
     @app.post("/api/camera/auto-tune")
     async def camera_auto_tune_toggle(request: AutoTuneRequest) -> dict[str, Any]:
         svc = cam_pool.get(request.camera_index)
-        svc.set_autotune(request.enabled, brightness=request.brightness, saturation=request.saturation)
+        svc.set_autotune(request.enabled, brightness=request.brightness, saturation=request.saturation, exposure=request.exposure, fps_target=request.fps_target)
         return {
             "camera_index": request.camera_index,
             "brightness": svc.autotune_brightness,
             "saturation": svc.autotune_saturation,
+            "exposure": svc.autotune_exposure,
         }
 
     @app.get("/api/camera/auto-tune/state")
@@ -514,6 +517,7 @@ def create_app(project_root: Path | None = None, output_root: Path | None = None
             "enabled": svc.autotune_enabled,
             "brightness": svc.autotune_brightness,
             "saturation": svc.autotune_saturation,
+            "exposure": svc.autotune_exposure,
             "scene": state.get("scene"),
             "applied": state.get("applied", {}),
             "adjusted": state.get("adjusted", False),

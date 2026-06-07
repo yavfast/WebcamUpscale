@@ -6,8 +6,6 @@ const filePath = $('filePath');
 const directoryPath = $('directoryPath');
 const streamUrl = $('streamUrl');
 const maxFrames = $('maxFrames');
-const fpsLimit = $('fpsLimit');
-const timeoutSec = $('timeoutSec');
 const mode = $('mode');
 const motionMethod = $('motionMethod');
 const motionThreshold = $('motionThreshold');
@@ -482,11 +480,12 @@ function _startControlSync(cameraIdx) {
     try {
       const caps = await fetchJson(`/api/camera/capabilities?camera_index=${cameraIdx}`);
       if (caps.controls) _updateSlidersFromControls(caps.controls);
-      if (!_autoTuneToggling && ($('autoTuneBrightnessCheckbox')?.checked || $('autoTuneSaturationCheckbox')?.checked)) {
+      if (!_autoTuneToggling && ($('autoTuneBrightnessCheckbox')?.checked || $('autoTuneSaturationCheckbox')?.checked || $('autoTuneExposureCheckbox')?.checked)) {
         const r = await _pollAutoTuneState(cameraIdx);
         if (r && !_autoTuneToggling) {
           if (r.brightness !== undefined) $('autoTuneBrightnessCheckbox').checked = r.brightness;
           if (r.saturation !== undefined) $('autoTuneSaturationCheckbox').checked = r.saturation;
+          if (r.exposure !== undefined && $('autoTuneExposureCheckbox')) $('autoTuneExposureCheckbox').checked = r.exposure;
         }
       }
     } catch { /* ignore transient errors */ }
@@ -517,12 +516,15 @@ async function _toggleAutoTune(field, on) {
   const idx = Number(cameraIndex.value || 0);
   _autoTuneToggling = true;
   try {
+    // fps_target is omitted → server uses its default (30); auto-exposure is a
+    // temporary stabilization aid, so the ceiling is not a user-facing knob.
     const result = await fetchJson('/api/camera/auto-tune', {
       method: 'POST',
       body: JSON.stringify({ camera_index: idx, [field]: on }),
     });
     if (result.brightness !== undefined) $('autoTuneBrightnessCheckbox').checked = result.brightness;
     if (result.saturation !== undefined) $('autoTuneSaturationCheckbox').checked = result.saturation;
+    if (result.exposure !== undefined && $('autoTuneExposureCheckbox')) $('autoTuneExposureCheckbox').checked = result.exposure;
     if (on && !_syncInterval) _startControlSync(idx);
   } catch (e) {
     setStatus('Auto-tune error', e.message);
@@ -534,6 +536,8 @@ $('autoTuneBrightnessCheckbox')?.addEventListener('change', () =>
   _toggleAutoTune('brightness', $('autoTuneBrightnessCheckbox').checked));
 $('autoTuneSaturationCheckbox')?.addEventListener('change', () =>
   _toggleAutoTune('saturation', $('autoTuneSaturationCheckbox').checked));
+$('autoTuneExposureCheckbox')?.addEventListener('change', () =>
+  _toggleAutoTune('exposure', $('autoTuneExposureCheckbox').checked));
 
 $('cameraControls')?.addEventListener('input', (e) => {
   if (!e.target.matches('input[type="range"]')) return;
@@ -555,6 +559,16 @@ $('cameraControls')?.addEventListener('input', (e) => {
     fetchJson('/api/camera/auto-tune', {
       method: 'POST',
       body: JSON.stringify({ camera_index: idx, saturation: false }),
+    }).catch(() => {}).finally(() => { _autoTuneToggling = false; });
+  }
+  // Manual exposure override turns off auto-exposure [C_CAM_04_03]
+  const exposureControls = ['exposure_time_absolute', 'auto_exposure', 'gain'];
+  if (exposureControls.includes(name) && $('autoTuneExposureCheckbox')?.checked) {
+    $('autoTuneExposureCheckbox').checked = false;
+    _autoTuneToggling = true;
+    fetchJson('/api/camera/auto-tune', {
+      method: 'POST',
+      body: JSON.stringify({ camera_index: idx, exposure: false }),
     }).catch(() => {}).finally(() => { _autoTuneToggling = false; });
   }
 });
@@ -708,9 +722,7 @@ function buildSourceConfig() {
   const base = {
     type: sourceType.value,
     max_frames: Number(maxFrames.value || 8),
-    connection_timeout_sec: Number(timeoutSec.value || 10),
   };
-  if (fpsLimit.value) base.fps_limit = Number(fpsLimit.value);
   if (sourceType.value === 'CAMERA') base.camera_index = Number(cameraIndex.value || 0);
   if (sourceType.value === 'IP_CAMERA') base.stream_url = _rawStreamUrl || streamUrl.value;
   if (sourceType.value === 'FILE') base.file_path = selectedValue(filePath);
@@ -1313,7 +1325,7 @@ function pushStreamConfig() {
 // wrote it), apply diff to form. No localStorage. Single client.
 
 const _STATE_FIELDS = [
-  'sourceType', 'cameraIndex', 'cameraResolution', 'streamUrl', 'maxFrames', 'fpsLimit', 'timeoutSec',
+  'sourceType', 'cameraIndex', 'cameraResolution', 'streamUrl', 'maxFrames',
   'pipelineType', 'mode', 'gpuMode', 'motionMethod', 'motionThreshold', 'staticPixelThreshold', 'minOverlapRatio',
   'accumulationStrategy', 'noiseEstimation', 'subpixelFusion', 'scaleFactor', 'upscaleMethod',
   'shaderRuntime', 'upscaleModelPath', 'deblurMethod', 'fftEnhance', 'deblurModelPath',

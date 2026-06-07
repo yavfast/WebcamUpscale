@@ -3,7 +3,7 @@
 > **Code:** SP_CAM
 > **Status:** active
 > **Created:** 2026-05-22
-> **Updated:** 2026-05-23 (v1.5 — SceneAnalysis: direct histogram analysis, two auto-tune modes)
+> **Updated:** 2026-06-07 (v1.7 — auto-exposure: CameraConfig fields, SceneAnalysis.luma_entropy, ComputeExposure contract 02_05)
 >
 > **Concept:** [C_CAM](./camera_configurator.concept.md)
 > **Depends on specs:** [SP_WUS](./webcam_upscale.sp.md) (shared types: Frame, PipelineConfig)
@@ -44,6 +44,11 @@ Invariants:
 - `adaptive == true` → `contrast`, `brightness`, `gain`, `gamma`, `saturation`, `backlight_compensation` можуть автоматично змінюватися на основі аналізу sample frames; явно задані значення використовуються як initial/fallback. Алгоритми: [C_CAM_04_01]–[C_CAM_04_05]
 - Параметри `hue`, `white_balance_temperature`, `exposure_auto` не виносяться в user-configurable поля — вони застосовуються внутрішньо ConfigureCamera (hue=0, exposure_auto=AUTO, WB=auto або default). Див. [C_CAM_02_01]
 - `adaptive == false` → фіксовані значення, одноразове застосування
+- Math-grounded auto-exposure [C_CAM_04_03] **не** є полем CameraConfig — це окремий
+  autotune-режим, керований через `POST /api/camera/auto-tune` (`exposure`, `fps_target`) →
+  `CameraService.set_autotune` у live capture loop. Параметри методу (`target_brightness`,
+  `fps_target`) передаються контракту ComputeExposure [SP_CAM_02_05] викликачем.
+  CameraConfig лишається digital-only (brightness/contrast/saturation/gamma/...)
 - Поля зі значенням `null` залишають поточний параметр камери без змін
 - Фактичне значення обмежене діапазоном конкретної камери — якщо задане значення за межами [min, max] камери, застосовується найближче допустиме
 
@@ -94,6 +99,7 @@ Fields:
 | clip_low | float | yes | — | ∈ [0.0, 1.0] | Частка пікселів у bins 0-2 (затемнення / crushed blacks) |
 | clip_high | float | yes | — | ∈ [0.0, 1.0] | Частка пікселів у bins 253-255 (засвітка / blown highlights) |
 | dynamic_range | float | yes | — | ∈ [0.0, 1.0] | Корисний діапазон: (hist_end - hist_start) / 255 |
+| luma_entropy | float | no | 0.0 | ∈ [0.0, 8.0] | Shannon entropy гістограми яскравості (256 bins). Інформаційна ціль auto-exposure [C_CAM_04_03]. 8.0 = max (рівномірний розподіл) |
 | sat_percentiles | tuple[float, float, float] | yes | — | All ∈ [0.0, 255.0], monotonically non-decreasing | Перцентилі насиченності (HSV S channel): (p5, p50, p95) |
 | sat_flatness | float | yes | — | ∈ [0.0, 1.0] | Flatness гістограми насиченності: geomean(H)/mean(H). 1.0 = ідеально рівномірна |
 | sat_entropy | float | yes | — | ∈ [0.0, 8.0] | Shannon entropy гістограми насиченності. 8.0 = max (рівномірна по 256 bins) |
@@ -108,6 +114,7 @@ Invariants:
 - `0 ≤ hist_start ≤ hist_end ≤ 255`
 - `dynamic_range == (hist_end - hist_start) / 255.0`
 - `sat_percentiles` — p5 ≤ p50 ≤ p95
+- `luma_entropy ∈ [0.0, 8.0]` — Shannon entropy гістограми яскравості (база для auto-exposure)
 - `sat_flatness ∈ [0.0, 1.0]` — 0 означає один домінантний bin, 1 — рівномірний розподіл
 - `sat_peak_ratio ≥ 1.0` — відношення найбільшого bin до середнього
 - Всі поля заповнюються з sample frames; якщо frames відсутні — SceneAnalysis не створюється (None)
@@ -254,6 +261,10 @@ Processing logic (pseudocode):
         clip_high = SUM(hist[253:256]) / len(all_gray) // bins 253-255
         dynamic_range = (hist_end - hist_start) / 255.0
 
+        // Luminance entropy (information content — auto-exposure target [C_CAM_04_03])
+        luma_probs = hist[hist > 0] / len(all_gray)
+        luma_entropy = -SUM(luma_probs * log2(luma_probs))   // ∈ [0, 8]
+
         // Saturation histogram analysis (HSV S channel)
         all_sat = CONCATENATE([cvtColor(f, RGB2HSV)[:,:,1].flatten() FOR f IN frames])
         p5_s, p50_s, p95_s = PERCENTILE(all_sat, [5, 50, 95])
@@ -269,7 +280,7 @@ Processing logic (pseudocode):
 
         RETURN SceneAnalysis(
             mean_brightness, median_brightness, luma_stddev,
-            hist_start, hist_end, clip_low, clip_high, dynamic_range,
+            hist_start, hist_end, clip_low, clip_high, dynamic_range, luma_entropy,
             (p5_s, p50_s, p95_s), sat_flatness, sat_entropy, sat_peak_ratio,
             colorfulness, backlight_ratio,
             estimated_noise, color_cast, len(frames))
@@ -295,6 +306,68 @@ Errors: немає — повертає порожній dict `{}` якщо ка
 Processing: обчислюється в CameraService capture loop кожні ~500ms через
 `cv2.calcHist`. API handler лише читає кешовані значення (instant return).
 
+### 02_05. ComputeExposure  {#SP_CAM_02_05}
+
+Purpose: Обчислити наступне значення `exposure_time_absolute` за math-grounded
+методом [C_CAM_04_03] — фотометричний закон (груба наводка) + максимізація
+ентропії (точна наводка), під FPS-стелею. **Pure-функція** (без побічних ефектів,
+без доступу до камери) — застосовується викликачем (live autotune tick / batch).
+
+Input:
+| Parameter | Type | Required | Constraints |
+|-----------|------|----------|-------------|
+| scene | SceneAnalysis | yes | non-None (інакше експозиція не змінюється) |
+| gray_frame | uint8 ndarray | yes | grayscale кадру (для метрики градієнта/ентропії кандидатів) |
+| ctrl_e | CameraControlInfo | yes | name == "exposure_time_absolute" |
+| current_e | int | yes | ∈ [ctrl_e.min_value, ctrl_e.max_value] |
+| target_brightness | float | yes | ∈ [40, 220] |
+| fps_target | float | yes | ≥ 1.0 |
+
+Output:
+| Field | Type | Description |
+|-------|------|-------------|
+| new_exposure | int | Нова витримка ∈ [ctrl_e.min_value, min(ctrl_e.max_value, floor(10000/fps_target))] |
+
+Errors: немає — повертає `current_e` без змін, якщо метрики недоступні
+(scene None / порожній gray_frame) або витримка вже в deadband при локальному максимумі.
+
+Processing logic (pseudocode):
+
+    FUNCTION ComputeExposure(scene, gray, ctrl_e, current_e, target_brightness, fps_target):
+        t_ceiling = MIN(ctrl_e.max_value, FLOOR(10000 / fps_target))
+        L = scene.median_brightness
+
+        // Level 1 — photometric law (coarse), clip-guarded
+        IF scene.clip_high > 0.01:
+            ratio = 1.0 - MIN(0.5, scene.clip_high * 3.0)        // blown highlights → shorten
+        ELSE:
+            ratio = target_brightness / MAX(L, 1.0)
+        ratio = CLAMP(ratio, 0.5, 2.0)                            // ≤ ±1 stop / tick
+
+        // Level 2 — entropy/gradient max (fine), engaged inside luma deadband
+        IF ABS(L - target_brightness) < 6.0 AND scene.clip_high <= 0.01:
+            band = [target_brightness - 32, target_brightness + 32]
+            best_k, best_J = 1.0, -inf
+            FOR k IN {0.71, 0.84, 1.0, 1.19, 1.41}:
+                scaled = CLIP(gray * k, 0, 255)
+                IF MEAN(scaled) NOT IN band: CONTINUE          // band guard
+                H = entropy(histogram(scaled, 256)) / 8.0
+                G = MEAN(|Sobel(scaled)|) / 255.0
+                J = H + 0.5 * G
+                IF J > best_J: best_J, best_k = J, k
+            IF best_J > -inf: ratio = best_k                    // else keep L1 ratio
+
+        new_exposure = ROUND(current_e * ratio)
+        new_exposure = CLAMP(new_exposure, ctrl_e.min_value, t_ceiling)
+        RETURN new_exposure
+
+Implementation notes (per [C_PO]):
+- `cv2.Sobel` / `np.histogram` — vectorized бібліотечні реалізації, не ручний код
+- Метрика обчислюється на зменшеному кадрі (≤ ~320px по ширині), щоб 5 кандидатів
+  лишались дешевими у tick-loop (не hot path, але кожні 300ms)
+- Closed-loop: апроксимація digital-scaling Рівня 2 самокоригується на реально
+  захопленому кадрі наступного тіку
+
 ## 03. Validation Rules  {#SP_CAM_03}
 
 | Rule | Scope | Severity |
@@ -304,6 +377,9 @@ Processing: обчислюється в CameraService capture loop кожні ~5
 | `adaptive == true` → target_brightness ∈ [40, 220] | CameraConfig | must |
 | `adaptation_interval_sec` ≥ 1.0 | CameraConfig | must |
 | `brightness_change_threshold` ∈ (0.0, 1.0) | CameraConfig | must |
+| ComputeExposure `fps_target` ≥ 1.0 (clamp у викликача/UI) | ComputeExposure | must |
+| ComputeExposure result ∈ [ctrl.min, floor(10000 / fps_target)] | ComputeExposure | must |
+| auto-exposure режим → gain тримається на min, auto_exposure→Manual | CameraService autotune | must |
 
 ## 04. Verification Criteria  {#SP_CAM_04}
 
@@ -325,6 +401,12 @@ Processing: обчислюється в CameraService capture loop кожні ~5
 | AnalyzeScene | Good saturation | 5 frames, нормальні кольори | sat_flatness > 0.5, sat_entropy > 6.5, spread > 200 |
 | AnalyzeScene | Backlit scene | 5 frames, контрсвітло | backlight_ratio > 1.8 |
 | AnalyzeScene | Empty frames | [] | Returns None |
+| AnalyzeScene | luma_entropy | 5 frames, нормальна сцена | luma_entropy ∈ (0, 8], більший для багатотонових сцен |
+| ComputeExposure | Underexposed | median=40, target=120, current_e=200, no clip | new_exposure > current_e (триваліша витримка), ≤ ceiling |
+| ComputeExposure | Overexposed (clip) | clip_high=0.2, current_e=800 | new_exposure < current_e (коротша витримка) |
+| ComputeExposure | FPS ceiling | photometric хоче t=5000, fps_target=30 | new_exposure == 333 (=floor(10000/30)), не перевищує стелю |
+| ComputeExposure | In deadband | \|median-target\|<6, no clip | Рівень 2 (entropy): обирає k з найбільшим J у смузі; інакше тримає current_e |
+| ComputeExposure | Dark at ceiling | median<target, current_e==ceiling | new_exposure == ceiling (не перевищує; яскравість лишається нижчою — компроміс) |
 
 ### 04_02. Pipeline State Transitions  {#SP_CAM_04_02}
 
@@ -340,6 +422,7 @@ Processing: обчислюється в CameraService capture loop кожні ~5
 
 | Date | Change |
 |------|--------|
+| 2026-06-07 | v1.7 — **Auto-exposure** [C_CAM_04_03]: SceneAnalysis += `luma_entropy` (∈[0,8], optional default 0.0); new contract **02_05 ComputeExposure** (pure: photometric law + entropy/Sobel max, FPS ceiling); AE is an autotune-only mode (`POST /api/camera/auto-tune` exposure/fps_target → CameraService), **not** a CameraConfig field — CameraConfig stays digital-only; AnalyzeScene pseudocode += luma_entropy; 3 validation rules + 6 verification scenarios |
 | 2026-05-23 | v1.6 — Saturation auto-tune: p50 proportional control (target≈100, deadband±8), gamma decoupled; histogram outlier filtering (5-bin median); adaptive mode spec updated |
 | 2026-05-23 | v1.5 — SceneAnalysis: replaced histogram_percentiles with hist_start/hist_end/clip_low/clip_high/median_brightness; removed p1/p5/p50/p95/p99; dynamic_range now based on hist_start/hist_end; AnalyzeScene pseudocode updated to direct histogram analysis |
 | 2026-05-23 | v1.4 — SceneAnalysis: added luma_stddev, sat_percentiles (p5/p50/p95), sat_flatness, sat_entropy, sat_peak_ratio; AnalyzeScene pseudocode updated with saturation histogram analysis (HSV S channel, flatness via Wiener entropy, Shannon entropy, peak ratio); adaptive mode verification updated to reference coupled pairs [C_CAM_04_01]+[C_CAM_04_02]; added 2 new verification scenarios (low/good saturation) |

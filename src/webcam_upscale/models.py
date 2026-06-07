@@ -741,6 +741,7 @@ class SceneAnalysis(ModelBase):
     clip_low: float
     clip_high: float
     dynamic_range: float
+    luma_entropy: float = 0.0   # [C_CAM_04_03] Shannon entropy of luminance histogram (0..8)
     sat_percentiles: tuple[float, float, float]
     sat_flatness: float
     sat_entropy: float
@@ -769,6 +770,8 @@ class SceneAnalysis(ModelBase):
             raise ValueError("clip_high must be in [0, 1]")
         if not 0.0 <= self.dynamic_range <= 1.0:
             raise ValueError("dynamic_range must be in [0, 1]")
+        if not 0.0 <= self.luma_entropy <= 8.0:
+            raise ValueError("luma_entropy must be in [0, 8]")
         sp5, sp50, sp95 = self.sat_percentiles
         if not (sp5 <= sp50 <= sp95):
             raise ValueError("sat_percentiles must be monotonically non-decreasing")

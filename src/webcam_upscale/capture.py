@@ -324,15 +324,25 @@ def _analyze_backlight_ratio(frames: list[Frame]) -> float:
     return total / len(frames)
 
 
-def _analyze_luma_histogram(frames: list[Frame]) -> tuple[float, float, int, int, float, float]:
-    """Analyze luminance histogram: median, stddev, edges, clipping.
+def _histogram_entropy(hist: np.ndarray) -> float:
+    """[C_CAM_04_03] Shannon entropy (bits, 0..8) of a 256-bin histogram."""
+    total = float(hist.sum())
+    if total <= 0:
+        return 0.0
+    probs = hist[hist > 0].astype(np.float64) / total
+    return float(-np.sum(probs * np.log2(probs)))
 
-    Returns: (median, stddev, hist_start, hist_end, clip_low, clip_high)
+
+def _analyze_luma_histogram(frames: list[Frame]) -> tuple[float, float, int, int, float, float, float]:
+    """Analyze luminance histogram: median, stddev, edges, clipping, entropy.
+
+    Returns: (median, stddev, hist_start, hist_end, clip_low, clip_high, luma_entropy)
     - hist_start/hist_end: first/last bin with ≥0.1% of pixels
     - clip_low/clip_high: fraction of pixels in bins 0-2 / 253-255
+    - luma_entropy: Shannon entropy of the luminance histogram (0..8) [C_CAM_04_03]
     """
     if not frames:
-        return (128.0, 40.0, 0, 255, 0.0, 0.0)
+        return (128.0, 40.0, 0, 255, 0.0, 0.0, 0.0)
     all_pixels = np.concatenate([_frame_to_gray_uint8(f).ravel() for f in frames])
     total = len(all_pixels)
     median = float(np.median(all_pixels))
@@ -346,8 +356,9 @@ def _analyze_luma_histogram(frames: list[Frame]) -> tuple[float, float, int, int
 
     clip_low = float(hist[0:3].sum()) / total
     clip_high = float(hist[253:256].sum()) / total
+    luma_entropy = _histogram_entropy(hist)
 
-    return (median, stddev, hist_start, hist_end, clip_low, clip_high)
+    return (median, stddev, hist_start, hist_end, clip_low, clip_high, luma_entropy)
 
 
 def _estimate_noise_level(frames: list[Frame]) -> float:
@@ -415,7 +426,7 @@ def analyze_scene(frames: list[Frame]) -> SceneAnalysis | None:
     """[SP_CAM_02_03] Analyze sample frames — collect scene metrics for downstream stages."""
     if not frames:
         return None
-    median, stddev, hist_start, hist_end, clip_low, clip_high = _analyze_luma_histogram(frames)
+    median, stddev, hist_start, hist_end, clip_low, clip_high, luma_entropy = _analyze_luma_histogram(frames)
     sat_percs, sat_flat, sat_ent, sat_peak = _analyze_saturation_histogram(frames)
     return SceneAnalysis(
         mean_brightness=_analyze_brightness(frames),
@@ -426,6 +437,7 @@ def analyze_scene(frames: list[Frame]) -> SceneAnalysis | None:
         clip_low=clip_low,
         clip_high=clip_high,
         dynamic_range=(hist_end - hist_start) / 255.0,
+        luma_entropy=luma_entropy,
         sat_percentiles=sat_percs,
         sat_flatness=sat_flat,
         sat_entropy=sat_ent,
@@ -544,6 +556,85 @@ def _compute_adaptive_backlight(ratio: float, ctrl: CameraControlInfo) -> int:
     elif ratio < 1.0:
         return ctrl.min_value
     return ctrl.default_value
+
+
+# [C_CAM_04_03] Mathematically-grounded auto-exposure
+
+# Exposure family ≈ ±½ stop steps (2^(±0.5), 2^(±0.25), 1.0)
+_EXPOSURE_CANDIDATE_GAINS = (0.71, 0.84, 1.0, 1.19, 1.41)
+_AE_METRIC_MAX_WIDTH = 320       # downscale width for the candidate metric (cheap per tick)
+
+
+def _exposure_information_metric(gray_u8: np.ndarray, lam: float = 0.5) -> float:
+    """[C_CAM_04_03] Information functional J = H_norm + λ·G_norm for a grayscale frame.
+
+    H_norm — normalized Shannon entropy of the luminance histogram (∈[0,1]).
+    G_norm — normalized mean Sobel gradient magnitude (∈[0,1]) — detail/contrast.
+    Pure; no camera access. Higher J = more recoverable information.
+    """
+    if gray_u8.size == 0:
+        return 0.0
+    hist = np.histogram(gray_u8, bins=256, range=(0, 256))[0]
+    h_norm = _histogram_entropy(hist) / 8.0
+    gx = cv2.Sobel(gray_u8, cv2.CV_32F, 1, 0, ksize=3)
+    gy = cv2.Sobel(gray_u8, cv2.CV_32F, 0, 1, ksize=3)
+    g_norm = min(1.0, float(np.mean(np.sqrt(gx * gx + gy * gy))) / 255.0)
+    return h_norm + lam * g_norm
+
+
+def _downscale_gray(gray_u8: np.ndarray, max_width: int = _AE_METRIC_MAX_WIDTH) -> np.ndarray:
+    """Downscale a grayscale frame to ≤ max_width for cheap per-tick metric computation."""
+    if gray_u8.ndim != 2 or gray_u8.shape[1] <= max_width:
+        return gray_u8
+    scale = max_width / float(gray_u8.shape[1])
+    new_h = max(1, int(round(gray_u8.shape[0] * scale)))
+    return cv2.resize(gray_u8, (max_width, new_h), interpolation=cv2.INTER_AREA)
+
+
+def _compute_exposure(
+    scene: SceneAnalysis,
+    gray_u8: np.ndarray,
+    ctrl_e: CameraControlInfo,
+    current_e: int,
+    target_brightness: float,
+    fps_target: float,
+) -> int:
+    """[SP_CAM_02_05] Math-grounded auto-exposure: photometric law + entropy max, FPS-capped.
+
+    Level 1 (coarse): photometric reciprocity t_new = t_cur · (L_target / L_current),
+        clamped to ±1 stop, clip_high-guarded.
+    Level 2 (fine): inside the luminance deadband, pick the exposure scale k that maximizes
+        the information functional J over an exposure family, within a luma safety band.
+    Result is clamped to the FPS ceiling t ≤ floor(10000 / fps_target). Pure — no camera access.
+    """
+    t_ceiling = min(ctrl_e.max_value, int(10000.0 / max(fps_target, 1.0)))
+    t_ceiling = max(ctrl_e.min_value, t_ceiling)
+    median = scene.median_brightness
+
+    # Level 1 — photometric law (clip-guarded)
+    if scene.clip_high > 0.01:
+        ratio = 1.0 - min(0.5, scene.clip_high * 3.0)        # blown highlights → shorten
+    else:
+        ratio = target_brightness / max(median, 1.0)
+    ratio = max(0.5, min(2.0, ratio))                         # ≤ ±1 stop / tick
+
+    # Level 2 — entropy/gradient max (engaged inside the luma deadband)
+    if abs(median - target_brightness) < 6.0 and scene.clip_high <= 0.01 and gray_u8.size > 0:
+        small = _downscale_gray(gray_u8).astype(np.float32)
+        lo, hi = target_brightness - 32.0, target_brightness + 32.0
+        best_k, best_j = None, -1.0
+        for k in _EXPOSURE_CANDIDATE_GAINS:
+            scaled = np.clip(small * k, 0, 255).astype(np.uint8)
+            if not (lo <= float(np.mean(scaled)) <= hi):
+                continue                                      # band guard
+            j = _exposure_information_metric(scaled)
+            if j > best_j:
+                best_j, best_k = j, k
+        if best_k is not None:
+            ratio = best_k
+
+    new_exposure = int(round(current_e * ratio))
+    return max(ctrl_e.min_value, min(t_ceiling, new_exposure))
 
 
 # [C_CAM_04_08] Phase 8 — Unified adaptive pipeline with coupled pairs

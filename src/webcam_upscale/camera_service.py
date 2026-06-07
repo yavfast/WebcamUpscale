@@ -45,6 +45,10 @@ class CameraService:
         self._cmd_queue: queue.Queue[tuple[int, float]] = queue.Queue()
         self._autotune_brightness = False
         self._autotune_saturation = False
+        # [C_CAM_04_03] Math-grounded auto-exposure (controls exposure_time_absolute, gain=min)
+        self._autotune_exposure = False
+        self._exposure_fps_target = 30.0
+        self._exposure_target_brightness = 120.0
         self._autotune_state: dict[str, Any] = {"scene": None, "applied": {}, "adjusted": False}
         self._autotune_last_tick = 0.0
         self._autotune_interval = 0.3
@@ -83,7 +87,7 @@ class CameraService:
         from .capture import (
             CAMERA_CONTROL_MAP, _query_v4l2_controls, COMMON_CONTROL_RANGES,
             analyze_scene, _compute_brightness_contrast, _compute_saturation,
-            _compute_adaptive_backlight,
+            _compute_adaptive_backlight, _compute_exposure, _query_v4l2_controls_full,
         )
         from .models import CameraControlInfo, Frame
 
@@ -122,6 +126,36 @@ class CameraService:
                 cap.set(prop_id, value)
                 applied[name] = value
 
+        if self._autotune_exposure:
+            # [C_CAM_04_03] Math-grounded auto-exposure: control exposure_time_absolute, gain=min
+            gray = cv2.cvtColor(frame_bgr, cv2.COLOR_BGR2GRAY)
+            full = _query_v4l2_controls_full(f"/dev/video{self.camera_index}")
+            exp = full.get("exposure_time_absolute")
+            if exp is not None:
+                # Ensure manual exposure mode (else exposure_time_absolute is inactive)
+                ae = full.get("auto_exposure")
+                if ae is not None and ae.get("type") == "menu":
+                    manual_val = next(
+                        (v for v, label in ae.get("menu", {}).items() if "manual" in label.lower()),
+                        1,
+                    )
+                    if ae.get("value") != manual_val:
+                        self.set_control("auto_exposure", manual_val)
+                # Pin gain to minimum (lowest read noise) — exposure carries the signal
+                gnc = _ctrl("gain")
+                if gnc and gnc.current_value > gnc.min_value:
+                    _set("gain", gnc.min_value)
+                ctrl_e = CameraControlInfo(
+                    name="exposure_time_absolute",
+                    min_value=exp["min"], max_value=exp["max"], step=max(1, exp["step"]),
+                    default_value=exp["default"], current_value=exp["value"])
+                new_e = _compute_exposure(
+                    scene, gray, ctrl_e, exp["value"],
+                    self._exposure_target_brightness, self._exposure_fps_target)
+                if new_e != exp["value"]:
+                    if self.set_control("exposure_time_absolute", new_e):
+                        applied["exposure_time_absolute"] = new_e
+
         if self._autotune_brightness:
             # [C_CAM_04_01] Coupled pair: brightness + contrast via luminance histogram
             ctrl_b = _ctrl("brightness")
@@ -132,9 +166,10 @@ class CameraService:
                 _set("brightness", new_b)
                 _set("contrast", new_c)
 
-            # Gain: last resort for very dark scenes (hist_end < 80)
+            # Gain: last resort for very dark scenes (hist_end < 80).
+            # Skipped when auto-exposure owns the signal level (gain pinned to min there).
             gnc = _ctrl("gain")
-            if gnc:
+            if gnc and not self._autotune_exposure:
                 if scene.hist_end < 80:
                     _set("gain", min(gnc.current_value + 10, gnc.max_value))
                 elif gnc.current_value > gnc.min_value:
@@ -172,6 +207,7 @@ class CameraService:
                 "colorfulness": round(scene.colorfulness, 1),
                 "backlight_ratio": round(scene.backlight_ratio, 2),
                 "dynamic_range": round(scene.dynamic_range, 3),
+                "luma_entropy": round(scene.luma_entropy, 2),
                 "estimated_noise_level": round(scene.estimated_noise_level, 3),
             },
             "applied": applied,
@@ -218,7 +254,7 @@ class CameraService:
                         }
                     except Exception:
                         pass
-                if (self._autotune_brightness or self._autotune_saturation) and now - self._autotune_last_tick >= self._autotune_interval:
+                if (self._autotune_brightness or self._autotune_saturation or self._autotune_exposure) and now - self._autotune_last_tick >= self._autotune_interval:
                     self._autotune_last_tick = now
                     try:
                         self._run_autotune_tick(cap, frame)
@@ -326,7 +362,7 @@ class CameraService:
             return self._cap.get(prop_id)
         return -1.0
 
-    def set_autotune(self, enabled: bool | None = None, *, brightness: bool | None = None, saturation: bool | None = None) -> None:
+    def set_autotune(self, enabled: bool | None = None, *, brightness: bool | None = None, saturation: bool | None = None, exposure: bool | None = None, fps_target: float | None = None) -> None:
         if enabled is not None:
             self._autotune_brightness = enabled
             self._autotune_saturation = enabled
@@ -334,12 +370,20 @@ class CameraService:
             self._autotune_brightness = brightness
         if saturation is not None:
             self._autotune_saturation = saturation
-        if self._autotune_brightness or self._autotune_saturation:
+        if exposure is not None:
+            self._autotune_exposure = exposure
+        if fps_target is not None and fps_target >= 1.0:
+            self._exposure_fps_target = fps_target
+        if self._autotune_brightness or self._autotune_saturation or self._autotune_exposure:
             self._autotune_last_tick = 0.0
 
     @property
     def autotune_enabled(self) -> bool:
-        return self._autotune_brightness or self._autotune_saturation
+        return self._autotune_brightness or self._autotune_saturation or self._autotune_exposure
+
+    @property
+    def autotune_exposure(self) -> bool:
+        return self._autotune_exposure
 
     @property
     def autotune_brightness(self) -> bool:

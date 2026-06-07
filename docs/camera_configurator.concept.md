@@ -3,7 +3,7 @@
 > **Code:** C_CAM
 > **Status:** active
 > **Created:** 2026-05-22
-> **Updated:** 2026-05-23 (v1.6 — saturation: p50 proportional control, gamma decoupled, outlier filtering)
+> **Updated:** 2026-06-07 (v1.7 — §4.3 mathematically-grounded auto-exposure: photometric law + entropy max)
 > **Author:** Claude (concept phase)
 > **Owner:** yavfast
 > **Complexity:** medium
@@ -73,7 +73,7 @@
 | **white_balance_temperature** | V4L2_CID_WHITE_BALANCE_TEMPERATURE | Color temperature (K) | 2800..6500 | 4600 | Auto WB preferred; fallback 4600K | Так |
 | **power_line_frequency** | V4L2_CID_POWER_LINE_FREQUENCY | Anti-flicker filter | DISABLED(0) / 50HZ(1) / 60HZ(2) / AUTO(3) | 1 (50Hz) | AUTO(3) якщо підтримується, інакше 50Hz | Ні |
 | **exposure_auto** | V4L2_CID_EXPOSURE_AUTO | Auto exposure mode | AUTO(3) / MANUAL(1) / SHUTTER_PRIORITY / APERTURE_PRIORITY | 3 (AUTO) | AUTO як відправна точка; в adaptive — fine-tune | Так |
-| **exposure_time_absolute** | V4L2_CID_EXPOSURE_ABSOLUTE | Integration time (одиниці 100µs) | 8..16384 | 512 | Manual + clamp ≤ 1/fps для стабільного FPS; інакше inactive під auto | Так |
+| **exposure_time_absolute** | V4L2_CID_EXPOSURE_ABSOLUTE | Integration time (одиниці 100µs) | 8..16384 | 512 | Manual + math-grounded auto-exposure [C_CAM_04_03]: photometric law + entropy max, clamp ≤ 10000/fps_target | Так (AE) |
 
 **Важливо:** діапазони в таблиці — типові для UVC-камер (Logitech C920/C922, Microsoft LifeCam тощо).
 Фактичний діапазон завжди визначається через `v4l2-ctl --list-ctrls` або OpenCV `cap.get()`.
@@ -269,6 +269,111 @@ Auto Brightness.
 та downstream stages, але **не використовується** для керування camera saturation.
 Замість неї — прямий аналіз saturation histogram.
 
+### 4.3. Mathematically-Grounded Auto-Exposure  {#C_CAM_04_03}
+
+Експозиція (integration time, `exposure_time_absolute`) — найпотужніший важіль
+яскравості сигналу: на відміну від `brightness`/`contrast` (це post-sensor
+digital gain, що не додає нової інформації), збільшення часу інтеграції збирає
+**більше фотонів** і підвищує SNR. Метод обирає експозицію на двох математично
+обґрунтованих рівнях — фотометричному (груба наводка) та інформаційному (точна
+наводка), — під фізичним обмеженням FPS.
+
+**Керовані змінні (рішення [C_CAM_DEC_01]):**
+- `exposure_time_absolute` — **єдина** керована змінна.
+- `gain` — зафіксований на мінімумі (найчистіший сигнал, мінімум read noise).
+  Темні сцени на стелі FPS **не** компенсуються посиленням — залишковa корекція
+  виконується софтверно на Pre-Correction [C_PCR].
+- Передумова: `auto_exposure = Manual(1)` (інакше `exposure_time_absolute`
+  inactive). Метод спершу переводить камеру в Manual, потім керує витримкою.
+
+**Рівень 1 — фотометричний закон (closed-form груба наводка).**
+При фіксованому gain записана яскравість лінійна за часом інтеграції
+(photometric reciprocity):
+
+```
+L  ∝  t · g        (g = const → L ∝ t)
+```
+
+Звідси one-step предиктор, що виводить виміряну яскравість на setpoint:
+
+```
+t_new = t_cur · (L_target / L_current)
+```
+
+де `L_current` — медіана яскравості кадру (`median_brightness`, робастна до
+викидів), `L_target` — цільова яскравість (`target_brightness`). Крок обмежено
+одним «стопом» за тік: `ratio = clamp(L_target / L_current, 0.5, 2.0)` —
+запобігає overshoot та осциляціям. Захист від кліпінгу: при `clip_high > 1%`
+(засвітка) виміряна медіана **занижує** істинну яскравість, тож ratio
+примусово зменшується пропорційно `clip_high`.
+
+**Рівень 2 — максимізація інформації (entropy, точна наводка).**
+Коли яскравість уже в околі цілі (deadband), оптимальною є експозиція, що
+максимізує **кількість інформації** в кадрі. Використовується Shannon-ентропія
+гістограми яскравості (Shim et al. 2014, "Auto-adjusting Camera Exposure"):
+
+```
+H(t) = − Σ_i  p_i(t) · log₂ p_i(t)
+t*   = argmax_t  H(t)        (subject to FPS ceiling та luma-band)
+```
+
+Замість захоплення кожної кандидатної витримки окремо, ефект масштабування
+експозиції на гістограму **передбачається аналітично** з поточного кадру:
+для родини множників `k ∈ {0.71, 0.84, 1.0, 1.19, 1.41}` (≈ ±½ стопа)
+гістограма ремапиться (bin `i → clip(round(i·k))`), і обчислюється `H(k)`.
+Обирається `k* = argmax_k J(k)`, де інформаційний функціонал
+
+```
+J(k) = H_norm(k)  +  λ · G_norm(k)        λ ≈ 0.5
+```
+
+`H_norm = H/8` (нормована ентропія, ∈[0,1]); `G_norm` — нормована середня
+величина градієнта Tenengrad (`mean|∇I|/255`) на масштабованому кадрі — додає
+чутливість до контрасту/деталей понад чисту ентропію. Кандидати, чия
+прогнозована середня яскравість виходить за безпечну смугу `[L_target−32,
+L_target+32]`, відкидаються (захист від навмисної пере-/недо-експозиції заради
+ентропії). Якщо в смузі кандидатів немає (сцена надто темна/світла) — Рівень 2
+вимикається, працює лише фотометричний закон. Підсумок: `t_new = t_cur · k*`.
+
+**FPS-стеля (фізичне обмеження [C_PO]).** Час інтеграції напряму обмежує
+кадрову частоту: `fps ≤ 1 / t`. Витримка обмежується стелею
+
+```
+t_ceiling = ⌊ 10000 / fps_target ⌋        (одиниці exposure_time_absolute = 100µs)
+t_new = clamp(t_new, ctrl.min, min(ctrl.max, t_ceiling))
+```
+
+`fps_target` — фіксований серверний дефолт (30; `CameraService._exposure_fps_target`),
+**не** виноситься в UI: авто-режими вмикають тимчасово до стабілізації якості, тож стеля
+не є користувацьким регулятором (API `POST /api/camera/auto-tune` все ж приймає `fps_target`
+як опційний override для зовнішніх агентів). Це безпосередньо знімає знахідку [C_PO]:
+Aperture-Priority auto-exposure подовжував інтеграцію в тьмяному світлі й ронив FPS
+(8→18 при вимкненні).
+Якщо при `t = t_ceiling` сцена все одно темна — яскравість лишається нижчою за
+ціль (свідомий компроміс FPS↔яскравість на користь FPS; gain не піднімається).
+
+**Збіжність.** Це closed-loop контролер: кожен тік (≈300ms) працює на **реально
+захопленому** при поточній витримці кадрі, тож аналітична апроксимація Рівня 2
+(digital scaling ≠ точна сенсорна відповідь у тінях/шумі) самокоригується за
+кілька ітерацій. Фотометричний закон збігається за 1–3 тіки (геометрично);
+ентропійна наводка — за ще 2–4 тіки до локального максимуму, після чого витримка
+тримається (deadband). При зміні сцени Рівень 1 знову перехоплює керування.
+
+**Інтеграція з [4.1].** Авто-експозиція й auto-brightness — **незалежні** режими.
+Коли увімкнено авто-експозицію, керування яскравістю сигналу переходить до
+витримки; «gain last resort» з [4.1]/[4.8] деактивується (gain тримається на
+min). `brightness`/`contrast` лишаються під auto-brightness (digital, post-sensor).
+
+**Метрики стану (моніторинг):**
+
+| Метрика | Джерело | Призначення |
+|---------|---------|-------------|
+| `median_brightness` | SceneAnalysis | L_current для фотометричного закону |
+| `clip_high` | SceneAnalysis | Захист від засвітки (примусове ↓ ratio) |
+| `luma_entropy` | SceneAnalysis (нова) | Базова `H(k=1)`; ціль Рівня 2 |
+| `exposure_time_absolute` | Камера (current) | t_cur — точка старту предиктора |
+| `t_ceiling` | 10000 / fps_target | Стеля під FPS-гарантію |
+
 ### 4.4. White Balance Management  {#C_CAM_04_04}
 
 Баланс білого визначає, який колір камера інтерпретує як нейтральний білий.
@@ -353,6 +458,7 @@ Camera Configurator аналізує sample frames для адаптивного
 | `clip_low` (0..1) | Частка пікселів у bins 0-2 | Adaptive: brightness↑/contrast↓ [4.1] — детекція затемнення | — |
 | `clip_high` (0..1) | Частка пікселів у bins 253-255 | Adaptive: brightness↓/contrast↓ [4.1] — детекція засвітки | — |
 | `dynamic_range` (0..1) | (hist_end - hist_start) / 255 | Adaptive: contrast [4.1] | Pre-Correction/FFT: оцінка корисного діапазону |
+| `luma_entropy` (0..8) | Shannon entropy гістограми яскравості | Adaptive: auto-exposure [4.3] — інформаційна ціль (база `H(k=1)`) | Інформаційна (оцінка корисного вмісту кадру) |
 | `sat_percentiles` (p5, p50, p95) | Перцентилі гістограми насиченності (HSV S) | Adaptive: saturation/gamma [4.2] | — |
 | `sat_flatness` (0..1) | geomean(H_sat) / mean(H_sat), Wiener entropy | Adaptive: gamma [4.2] | — |
 | `sat_entropy` (0..8) | Shannon entropy гістограми насиченності | Adaptive: saturation/gamma [4.2] — якість розподілу | — |
@@ -389,34 +495,43 @@ Capture loop thread (кожен кадр):
   1. Process command queue (manual parameter changes from UI)
   2. cap.read() → frame
   3. Compute histograms (brightness + saturation) for UI visualization
-  4. IF (auto_brightness OR auto_saturation) AND interval elapsed (≥300ms):
+  4. IF (auto_exposure OR auto_brightness OR auto_saturation) AND interval elapsed (≥300ms):
      a) Analyze scene → SceneAnalysis
-        - luminance: hist_start, hist_end, clip_low, clip_high, median, stddev
+        - luminance: hist_start, hist_end, clip_low, clip_high, median, stddev, entropy
         - saturation: p5_s, p50_s, p95_s, flatness, entropy, peak_ratio
         - + backlight_ratio, noise, color_cast, colorfulness
 
-     b) IF auto_brightness:
+     b) IF auto_exposure [4.3]:
+        Ensure auto_exposure = Manual(1); pin gain = min
+        L1 photometric: t ← t·clamp(L_target/median, 0.5, 2.0); clip_high>1% → force ↓
+        L2 entropy (if |median−target|<deadband): t ← t·argmax_k J(k), band-guarded
+        Clamp: t ≤ min(ctrl.max, 10000/fps_target)   ← FPS ceiling
+        (when auto_exposure ON, the [4.1]/[4.8] "gain last resort" is disabled)
+
+     c) IF auto_brightness:
         Brightness (priority-based) [4.1]:
           P1: clip_high>1% → DOWN / clip_low>1% → UP
           P2: center (hist_start+hist_end)/2 → 128
         Contrast (clipping-aware) [4.1]:
           clipping → DECREASE / empty margins → INCREASE
-        Gain: only if hist_end < 80 (last resort)
+        Gain: only if hist_end < 80 (last resort, skipped if auto_exposure ON)
         Backlight: center/border ratio [4.5]
 
-     c) IF auto_saturation:
+     d) IF auto_saturation:
         Saturation (one-sided) [4.2]:
           spread < 160 → INCREASE / spread ≥ 160 → no change
         Gamma: only if flatness < 0.3 AND peak_ratio > 5.0
 
-     d) Sharpness: always minimum [C_CAM_01_02]
-     e) Apply via cap.set() (in same thread — thread-safe)
-     f) Update cached state for API
+     e) Sharpness: always minimum [C_CAM_01_02]
+     f) Apply via cap.set() / v4l2-ctl --set-ctrl (exposure) (in same thread — thread-safe)
+     g) Update cached state for API
 ```
 
-**Два незалежні режими auto-tune:** brightness і saturation вмикаються/вимикаються
-окремо через UI. При ручній зміні слайдера — відповідний auto-tune вимикається
-автоматично (manual override).
+**Три незалежні режими auto-tune:** auto-exposure, brightness і saturation
+вмикаються/вимикаються окремо через UI. При ручній зміні відповідного слайдера —
+auto-tune вимикається автоматично (manual override). Авто-експозиція керує
+часом інтеграції (`exposure_time_absolute`) через `v4l2-ctl --set-ctrl`,
+brightness/saturation — digital-контролями через `cap.set()`.
 
 **Thread-safety:** всі `cap.set()` і `cap.read()` відбуваються в одному потоці
 (capture loop CameraService). Manual changes з UI йдуть через command queue.
@@ -514,10 +629,36 @@ Camera Configurator [1]                    Pre-Correction [2]
 └──────────────────────┘
 ```
 
+## Design Decisions  {#C_CAM_DEC}
+
+### C_CAM_DEC_01 — Auto-exposure objective & control variables  {#C_CAM_DEC_01}
+
+> **Status:** resolved (2026-06-07) — **Decided by:** yavfast (interview)
+
+**Fork:** which mathematical criterion defines "optimal exposure", and which
+camera variables the method controls.
+
+**Decision:** (1) **Hybrid objective** — photometric reciprocity law (closed-form
+coarse predictor, `t_new = t_cur·L_target/L_current`) plus Shannon-entropy
+information maximization over an exposure family (fine, Shim et al. 2014).
+(2) **Control `exposure_time_absolute` only; pin `gain` to minimum** — exposure
+adds real signal/SNR whereas gain only amplifies noise; dark scenes at the FPS
+ceiling are left to software correction in Pre-Correction [C_PCR] rather than
+gain compensation.
+
+**Rationale:** the project targets super-resolution, where genuine photon
+collection (exposure) maximizes recoverable detail and minimizes noise; entropy
+maximization is the established information-theoretic AE objective; the FPS
+ceiling directly resolves the [C_PO] finding that uncapped auto-exposure halves
+capture rate in dim light. Pure photometric law (rejected as sole criterion) is
+simpler but ignores detail content; pure entropy search (rejected) needs
+multi-frame probing and converges slower in stream mode.
+
 ## Changelog
 
 | Date | Change |
 |------|--------|
+| 2026-06-07 | v1.7 — **§4.3 Mathematically-Grounded Auto-Exposure** (new): hybrid photometric-law coarse predictor + Shannon-entropy/Tenengrad information-max fine tuning over an exposure family `k∈{0.71..1.41}`; controls `exposure_time_absolute` only (gain pinned to min); FPS ceiling `t ≤ 10000/fps_target` (resolves [C_PO] FPS finding); requires `auto_exposure=Manual`. §4.7 += `luma_entropy`; §4.8 cycle += auto_exposure stage (3 independent auto-tune modes); §2.1 exposure row → AE method; added Design Decisions §C_CAM_DEC_01 |
 | 2026-06-03 | §2.1 — added `exposure_time_absolute` row + **TODO callout**: surface ALL camera-reported V4L2 controls (currently a hardcoded 7-control subset) + add an auto-exposure off switch / manual exposure. Motivated by the [C_PO] FPS finding (Aperture-Priority auto-exposure caps capture to ~12 fps in dim light, no UI to disable). Plan: [PL_CAM Phase 10](./camera_configurator.plan.md) |
 | 2026-06-03 | §2.1 TODO callout → **DONE (Phase 10)**: full typed V4L2 enumeration (int/menu/bool) + `v4l2-ctl --set-ctrl` set-by-name + typed UI; live-verified auto-exposure disable raised camera_fps 8.3→17.7 |
 | 2026-05-23 | v1.5 — 4.1: replaced percentiles with direct histogram analysis (hist_start/hist_end/clip_low/clip_high); priority-based brightness (clipping → range centering); contrast reduces on clipping; 4.2: one-sided saturation spread (only increase, target 160); gamma activation: flatness<0.3 + peak>5.0; 4.7: SceneAnalysis fields updated (removed histogram_percentiles, added hist_start/hist_end/clip_low/clip_high/median_brightness); 4.8: two independent auto-tune modes (brightness/saturation); v4l2-based control detection |

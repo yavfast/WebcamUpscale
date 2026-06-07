@@ -35,10 +35,6 @@
         <label class="source-field" data-source="IP_CAMERA"><span>URL</span><input id="streamUrl" type="text" placeholder="rtsp://user:pass@host/stream" /></label>
         <label class="source-field" data-source="FILE"><span>File</span><select id="filePath"></select></label>
         <label class="source-field" data-source="DIRECTORY"><span>Dir</span><select id="directoryPath"></select></label>
-        <div class="row2">
-          <label><span>FPS</span><input id="fpsLimit" type="number" min="0" step="0.1" placeholder="auto" /></label>
-          <label><span>Timeout</span><input id="timeoutSec" type="number" min="1" step="0.5" value="10" /></label>
-        </div>
       </details>
 
       <details class="panel" id="cameraSettingsPanel">
@@ -48,6 +44,9 @@
         <div class="row2">
           <label class="inline"><input type="checkbox" id="autoTuneBrightnessCheckbox" /><span>Auto Brightness</span></label>
           <label class="inline"><input type="checkbox" id="autoTuneSaturationCheckbox" /><span>Auto Saturation</span></label>
+        </div>
+        <div class="row2">
+          <label class="inline"><input type="checkbox" id="autoTuneExposureCheckbox" /><span>Auto Exposure</span></label>
         </div>
         <div class="row2">
           <button class="secondary small" id="resetCameraBtn" type="button">Reset Defaults</button>
@@ -322,6 +321,6 @@
       </div>
     </section>
   </main>
-  <script type="module" src="/static/app.js?v=6"></script>
+  <script type="module" src="/static/app.js?v=8"></script>
 </body>
 </html>
