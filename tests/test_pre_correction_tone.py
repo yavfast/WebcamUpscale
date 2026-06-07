@@ -158,3 +158,84 @@ def test_output_contract_all_stages():
     assert out.dtype == np.float32
     assert out.min() >= 0.0 and out.max() <= 1.0
     assert out.shape == img.shape
+
+
+# --- LUT perf optimization: output within display tolerance of the exact math ----------
+
+def test_tone_curve_lut_matches_direct_math():
+    """[PL_PCR perf] The integer-LUT tone curve must reproduce the exact per-pixel
+    power+sin math within the 8-bit display step (1/255 ≈ 0.0039)."""
+    rng = np.random.default_rng(3)
+    img = np.clip(0.25 + 0.4 * rng.random((96, 96, 3), dtype=np.float32), 0, 1).astype(np.float32)
+    cfg = PreCorrectionConfig(enabled=True, gamma_correction=True, white_balance=False,
+                              auto_levels=False, tone_target=0.45, tone_strength=0.7,
+                              tone_compression=0.5)
+    res = pre_correct_image(img, cfg)
+    # recompute the curve directly (no LUT) using the reported applied_gamma
+    w = _LUMA
+    lum = img @ w
+    p_eff = res.applied_gamma
+    assert p_eff is not None
+    sample = img[::cfg.param_sample_step, ::cfg.param_sample_step] @ w
+    p_dark = float(np.mean(sample < 0.15))
+    p_bright = float(np.mean(sample > 0.85))
+    a = cfg.tone_compression * min(1.0, max(0.0, p_dark + p_bright))
+    two_pi = float(2.0 * np.pi)
+    t1 = np.power(np.clip(lum, 0, 1), p_eff)
+    tcurve = np.clip(t1 + (a / two_pi) * np.sin(two_pi * t1), 0, 1)
+    gain = tcurve / np.maximum(lum, 1e-6)
+    direct = np.clip(img * gain[..., None], 0, 1)
+    assert float(np.abs(res.image - direct).max()) < 1.0 / 255.0
+
+
+def test_exposure_lut_matches_direct_math():
+    """[PL_PCR perf] LUT exposure shoulder within the 8-bit step of the direct map."""
+    rng = np.random.default_rng(4)
+    img = np.clip(0.3 + 0.5 * rng.random((96, 96, 3), dtype=np.float32), 0, 1).astype(np.float32)
+    cfg = PreCorrectionConfig(enabled=True, exposure_compensation=1.0, gamma_correction=False,
+                              white_balance=False, auto_levels=False, highlight_knee=0.8)
+    res = pre_correct_image(img, cfg)
+    factor = 2.0 ** cfg.exposure_compensation
+    knee = cfg.highlight_knee
+    xf = img * factor
+    over = xf - knee
+    direct = np.clip(np.where(xf <= knee, xf,
+                              knee + (1 - knee) * (1 - np.exp(-over / (1 - knee)))), 0, 1)
+    assert float(np.abs(res.image - direct).max()) < 1.0 / 255.0
+
+
+def test_lut_handles_nan_without_crashing():
+    """[PL_PCR perf] A stray NaN pixel must not blow up the integer-index LUT
+    (nan.astype(int) would be an out-of-bounds index). Output must be finite + in range."""
+    img = np.full((32, 32, 3), 0.5, np.float32)
+    img[0, 0, 0] = np.nan
+    cfg = PreCorrectionConfig(enabled=True, white_balance=True, gamma_correction=True,
+                              auto_levels=True, exposure_compensation=0.5)
+    out = pre_correct_image(img, cfg).image  # must not raise
+    assert np.all(np.isfinite(out))
+    assert out.min() >= 0.0 and out.max() <= 1.0
+
+
+def test_exposure_lut_matches_direct_on_wb_boosted_over_one():
+    """[PL_PCR perf] WB (stage 1) can push a channel >1 before exposure; the exposure LUT
+    domain must cover it so a negative-EV shoulder stays faithful to the reference."""
+    tint = np.full((48, 48, 3), 0.9, np.float32)
+    tint[..., 2] = 0.45  # low blue → WB boosts blue gain → blue channel >1 before exposure
+    cfg = PreCorrectionConfig(enabled=True, white_balance=True, gamma_correction=False,
+                              auto_levels=False, exposure_compensation=-1.0,
+                              wb_gain_limit=2.0, highlight_knee=0.8)
+    res = pre_correct_image(tint, cfg)
+    # reference WB then exposure shoulder, exactly
+    w = _LUMA
+    mean = tint.reshape(-1, 3).mean(0)
+    g = (mean.mean() / np.maximum(mean, 1e-6)) ** cfg.wb_strength
+    g = g * (float(np.dot(mean, w)) / float(np.dot(mean * g, w)))
+    g = np.clip(g, 1.0 / cfg.wb_gain_limit, cfg.wb_gain_limit)
+    r = tint * g
+    factor = 2.0 ** cfg.exposure_compensation
+    knee = cfg.highlight_knee
+    xf = r * factor
+    over = xf - knee
+    ref = np.clip(np.where(xf <= knee, xf,
+                           knee + (1 - knee) * (1 - np.exp(-over / (1 - knee)))), 0, 1)
+    assert float(np.abs(res.image - ref).max()) < 1.0 / 255.0

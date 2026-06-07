@@ -98,6 +98,13 @@ Warnings (non-halting):
 
 Processing logic (pseudocode):
 
+> **Implementation note (perf).** The pseudocode below is the **reference math**. The
+> implementation MAY evaluate the tone curve `T(L)` and the exposure soft-shoulder via a
+> 1024-entry integer LUT (sample the 1-D function once, map pixels by nearest index) and
+> fuse the auto-levels stretch+blend into a single affine `result·A + B`, provided the
+> output stays within display tolerance of this math (≤ 1/1024 ≈ sub-8-bit). The
+> overcorrection diagnostic MAY be estimated on the strided subsample. [PL_PCR perf]
+
     FUNCTION PreCorrectImage(image, config):
         start_time = NOW()
         result = COPY(image)
@@ -257,3 +264,4 @@ Processing logic (pseudocode):
 | 2026-05-22 | v1.0 — Extracted from [SP_WUS](./webcam_upscale.sp.md) as standalone stage specification |
 | 2026-06-03 | Perf optimization (no contract change to output): added `param_sample_step` (default 8) — correction PARAMETERS estimated on a strided subsample; WB per-channel mean computed once and reused for gamma brightness (analytic luma) instead of a separate cvtColor. Also: overcorrection warning made diagnostic-only/conditional, removed redundant final astype, all-off → passthrough. PreCorrectImage pseudocode updated. Measured ~1.8× (WB+gamma) / ~2.6× (with auto-levels) @640×480; output stays float32∈[0,1], within tol of full-res |
 | 2026-06-07 | v1.1 — Bounded/damped corrections. **New fields:** `tone_target`, `tone_strength`, `tone_compression`, `wb_strength`, `wb_gain_limit`, `levels_strength`, `levels_max_gain`, `levels_headroom`, `highlight_knee`. **Behaviour change:** `gamma_correction` now drives an adaptive tone curve `T(L)` (grounded γ=ln(t)/ln(m) damped + sine inverse-S) — fixes the inverted hard-step gamma. WB log-damped/clamped/luma-preserving; exposure inverse-exp shoulder; auto-levels headroom+gain-cap+blend. New invariants (fixed points, monotonic, luma-preserving, no forced extremes) + verification scenarios. Breaking config change (research project) |
+| 2026-06-07 | Perf (no contract change): tone curve + exposure shoulder MAY use a 1024-entry integer LUT, auto-levels MAY fuse to one affine in-place, overcorrection MAY scan the subsample — output within ≤1/1024 of the reference pseudocode. Added implementation note above the pseudocode. Measured ~2× @640×480 ([PL_PCR perf]) |

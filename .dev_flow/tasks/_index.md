@@ -15,6 +15,7 @@ This directory holds **per-task context files**.
 
 ## Recently Completed
 
+- [task_20260607_pcr-perf](task_20260607_pcr-perf.md) — `claude-session` — `done` — Pre-correction perf regression (~40→~22ms): tone-curve/exposure vmax-domain integer LUT + affine auto-levels + subsample scan; output <1/255; new rule lut-perf-safety; commit COMMIT_HASH
 - [task_C_PCR_softening](task_C_PCR_softening.md) — `claude-session` — `done` — Pre-correction adaptive tone curve: grounded γ=ln(t)/ln(m)+sine inverse-S; fixes inverted gamma, unbounded WB, clipping levels/exposure; 9 new fields; user-verified live; commit 6577cf7
 - [task_C_CAM_auto_exposure](task_C_CAM_auto_exposure.md) — `claude-session` — `done` — Math-grounded auto-exposure (hybrid photometric law + entropy max; exposure-only, gain=min, FPS ceiling; user-verified live; commit 1fdf7f2)
 - [task_C_MOT_stream_gate](task_C_MOT_stream_gate.md) — `claude-session +3` — `commit` — Streaming block-motion gate v1.5 (commit 238b154)

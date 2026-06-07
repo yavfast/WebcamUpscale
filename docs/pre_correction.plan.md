@@ -84,3 +84,4 @@ Motion Analyzer.
 |------|--------|
 | 2026-05-22 | v1.0 — Extracted from [PL_WUS](./webcam_upscale.plan.md) as standalone stage plan |
 | 2026-06-07 | v1.1 — Reopened (`completed`→`in-progress`); added Phase 2 — bounded corrections + adaptive tone curve (anti-clipping). Fixes inverted adaptive-gamma branches |
+| 2026-06-07 | Phase 2 perf follow-up ([PL_PCR perf], task_20260607_pcr-perf): tone curve + exposure shoulder → integer LUT, auto-levels → fused affine in-place, overcorrection → subsample. ~2× faster (~40→~16 ms worst case), output ≤1/1024 of reference math |

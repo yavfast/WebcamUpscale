@@ -5,3 +5,5 @@ rules:
     summary: After server-side source edits, automatically restart the dev server via the safe protocol (POST /api/shutdown then uvicorn) so the user immediately sees current behavior
   - file: client-config-validity.md
     summary: UI numerics mapping to backend-validated params must be coerced client-side (so configs never 422); config-update errors must be surfaced, never silently swallowed
+  - file: lut-perf-safety.md
+    summary: Integer-indexed LUTs replacing per-pixel math must sanitize NaN/inf before astype(int), build over the reachable input domain (not assume [0,1]), keep resolution ≥ display step, and be tested vs the direct math

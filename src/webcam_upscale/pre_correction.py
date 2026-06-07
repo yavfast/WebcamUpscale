@@ -17,6 +17,33 @@ logger = logging.getLogger(__name__)
 # from the per-channel means instead of a separate cvtColor pass. [C_PCR]
 _LUMA = np.array([0.299, 0.587, 0.114], dtype=np.float32)
 
+# [PL_PCR perf] The tone curve and exposure shoulder are smooth 1-D functions of a value
+# in [0,1]. Evaluating them per-pixel costs full-frame np.power/np.sin/np.exp (~7 ms at
+# 640×480). Instead we sample each into a small LUT once per frame and map every pixel by
+# nearest-index lookup — no per-pixel transcendentals. Quantization error ≤ 1/_LUT_SIZE
+# (< the 1/255 8-bit step), so the output stays within display tolerance. 1024 = 10-bit.
+_LUT_SIZE = 1024
+
+
+def _lut_map(values: np.ndarray, lut: np.ndarray, vmax: float = 1.0) -> np.ndarray:
+    """Map `values` ∈ [0, vmax] through `lut` (sampled over the same [0, vmax]) by
+    nearest-index lookup. Returns a fresh float32 array (same dtype as `lut`).
+
+    `vmax` must cover the largest value that can reach this stage — upstream WB can push a
+    channel/luma above 1.0, so the caller passes the reachable max; building the LUT over
+    the same range keeps the lookup faithful to the reference math instead of clamping
+    >1 inputs to the table end. Round-to-nearest avoids crushing very dark non-zero pixels
+    into bucket 0. NaN/±inf are sanitized (NaN→0, +inf→last, -inf→0) so a stray non-finite
+    pixel can never produce an out-of-bounds index.
+    """
+    n = lut.shape[0]
+    scale = (n - 1) / vmax if vmax > 0.0 else float(n - 1)
+    idx = values * scale
+    idx += 0.5  # round to nearest bucket
+    np.nan_to_num(idx, copy=False, nan=0.0, posinf=float(n - 1), neginf=0.0)
+    np.clip(idx, 0.0, n - 1, out=idx)
+    return lut[idx.astype(np.int32)]
+
 
 def pre_correct_image(
     image: np.ndarray,
@@ -78,21 +105,27 @@ def pre_correct_image(
         lo, hi = 1.0 / config.wb_gain_limit, config.wb_gain_limit
         gains = np.clip(gains, lo, hi)
         wb_gains = (float(gains[0]), float(gains[1]), float(gains[2]))
-        result = result * gains[np.newaxis, np.newaxis, :]
+        result *= gains[np.newaxis, np.newaxis, :]  # in-place — result is ours
         mean_ch = mean_ch * gains  # propagate through the linear gain (mean is linear)
         modified = True
 
-    # [2] Exposure compensation — multiply then INVERSE-EXP soft shoulder (no hard highlight clip)
+    # [2] Exposure compensation — multiply then INVERSE-EXP soft shoulder (no hard highlight clip).
+    # [PL_PCR perf] The combined map x → shoulder(x·2^EV) is a 1-D function of the input value;
+    # sample it into a LUT once and apply by index instead of full-frame np.where+np.exp.
     if config.exposure_compensation != 0.0:
         factor = 2.0 ** config.exposure_compensation
-        result = result * factor
-        # Soft-shoulder: identity below knee, C¹-continuous at knee, asymptotic to 1 above.
-        # Highlights roll off smoothly instead of slamming to white.
         knee = config.highlight_knee
-        over = result - knee
-        result = np.where(result <= knee, result,
-                          knee + (1.0 - knee) * (1.0 - np.exp(-over / (1.0 - knee))))
-        result = result.astype(np.float32, copy=False)
+        # LUT domain must cover the reachable input — WB (stage 1) can push a channel up to
+        # ~wb_gain_limit, so sample over [0, max(1, actual max)] rather than assuming [0,1].
+        vmax = max(1.0, float(result.max()))
+        n_lut = _LUT_SIZE * int(np.ceil(vmax))  # keep ≥_LUT_SIZE buckets within [0,1]
+        x = np.linspace(0.0, vmax, n_lut, dtype=np.float32)
+        xf = x * factor
+        over = xf - knee
+        # identity below knee, C¹-continuous at knee, asymptotic to 1 above
+        elut = np.where(xf <= knee, xf,
+                        knee + (1.0 - knee) * (1.0 - np.exp(-over / (1.0 - knee)))).astype(np.float32)
+        result = _lut_map(result, elut, vmax)
         mean_ch = None  # shoulder is non-linear → cached mean invalid
         modified = True
 
@@ -120,17 +153,29 @@ def pre_correct_image(
         p_bright = float(np.mean(l_samp > 0.85))
         a = config.tone_compression * min(1.0, max(0.0, p_dark + p_bright))
         two_pi = float(2.0 * np.pi)
+        # [PL_PCR perf] Sample T(L) into a LUT (1024 power+sin evals, negligible) and map the
+        # full frame by index — replaces per-pixel np.power+np.sin over the luma. The curve is
+        # defined on [0,1] (clip x), but the LUT domain extends to the reachable input max so a
+        # WB-boosted luma/channel >1 maps faithfully (gain = curve(min(L,1))/L < 1), matching
+        # the reference's clip-then-divide-by-unclipped-L.
         if result.shape[2] == 3:
             lum = result @ _LUMA
-            t1 = np.power(np.clip(lum, 0.0, 1.0), p_eff)
-            tcurve = np.clip(t1 + (a / two_pi) * np.sin(two_pi * t1), 0.0, 1.0)
-            gain = tcurve / np.maximum(lum, 1e-6)
-            result = result * gain[..., np.newaxis]
+            vmax = max(1.0, float(lum.max()))
+            n_lut = _LUT_SIZE * int(np.ceil(vmax))  # keep ≥_LUT_SIZE buckets within [0,1]
+            x = np.linspace(0.0, vmax, n_lut, dtype=np.float32)
+            t1 = np.clip(x, 0.0, 1.0) ** p_eff
+            tcurve = np.clip(t1 + (a / two_pi) * np.sin(two_pi * t1), 0.0, 1.0).astype(np.float32)
+            gain_lut = (tcurve / np.maximum(x, 1e-6)).astype(np.float32)  # folds the divide
+            gain = _lut_map(lum, gain_lut, vmax)
+            result *= gain[..., np.newaxis]  # in-place, chroma-preserving
         else:
-            lc = np.clip(result[..., 0], 0.0, 1.0)
-            t1 = np.power(lc, p_eff)
-            result[..., 0] = np.clip(t1 + (a / two_pi) * np.sin(two_pi * t1), 0.0, 1.0)
-        result = result.astype(np.float32, copy=False)
+            ch = result[..., 0]
+            vmax = max(1.0, float(ch.max()))
+            n_lut = _LUT_SIZE * int(np.ceil(vmax))
+            x = np.linspace(0.0, vmax, n_lut, dtype=np.float32)
+            t1 = np.clip(x, 0.0, 1.0) ** p_eff
+            tcurve = np.clip(t1 + (a / two_pi) * np.sin(two_pi * t1), 0.0, 1.0).astype(np.float32)
+            result[..., 0] = _lut_map(ch, tcurve, vmax)
         modified = True
         mean_ch = None  # tone curve is non-linear → cached mean no longer valid
 
@@ -138,6 +183,7 @@ def pre_correct_image(
     # Plain percentile-stretch forces low→0/high→1 and explodes 1/(high-low) on flat scenes.
     # Here the stretch targets [headroom, 1-headroom], the amplification is capped, and the
     # result is blended with the input by levels_strength.
+    # [PL_PCR perf] stretch + blend collapse to one affine map result·A + B, applied in-place.
     if config.auto_levels:
         sample = result[::step, ::step]
         low = float(np.percentile(sample, config.levels_clip_percent))
@@ -147,10 +193,12 @@ def pre_correct_image(
             out_lo = config.levels_headroom
             out_hi = 1.0 - out_lo
             scale = min((out_hi - out_lo) / span, config.levels_max_gain)
-            stretched = out_lo + (result - low) * scale
             s = config.levels_strength
-            result = (1.0 - s) * result + s * stretched
-            result = result.astype(np.float32, copy=False)
+            # (1-s)·x + s·(out_lo + (x-low)·scale)  ==  x·A + B
+            a_lev = (1.0 - s) + s * scale
+            b_lev = s * (out_lo - scale * low)
+            result *= a_lev  # in-place
+            result += b_lev
             modified = True
 
     # Only corrections can push values out of [0,1]; an untouched frame is already a
@@ -159,7 +207,10 @@ def pre_correct_image(
     # output), so compute it solely when something changed AND a logger would consume it.
     if modified:
         if logger.isEnabledFor(logging.WARNING):
-            overflow = float(np.mean((result < 0.0) | (result > 1.0)))
+            # [PL_PCR perf] diagnostic-only → estimate the clipped fraction on the strided
+            # subsample (1/step² of the pixels) instead of scanning the full frame each call.
+            samp = result[::step, ::step]
+            overflow = float(np.mean((samp < 0.0) | (samp > 1.0)))
             if overflow > 0.05:
                 logger.warning("OVERCORRECTION: %.1f%% pixels clipped after pre-correction", overflow * 100)
         np.clip(result, 0.0, 1.0, out=result)  # in-place — result is ours after any stage

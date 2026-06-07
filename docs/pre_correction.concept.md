@@ -149,6 +149,15 @@ gamma: середня яскравість; auto-levels: перцентилі), 
   підсилення `scale ≤ levels_max_gain`, та blend `(1−levels_strength)·x +
   levels_strength·stretched`.
 
+**Перформанс (LUT).** Тонова крива `T(L)` та exposure-shoulder — гладкі 1-D функції
+значення ∈[0,1]. Попіксельні `power`/`sin`/`exp` на повному кадрі дорогі (~7 мс
+@640×480). Тому кожну функцію семплюють у невелику **LUT** (1024 точки) раз на кадр і
+застосовують пошуком за індексом — без попіксельних трансцендентних. Похибка
+квантування ≤ 1/1024 (< крок 1/255 для 8-біт) → вихід у межах допуску дисплея.
+Auto-levels (stretch+blend) згортається в **одну афінну** операцію `result·A + B`
+in-place; overcorrection-скан рахується на підвибірці. Заміряно ~2× (WB+tone) на
+типовій конфігурації. Сам контракт виходу (float32∈[0,1]) не змінюється. [PL_PCR perf]
+
 ### 3.2. Integration Effects  {#C_PCR_03_02}
 
 **Зв'язок з наступними етапами:**
@@ -217,3 +226,4 @@ gamma: середня яскравість; auto-levels: перцентилі), 
 | 2026-05-22 | v1.0 — Extracted from [C_WUS](./webcam_upscale.concept.md) as standalone stage document |
 | 2026-06-03 | Added §3.1a Performance — correction parameters estimated on a strided subsample (`param_sample_step`), single shared per-channel mean for WB+gamma, no-op passthrough when disabled. Optimization only; correction semantics unchanged ([C_PO] data-path work) |
 | 2026-06-07 | v1.1 — Bounded/damped corrections + adaptive tone curve (§3.1b, DEC_01/02). Root-cause fix: inverted adaptive-gamma branches. WB log-damped/clamped/luma-preserving; exposure inverse-exp shoulder; auto-levels headroom+gain-cap+blend; gamma+levels logic replaced by grounded tone curve `T(L)`. New config fields (see SP_PCR). Breaking config change (research project) |
+| 2026-06-07 | §3.1b Performance (LUT) — tone curve + exposure shoulder evaluated via a 1024-entry integer LUT (no per-pixel power/sin/exp); auto-levels fused to one affine in-place; overcorrection scan on the subsample. ~2× faster; output within display tolerance (≤1/1024). Optimization only; semantics unchanged ([PL_PCR perf], relates [C_PO]) |

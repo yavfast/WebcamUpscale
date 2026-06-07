@@ -22,13 +22,15 @@ only lists what is active and what has recently completed.
 
 | Task | Phase | Completed | Contributors | Result |
 |------|-------|-----------|--------------|--------|
+| [task_20260607_pcr-perf](tasks/task_20260607_pcr-perf.md) — Pre-correction perf: tone-curve integer LUT | commit | 2026-06-07 | claude-session | Perf regression (~40ms) from v1.1 per-pixel power/sin/exp. Fix: tone curve + exposure shoulder → vmax-domain integer LUT (`_lut_map`); auto-levels → fused affine in-place; overcorrection scan on subsample; in-place WB/gain. ~40→~22ms (defaults 23→11.5). Output ≤0.0009 vs exact (<1/255). Review caught+fixed NaN-crash + LUT-domain bugs. New rule lut-perf-safety. 200 pytest; user-verified live; commit COMMIT_HASH |
 | [task_C_PCR_softening](tasks/task_C_PCR_softening.md) — Pre-correction adaptive tone curve (anti-clipping) | commit | 2026-06-07 | claude-session | Root-cause: inverted adaptive-gamma branches (dark→darker). Replaced with grounded tone curve γ=ln(t)/ln(m) (damped) + sine inverse-S; WB log-damp+clamp+luma-preserve; exposure inverse-exp shoulder; soft auto-levels (headroom+cap+blend). 9 new config fields. C_PCR §3.1b+DEC_01/02, SP_PCR v1.1, PL_PCR Phase 2; 196 pytest; user-verified live; commit 6577cf7 |
 | [task_C_CAM_auto_exposure](tasks/task_C_CAM_auto_exposure.md) — Math-grounded auto-exposure | commit | 2026-06-07 | claude-session | Hybrid photometric law + entropy/Sobel max over exposure family; exposure_time only (gain=min), FPS ceiling (resolves C_PO 8→18); C_CAM §4.3 v1.7 + DEC_01, SP_CAM 02_05 ComputeExposure + luma_entropy, PL_CAM Phase 11; AE autotune-only (review W1); removed FPS target + Source FPS/Timeout UI; 184 pytest; user-verified live; commit 1fdf7f2 |
 | [task_20260601_ui-state-restore](tasks/task_20260601_ui-state-restore.md) — Fix: UI dropdowns not restored on refresh | fix | 2026-06-01 | claude-session | `_applyFields` matched option by [value=] attr; bare `<option>` selects never matched → restore skipped. Now matches `.value` property. Verified via DOM-stub harness; 88 pytest. commit 33fefa8 |
 | [task_C_DBL](tasks/task_C_DBL.md) — Adaptive auto-stop Richardson-Lucy (Khetkeeree 2020) | commit | 2026-06-01 | claude-session | Fixed-N RL → modified-Tikhonov auto-stop; rl_max_iterations+rl_alpha (breaking); C_DBL §3.1.5 + DEC_01..04; SP_DBL v1.2; 88 pytest; commit a86d115. Open: user live verify |
-| [task_20260601_deblur-tuning-perf](tasks/task_20260601_deblur-tuning-perf.md) — DeBlur param UI + stream CPU FFT opt | commit | 2026-06-01 | claude-session | UI deblur params (PSF subsection) + Level-0 cv2.dft opt (~2× deblur stage) + 422 silent-no-op fix; 84 pytest; commit 9fd508a |
 
 ## Notes
+
+2026-06-07: Pre-correction perf (PL_PCR, tone-curve integer LUT) shipped — commit COMMIT_HASH; moved to Recently Completed. Added rule `lut-perf-safety`. Recently Completed trimmed to latest 5; row for `task_20260601_deblur-tuning-perf` (9fd508a) dropped from the dashboard (task file retained in `tasks/`).
 
 2026-06-07: Pre-correction adaptive tone curve (C_PCR Phase 2) shipped — commit 6577cf7; moved to Recently Completed. Recently Completed trimmed to latest 5; row for `task_20260601_fix-stream-deblur` (9fd508a) dropped from the dashboard (task file retained in `tasks/`).
 
