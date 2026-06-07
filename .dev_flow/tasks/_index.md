@@ -15,6 +15,7 @@ This directory holds **per-task context files**.
 
 ## Recently Completed
 
+- [task_20260607_deblur-focus-perf](task_20260607_deblur-focus-perf.md) — `claude-session` — `done` — Deblur FPS: root cause = focus-revert guard (measure_focus ×2/frame), not copies. Shape-keyed radial-mask cache (bit-identical) + opt-in ≤256px downscale for the relative guard + dropped redundant to_float32. Deblur 47.7→27.6ms @640×480, 215→106ms @1080p; output unchanged. SP_DBL v1.3; rule hotpath-shape-derived-cache; parallel pipeline → C_PO increment; commit 4a853ab
 - [task_20260607_batch-removal](task_20260607_batch-removal.md) — `claude-session` — `done` — Batch mode removed (sole mode = stream): deleted pipeline.py/metrics.py/accumulate_frames/ComparisonReport/QualityMetrics + /api/pipeline/run\|compare\|status + batch UI; retained shared machinery + /api/pipeline/cancel; 2× clean review, dead code swept; C_WUS v2.1/SP_WUS v2.3/PL_WUS v2.4; 180 pytest; commit 731882f
 - [task_20260607_accum-perf](task_20260607_accum-perf.md) — `claude-session` — `done` — Accumulator perf: stream ROLLING_MEAN+block drop redundant buffer-purge (composite owns dead-zone) 92→15ms (≤0.023 transient, approved) + _ycrcb_to_rgb cv2.merge + batch incremental MEAN/WEIGHTED; SP_TAC v1.7; commit 800e4fc
 - [task_20260607_pcr-perf](task_20260607_pcr-perf.md) — `claude-session` — `done` — Pre-correction perf regression (~40→~22ms): tone-curve/exposure vmax-domain integer LUT + affine auto-levels + subsample scan; output <1/255; new rule lut-perf-safety; commit 1696cc5
