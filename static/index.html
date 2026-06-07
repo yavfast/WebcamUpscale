@@ -16,7 +16,6 @@
       <span id="statusText">Loading...</span>
       <span class="muted" id="statusDetail"></span>
     </div>
-    <div class="progress-bar"><span id="progressFill"></span></div>
   </header>
 
   <main class="workspace">
@@ -27,14 +26,10 @@
           <select id="sourceType">
             <option value="CAMERA">Camera</option>
             <option value="IP_CAMERA">IP Camera</option>
-            <option value="FILE">File</option>
-            <option value="DIRECTORY">Directory</option>
           </select>
         </label>
         <label class="source-field" data-source="CAMERA"><span>Camera</span><select id="cameraIndex"></select></label>
         <label class="source-field" data-source="IP_CAMERA"><span>URL</span><input id="streamUrl" type="text" placeholder="rtsp://user:pass@host/stream" /></label>
-        <label class="source-field" data-source="FILE"><span>File</span><select id="filePath"></select></label>
-        <label class="source-field" data-source="DIRECTORY"><span>Dir</span><select id="directoryPath"></select></label>
       </details>
 
       <details class="panel" id="cameraSettingsPanel">
@@ -311,7 +306,7 @@
         </div>
       </div>
       <div class="panel results-panel">
-        <h3>Processed Output <span class="muted" id="resultSummary"></span></h3>
+        <h3>Processed Output</h3>
         <div class="output-grid">
           <figure class="output-frame">
             <img id="imageOriginal" alt="Original" />
@@ -326,6 +321,6 @@
       </div>
     </section>
   </main>
-  <script type="module" src="/static/app.js?v=8"></script>
+  <script type="module" src="/static/app.js?v=10"></script>
 </body>
 </html>

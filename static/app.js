@@ -2,8 +2,6 @@ const $ = (id) => document.getElementById(id);
 
 const sourceType = $('sourceType');
 const cameraIndex = $('cameraIndex');
-const filePath = $('filePath');
-const directoryPath = $('directoryPath');
 const streamUrl = $('streamUrl');
 const maxFrames = $('maxFrames');
 const mode = $('mode');
@@ -30,8 +28,6 @@ const psfSigma = $('psfSigma');
 const psfRadius = $('psfRadius');
 const statusText = $('statusText');
 const statusDetail = $('statusDetail');
-const progressFill = $('progressFill');
-const resultSummary = $('resultSummary');
 const imageOriginal = $('imageOriginal');
 const imageCorrected = $('imageCorrected');
 const pipelineType = $('pipelineType');
@@ -40,7 +36,6 @@ const exposureVal = $('exposureVal');
 const aiStrength = $('aiStrength');
 const aiStrengthVal = $('aiStrengthVal');
 
-const stageOrder = ['CONFIGURING_CAMERA', 'CAPTURING', 'PRE_CORRECTING', 'ANALYZING_MOTION', 'ACCUMULATING', 'RESTORING', 'UPSCALING', 'FFT_FILTERING', 'AI_CORRECTING', 'EVALUATING', 'COMPLETED'];
 const singleFrameModes = ['BASELINE', 'SHADER_ONLY', 'NEURAL_ONLY'];
 const restorationModes = ['DEBLUR_UPSCALE', 'FFT_UPSCALE', 'FULL_RESTORE'];
 const shaderModes = ['SHADER_ONLY', 'TEMPORAL_SHADER'];
@@ -165,13 +160,6 @@ function capToNaturalSize(img) {
   else img.addEventListener('load', apply, { once: true });
 }
 
-function clearOutputs() {
-  imageOriginal?.removeAttribute('src');
-  imageCorrected?.removeAttribute('src');
-  setCorrectedPlaceholder();
-  renderStageProfile(null);
-}
-
 function updateSourceFields() {
   document.querySelectorAll('.source-field').forEach((n) => n.classList.toggle('active', n.dataset.source === sourceType.value));
 }
@@ -231,7 +219,7 @@ function _makePlaceholderSrc(label, w, h) {
 
 function setCorrectedPlaceholder() {
   if (!imageCorrected) return;
-  if (_processingStreamId || _batchRunId) return; // active — don't clobber live output
+  if (_processingStreamId) return; // active — don't clobber live output
   const w = imageOriginal?.naturalWidth || 640;
   const h = imageOriginal?.naturalHeight || 480;
   imageCorrected.src = _makePlaceholderSrc('No correction — press Start', w, h);
@@ -240,7 +228,7 @@ function setCorrectedPlaceholder() {
 
 function setOriginalPlaceholder() {
   if (!imageOriginal) return;
-  if (_processingStreamId || _batchRunId) return;
+  if (_processingStreamId) return;
   // Use last-known natural size if available, else default to 640x480.
   const w = imageOriginal.naturalWidth || 640;
   const h = imageOriginal.naturalHeight || 480;
@@ -725,8 +713,6 @@ function buildSourceConfig() {
   };
   if (sourceType.value === 'CAMERA') base.camera_index = Number(cameraIndex.value || 0);
   if (sourceType.value === 'IP_CAMERA') base.stream_url = _rawStreamUrl || streamUrl.value;
-  if (sourceType.value === 'FILE') base.file_path = selectedValue(filePath);
-  if (sourceType.value === 'DIRECTORY') base.directory_path = selectedValue(directoryPath);
   return base;
 }
 
@@ -962,8 +948,8 @@ function buildFlexibleConfig() {
 }
 
 // [SP_PO_01_01] Optional acceleration config. OFF → omit the key entirely so the
-// backend sees optimization=None (pre-C_PO bit-identical CPU path). Level 1 (UMat) is
-// wired into batch run_pipeline only — see PL_PO Phase 5b.
+// backend sees optimization=None (pre-C_PO bit-identical CPU path). Level 1 (UMat)
+// is dispatched in the stream processing loop — see PL_PO Phase 5b.
 function buildOptimizationConfig() {
   const gpuMode = $('gpuMode')?.value || 'OFF';
   if (gpuMode === 'OFF') return null;
@@ -1040,29 +1026,7 @@ function _computeHistogramFromImage(img) {
   return { brightness, saturation };
 }
 
-// Pick the most-processed stage available as "corrected". Stages are ordered
-// from latest to earliest so we surface the deepest available output.
-const CORRECTED_PRIORITY = ['ai_corrected', 'fft_filtered', 'upscaled', 'restored', 'accumulated', 'pre_corrected'];
-
-function renderResults(stageImages) {
-  const origUrl = stageImages.original;
-  if (origUrl && imageOriginal) {
-    imageOriginal.src = origUrl;
-    capToNaturalSize(imageOriginal);
-  }
-  const correctedKey = CORRECTED_PRIORITY.find((k) => stageImages[k]) || 'original';
-  const correctedUrl = stageImages[correctedKey];
-  if (correctedUrl && imageCorrected) {
-    imageCorrected.src = correctedUrl;
-    capToNaturalSize(imageCorrected);
-    imageCorrected.onload = () => {
-      const h = _computeHistogramFromImage(imageCorrected);
-      if (h) setCorrectedHistograms(h.brightness, h.saturation);
-    };
-  }
-}
-
-// [SP_PO_01_10/01_11] Render per-stage profiling (shared by live stream + batch result).
+// [SP_PO_01_10/01_11] Render per-stage profiling for the live stream.
 // rows: [{name, backend, ms, transfer_ms}]. Empty/falsy → hide the panel.
 function renderStageProfile(rows, totalLabel) {
   const el = $('stageProfile');
@@ -1077,12 +1041,6 @@ function renderStageProfile(rows, totalLabel) {
   el.style.display = '';
 }
 
-function updateProgress(stage) {
-  const i = stageOrder.indexOf(stage);
-  const pct = i === -1 ? 100 : ((i + 1) / stageOrder.length) * 100;
-  progressFill.style.width = `${Math.min(100, pct)}%`;
-}
-
 // --- Actions ---
 
 async function loadSources() {
@@ -1091,8 +1049,6 @@ async function loadSources() {
   cameraIndex.innerHTML = sources.cameras
     .map((c) => `<option value="${c.index}">${escapeHtml(c.label)}${c.available ? '' : ' (n/a)'}</option>`)
     .join('');
-  filePath.innerHTML = sources.files.map((f) => `<option value="${escapeHtml(f)}">${escapeHtml(f)}</option>`).join('');
-  directoryPath.innerHTML = sources.directories.map((d) => `<option value="${escapeHtml(d)}">${escapeHtml(d)}</option>`).join('');
 
   const modelOpts = ['<option value="">None</option>'].concat(models.models.map((m) => `<option value="${escapeHtml(m)}">${escapeHtml(m)}</option>`));
   upscaleModelPath.innerHTML = modelOpts.join('');
@@ -1106,25 +1062,8 @@ async function loadSources() {
   }
 }
 
-async function waitForResult(runId) {
-  const es = new EventSource(`/api/pipeline/status?run_id=${runId}`);
-  return new Promise((resolve, reject) => {
-    es.onmessage = (event) => {
-      const p = JSON.parse(event.data);
-      updateProgress(p.stage);
-      if (p.stage === 'FINAL') {
-        es.close();
-        if (p.payload.status === 'failed') reject(new Error(p.payload.error?.message || 'Run failed'));
-        else resolve(p.payload);
-      }
-    };
-    es.onerror = () => { es.close(); reject(new Error('SSE connection lost')); };
-  });
-}
-
 let _processingStreamId = null;
 let _fpsPollTimer = null;
-let _batchRunId = null;  // active batch pipeline run, null when idle
 
 function _setRunningUI(running) {
   const btn = $('runButton');
@@ -1144,73 +1083,30 @@ function isUiRunning() {
 }
 
 function isPipelineRunning() {
-  return _processingStreamId !== null || _batchRunId !== null;
+  return _processingStreamId !== null;
 }
 
 async function runPipeline() {
-  const isCamera = sourceType.value === 'CAMERA' || sourceType.value === 'IP_CAMERA';
-  if (isCamera) {
-    // Set uiRunning=true so the camera probe + subsequent histogram polling
-    // are unblocked. Revert if probe fails.
-    _setRunningUI(true);
-    if (sourceType.value === 'CAMERA') {
-      await loadCameraCapabilities();
-      if (_cameraAvailable !== true) {
-        setStatus('Camera unavailable', 'Connect a camera and press Start again');
-        _setRunningUI(false);
-        return;
-      }
-      loadNoiseProfileStatus();
-    }
-    return startProcessingStream();
-  }
-  // Batch mode for file/directory
-  clearOutputs();
-  progressFill.style.width = '0%';
-  setStatus('Running...', '');
-  const start = await fetchJson('/api/pipeline/run', { method: 'POST', body: JSON.stringify(buildPipelineConfig()) });
-  _batchRunId = start.run_id;
+  // Only camera / IP-camera sources remain — always a live stream.
+  // Set uiRunning=true so the camera probe + subsequent histogram polling
+  // are unblocked. Revert if probe fails.
   _setRunningUI(true);
-  try {
-    const result = await waitForResult(start.run_id);
-    renderResults(result.stage_images);
-    if (result.timing && result.timing.stages?.length) {
-      const rows = result.timing.stages.map((t) => ({ name: t.stage, backend: t.backend, ms: t.compute_ms, transfer_ms: t.transfer_ms }));
-      const tm = result.timing;
-      renderStageProfile(rows, `total ${tm.total_ms.toFixed(1)} ms · xfer ${tm.total_transfer_ms.toFixed(1)} ms · upload ${tm.upload_count} / readback ${tm.readback_count}`);
-    } else {
-      renderStageProfile(null);
+  if (sourceType.value === 'CAMERA') {
+    await loadCameraCapabilities();
+    if (_cameraAvailable !== true) {
+      setStatus('Camera unavailable', 'Connect a camera and press Start again');
+      _setRunningUI(false);
+      return;
     }
-    const upInfo = result.upscale ? `${result.upscale.method} ${result.upscale.scale_factor}x` : 'no upscale';
-    let summary = `${result.source} | ${result.frame_count}fr | ${upInfo}`;
-    if (result.pre_correction?.noise) {
-      const n = result.pre_correction.noise;
-      summary += ` | noise: ${n.defects_corrected}/${n.defects_found} px (${n.processing_time_sec.toFixed(3)}s)`;
-    }
-    resultSummary.textContent = summary;
-    setStatus('Done', upInfo);
-  } finally {
-    _batchRunId = null;
-    _setRunningUI(false);
-    // After batch run finishes, if no corrected output is shown, fall back to placeholder.
-    if (!imageCorrected?.src || imageCorrected.src === window.location.href) {
-      setCorrectedPlaceholder();
-    }
+    loadNoiseProfileStatus();
   }
+  return startProcessingStream();
 }
 
-// User-initiated stop: cancels any active stream and any in-flight batch run.
+// User-initiated stop: stops the active live stream.
 async function stopPipeline() {
   if (_processingStreamId) {
     await stopProcessingStream();
-  }
-  if (_batchRunId) {
-    try {
-      await fetchJson(`/api/pipeline/cancel?run_id=${_batchRunId}`, { method: 'POST' });
-      setStatus('Cancelling...', _batchRunId);
-    } catch (e) {
-      setStatus('Cancel failed', e.message);
-    }
   }
   _setRunningUI(false);
 }

@@ -10,7 +10,6 @@ import re
 import threading
 import time
 import uuid
-from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
@@ -24,17 +23,14 @@ from pydantic import BaseModel, Field
 
 from .camera_service import CameraPool
 from .capture import capture_frames
-from .config import save_json
 from .exceptions import WebcamUpscaleError
-from .models import FrameSourceConfig, FrameSourceType, PipelineConfig, PipelineMode, PrimaryMetric, SHADER_UPSCALE_METHODS, ShaderRuntimeType, UpscaleMethod
-from .pipeline import compare_modes, run_pipeline
+from .models import FrameSourceConfig, FrameSourceType, PipelineConfig, PipelineMode, SHADER_UPSCALE_METHODS, ShaderRuntimeType, UpscaleMethod
 from .shader_runtime import describe_shader_backend, list_external_shader_runtimes
 from .streaming import StreamManager
-from .utils import describe_source, ensure_dir, json_default, redact_stream_url, save_image, to_uint8
+from .utils import describe_source, ensure_dir, json_default, save_image, to_uint8
 
 _logger = logging.getLogger(__name__)
 _SAFE_PATH_SEGMENT = re.compile(r"^[a-zA-Z0-9_-]+$")
-_MAX_RUNS = 200
 _MAX_LOG_ENTRIES = 500
 
 
@@ -55,22 +51,6 @@ class _RingLogHandler(logging.Handler):
 def _validate_path_segment(value: str, label: str) -> None:
     if not _SAFE_PATH_SEGMENT.match(value):
         raise HTTPException(status_code=400, detail=f"Invalid {label}: {value!r}")
-
-
-@dataclass
-class RunRecord:
-    kind: str
-    status: str = "queued"
-    events: list[dict[str, Any]] = field(default_factory=list)
-    result: dict[str, Any] | None = None
-    error: dict[str, Any] | None = None
-    output_dir: str | None = None
-    cancel_requested: bool = False
-
-
-class CompareRequest(BaseModel):
-    modes: list[PipelineConfig] = Field(min_length=2)
-    primary_metric: PrimaryMetric = PrimaryMetric.PSNR
 
 
 class CameraConfigureRequest(BaseModel):
@@ -130,17 +110,6 @@ def _project_root_from_api() -> Path:
     return Path(__file__).resolve().parents[2]
 
 
-def _append_event(record: RunRecord, stage: str, message: str, **payload: Any) -> None:
-    record.events.append(
-        {
-            "stage": stage,
-            "message": message,
-            "timestamp": time.time(),
-            **payload,
-        }
-    )
-
-
 def _discover_sources(project_root: Path) -> dict[str, Any]:
     data_root = project_root / "test" / "data"
     files: list[str] = []
@@ -188,99 +157,6 @@ def _model_files(models_root: Path) -> list[str]:
     return [str(path) for path in sorted(models_root.rglob("*")) if path.is_file()]
 
 
-def _pipeline_result_payload(run_id: str, result: Any) -> dict[str, Any]:
-    payload: dict[str, Any] = {
-        "status": "completed",
-        "run_id": run_id,
-        "source": result.source_description,
-        "frame_count": result.frame_count,
-        "metrics": result.metrics.model_dump(mode="json"),
-        "upscale": None
-        if result.upscale_result is None
-        else {
-            "method": result.upscale_result.method.value,
-            "scale_factor": result.upscale_result.scale_factor,
-            "processing_time_sec": result.upscale_result.processing_time_sec,
-        },
-        "accumulation": None
-        if result.accumulation_result is None
-        else {
-            "frame_count": result.accumulation_result.frame_count,
-            "strategy": result.accumulation_result.strategy.value,
-            "offsets": result.accumulation_result.offsets,
-        },
-        "restoration": None
-        if result.restoration_result is None
-        else {
-            "deblur_method": result.restoration_result.deblur_method.value,
-            "fft_method": result.restoration_result.fft_method.value,
-            "processing_time_sec": result.restoration_result.processing_time_sec,
-            "focus_before": result.restoration_result.focus_before.model_dump(mode="json"),
-            "focus_after": result.restoration_result.focus_after.model_dump(mode="json"),
-        },
-        "pre_correction": None
-        if not hasattr(result, "pre_correction_result") or result.pre_correction_result is None
-        else {
-            "applied_gamma": result.pre_correction_result.applied_gamma,
-            "white_balance_gains": result.pre_correction_result.white_balance_gains,
-            "processing_time_sec": result.pre_correction_result.processing_time_sec,
-            "noise": None
-            if result.pre_correction_result.noise_result is None
-            else {
-                "defects_found": result.pre_correction_result.noise_result.defects_found,
-                "defects_corrected": result.pre_correction_result.noise_result.defects_corrected,
-                "per_channel": result.pre_correction_result.noise_result.per_channel_defects,
-                "dark_frame_applied": result.pre_correction_result.noise_result.dark_frame_applied,
-                "flat_field_applied": result.pre_correction_result.noise_result.flat_field_applied,
-                "banding_corrected": result.pre_correction_result.noise_result.banding_corrected,
-                "processing_time_sec": result.pre_correction_result.noise_result.processing_time_sec,
-            },
-        },
-        "fft_filter": None
-        if not hasattr(result, "fft_result") or result.fft_result is None
-        else {
-            "method": result.fft_result.method.value,
-            "processing_time_sec": result.fft_result.processing_time_sec,
-        },
-        "ai_correction": None
-        if not hasattr(result, "ai_result") or result.ai_result is None
-        else {
-            "model_type": result.ai_result.model_type.value,
-            "strength": result.ai_result.strength,
-            "processing_time_sec": result.ai_result.processing_time_sec,
-        },
-        "stage_images": {stage: f"/api/results/{run_id}/image/{stage}" for stage in result.stage_image_paths},
-        # [SP_PO_01_11] Per-stage timing report (None unless any accelerated stage ran).
-        "timing": None
-        if getattr(result, "timing", None) is None
-        else {
-            "total_ms": result.timing.total_ms,
-            "total_transfer_ms": result.timing.total_transfer_ms,
-            "upload_count": result.timing.upload_count,
-            "readback_count": result.timing.readback_count,
-            "stages": [
-                {
-                    "stage": t.stage.value,
-                    "backend": t.backend.value,
-                    "grain": t.grain.value,
-                    "compute_ms": t.compute_ms,
-                    "transfer_ms": t.transfer_ms,
-                    "total_ms": t.total_ms,
-                }
-                for t in result.timing.stages
-            ],
-        },
-    }
-    return payload
-
-
-def _compare_result_payload(run_id: str, report: Any) -> dict[str, Any]:
-    report_payload = report.model_dump(mode="json")
-    for entry in report_payload["entries"]:
-        entry["image_url"] = f"/api/results/{run_id}/compare/{entry['mode']}"
-    return {"status": "completed", "run_id": run_id, "report": report_payload}
-
-
 def create_app(project_root: Path | None = None, output_root: Path | None = None) -> FastAPI:
     project_root = project_root or _project_root_from_api()
     static_root = project_root / "static"
@@ -307,16 +183,9 @@ def create_app(project_root: Path | None = None, output_root: Path | None = None
         allow_headers=["*"],
     )
     app.mount("/static", StaticFiles(directory=str(static_root)), name="static")
-    app.state.runs: collections.OrderedDict[str, RunRecord] = collections.OrderedDict()
     app.state.output_root = output_root
     app.state.project_root = project_root
     app.state.models_root = models_root
-
-    def _register_run(run_id: str, record: RunRecord) -> None:
-        runs = app.state.runs
-        runs[run_id] = record
-        while len(runs) > _MAX_RUNS:
-            runs.popitem(last=False)
 
     @app.exception_handler(WebcamUpscaleError)
     async def handle_pipeline_error(_: Any, exc: WebcamUpscaleError) -> JSONResponse:
@@ -746,133 +615,17 @@ def create_app(project_root: Path | None = None, output_root: Path | None = None
             raise HTTPException(status_code=404, detail=f"Preview not found: {preview_id}")
         return FileResponse(preview_path)
 
-    def _execute_pipeline(run_id: str, config: PipelineConfig) -> None:
-        record = app.state.runs[run_id]
-        record.status = "running"
-        record.output_dir = str(ensure_dir(output_root / run_id))
-        _logger.info("Pipeline %s started: mode=%s source=%s", run_id, config.mode.value if config.mode else "flexible", describe_source(config.source))
-
-        pre_frames = None
-        if config.source.type == FrameSourceType.CAMERA:
-            pre_frames = _capture_via_service(config.source)
-
-        def callback(event: dict[str, Any]) -> None:
-            # Honor cancellation flag at every stage boundary; raises so the
-            # outer try/except marks the record as cancelled.
-            if record.cancel_requested:
-                raise WebcamUpscaleError("RUN_CANCELLED", f"Pipeline run {run_id} cancelled by client")
-            source = event.get("source")
-            if isinstance(source, str):
-                event = dict(event)
-                event["source"] = redact_stream_url(source)
-            stage = event.get("stage", "UPDATE")
-            message = event.get("message", "")
-            _logger.debug("Pipeline %s [%s] %s", run_id, stage, message)
-            _append_event(record, stage, message, **{k: v for k, v in event.items() if k not in {"stage", "message"}})
-
-        try:
-            result = run_pipeline(config, output_dir=record.output_dir, progress_callback=callback, pre_captured_frames=pre_frames)
-            payload = _pipeline_result_payload(run_id, result)
-            save_json(Path(record.output_dir) / "api_result.json", payload)
-            record.result = payload
-            record.status = "completed"
-            _logger.info("Pipeline %s completed: mode=%s", run_id, config.mode.value if config.mode else "flexible")
-            _append_event(record, "COMPLETED", "Pipeline run completed", result=payload)
-        except WebcamUpscaleError as exc:
-            if exc.code == "RUN_CANCELLED":
-                record.status = "cancelled"
-                record.error = exc.to_dict()
-                _logger.info("Pipeline %s cancelled", run_id)
-                _append_event(record, "CANCELLED", str(exc), error=exc.to_dict())
-            else:
-                error = exc.to_dict()
-                record.error = error
-                record.status = "failed"
-                _logger.error("Pipeline %s failed: %s — %s", run_id, error["code"], error["message"])
-                _append_event(record, "FAILED", error["message"], error=error)
-        except Exception as exc:  # noqa: BLE001
-            error = {"code": "INTERNAL_ERROR", "message": str(exc), "details": {}}
-            record.error = error
-            record.status = "failed"
-            _logger.error("Pipeline %s failed: %s — %s", run_id, error["code"], error["message"], exc_info=True)
-            _append_event(record, "FAILED", error["message"], error=error)
-
-    def _execute_compare(run_id: str, request: CompareRequest) -> None:
-        record = app.state.runs[run_id]
-        record.status = "running"
-        record.output_dir = str(ensure_dir(output_root / run_id))
-        _logger.info("Compare %s started: %d modes, metric=%s", run_id, len(request.modes), request.primary_metric.value)
-
-        def callback(event: dict[str, Any]) -> None:
-            stage = event.get("stage", "UPDATE")
-            message = event.get("message", "")
-            _logger.debug("Compare %s [%s] %s", run_id, stage, message)
-            _append_event(record, stage, message, **{k: v for k, v in event.items() if k not in {"stage", "message"}})
-
-        try:
-            report = compare_modes(request.modes, record.output_dir, request.primary_metric, progress_callback=callback)
-            payload = _compare_result_payload(run_id, report)
-            save_json(Path(record.output_dir) / "api_compare_result.json", payload)
-            record.result = payload
-            record.status = "completed"
-            _logger.info("Compare %s completed: best=%s", run_id, report.best_mode.value)
-            _append_event(record, "COMPLETED", "Comparison run completed", result=payload)
-        except Exception as exc:  # noqa: BLE001
-            error = exc.to_dict() if isinstance(exc, WebcamUpscaleError) else {"code": "INTERNAL_ERROR", "message": str(exc), "details": {}}
-            record.error = error
-            record.status = "failed"
-            _logger.error("Compare %s failed: %s — %s", run_id, error["code"], error["message"], exc_info=not isinstance(exc, WebcamUpscaleError))
-            _append_event(record, "FAILED", error["message"], error=error)
-
-    @app.post("/api/pipeline/run")
-    async def run_pipeline_endpoint(config: PipelineConfig) -> dict[str, Any]:
-        run_id = uuid.uuid4().hex
-        _register_run(run_id, RunRecord(kind="pipeline"))
-        thread = threading.Thread(target=_execute_pipeline, args=(run_id, config), daemon=True)
-        thread.start()
-        return {"run_id": run_id, "status": "started"}
-
-    @app.post("/api/pipeline/compare")
-    async def compare_endpoint(request: CompareRequest) -> dict[str, Any]:
-        run_id = uuid.uuid4().hex
-        _register_run(run_id, RunRecord(kind="compare"))
-        thread = threading.Thread(target=_execute_compare, args=(run_id, request), daemon=True)
-        thread.start()
-        return {"run_id": run_id, "status": "started"}
-
     @app.post("/api/pipeline/cancel")
     async def cancel_pipeline_endpoint(run_id: str | None = None) -> dict[str, Any]:
-        """Cancel an in-flight pipeline run.
+        """Stop the active live stream — the UI's "Stop" button calls this.
 
-        Without `run_id`, cancels every currently-running pipeline/compare record
-        and stops the active stream (if any). With `run_id`, cancels that
-        specific record. Returns the list of run IDs that were marked
-        cancelled and a flag indicating whether the active stream was stopped.
-
-        Note: setting `cancel_requested` flags the record; the actual mid-run
-        abort only takes effect at the next stage boundary in `_execute_pipeline`.
-        For live streams the cancellation is immediate via stream_manager.stop().
+        Batch processing has been removed, so there are no run records to
+        cancel; `cancelled_run_ids` is always empty. The active stream (if
+        any) is stopped via `stream_manager.stop`, offloaded to an executor
+        because it joins the capture+processing threads (up to ~10 s) and
+        must not block the event loop.
         """
-        cancelled: list[str] = []
         stream_stopped = False
-        runs = app.state.runs
-
-        targets = (
-            [run_id] if run_id else [rid for rid, rec in runs.items() if rec.status == "running"]
-        )
-        for rid in targets:
-            rec = runs.get(rid)
-            if rec is None:
-                if run_id is not None:
-                    raise HTTPException(status_code=404, detail=f"Unknown run_id: {rid}")
-                continue
-            if rec.status == "running":
-                rec.cancel_requested = True
-                cancelled.append(rid)
-
-        # Also stop the active stream — UI's "Stop" expects everything to halt.
-        # Offload to executor: stream_manager.stop joins capture+processing
-        # threads with up to ~10 s timeout and must not block the event loop.
         active_stream_id = stream_manager.active_stream_id
         if active_stream_id is not None:
             loop = asyncio.get_running_loop()
@@ -883,63 +636,9 @@ def create_app(project_root: Path | None = None, output_root: Path | None = None
                 pass
 
         return {
-            "cancelled_run_ids": cancelled,
+            "cancelled_run_ids": [],
             "stream_stopped": stream_stopped,
         }
-
-    @app.get("/api/pipeline/status")
-    async def pipeline_status(run_id: str) -> StreamingResponse:
-        if run_id not in app.state.runs:
-            raise HTTPException(status_code=404, detail=f"Unknown run_id: {run_id}")
-
-        async def event_stream() -> Any:
-            last_index = 0
-            while True:
-                record = app.state.runs[run_id]
-                while last_index < len(record.events):
-                    event = record.events[last_index]
-                    last_index += 1
-                    yield f"data: {json.dumps(event, default=json_default)}\n\n"
-                if record.status in {"completed", "failed", "cancelled"}:
-                    final_payload = record.result or {"status": record.status, "error": record.error}
-                    yield f"data: {json.dumps({'stage': 'FINAL', 'payload': final_payload}, default=json_default)}\n\n"
-                    break
-                await asyncio.sleep(0.2)
-
-        return StreamingResponse(event_stream(), media_type="text/event-stream")
-
-    @app.get("/api/results/{run_id}")
-    async def get_result(run_id: str) -> dict[str, Any]:
-        record = app.state.runs.get(run_id)
-        if record is None:
-            raise HTTPException(status_code=404, detail=f"Unknown run_id: {run_id}")
-        if record.status == "failed":
-            return {"status": "failed", "run_id": run_id, "error": record.error}
-        if record.result is not None:
-            return record.result
-        return {"status": record.status, "run_id": run_id, "events": len(record.events)}
-
-    @app.get("/api/results/{run_id}/image/{stage}")
-    async def get_stage_image(run_id: str, stage: str) -> FileResponse:
-        _validate_path_segment(stage, "stage")
-        record = app.state.runs.get(run_id)
-        if record is None or record.output_dir is None:
-            raise HTTPException(status_code=404, detail=f"Unknown run_id: {run_id}")
-        path = Path(record.output_dir) / f"{stage}.png"
-        if not path.exists():
-            raise HTTPException(status_code=404, detail=f"Stage image not found: {stage}")
-        return FileResponse(path)
-
-    @app.get("/api/results/{run_id}/compare/{mode}")
-    async def get_compare_image(run_id: str, mode: str) -> FileResponse:
-        _validate_path_segment(mode, "mode")
-        record = app.state.runs.get(run_id)
-        if record is None or record.output_dir is None:
-            raise HTTPException(status_code=404, detail=f"Unknown run_id: {run_id}")
-        path = Path(record.output_dir) / mode.lower() / "upscaled.png"
-        if not path.exists():
-            raise HTTPException(status_code=404, detail=f"Comparison image not found for mode: {mode}")
-        return FileResponse(path)
 
     @app.get("/api/logs")
     async def get_logs(limit: int = 100, level: str = "DEBUG") -> dict[str, Any]:

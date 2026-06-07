@@ -247,14 +247,6 @@ SHADER_PIPELINE_MODES = frozenset(
 )
 
 
-class PrimaryMetric(str, Enum):
-    PSNR = "PSNR"
-    SSIM = "SSIM"
-    LPIPS = "LPIPS"
-    BRISQUE = "BRISQUE"
-    NIQE = "NIQE"
-
-
 class PowerLineFrequency(str, Enum):
     DISABLED = "DISABLED"
     HZ_50 = "50HZ"
@@ -597,20 +589,6 @@ class RestorationResult(ModelBase):
         return self
 
 
-class QualityMetrics(ModelBase):
-    psnr: float | None = None
-    ssim: float | None = None
-    lpips: float | None = None
-    brisque: float | None = None
-    niqe: float | None = None
-
-    @model_validator(mode="after")
-    def validate_quality_metrics(self) -> "QualityMetrics":
-        if all(value is None for value in (self.psnr, self.ssim, self.lpips, self.brisque, self.niqe)):
-            raise ValueError("at least one metric must be provided")
-        return self
-
-
 class FrameSourceConfig(ModelBase):
     type: FrameSourceType
     camera_index: int = 0
@@ -792,39 +770,6 @@ class SceneAnalysis(ModelBase):
         return self
 
 
-class ComparisonEntry(ModelBase):
-    mode: PipelineMode
-    metrics: QualityMetrics
-    processing_time_sec: float
-    output_image_path: str
-
-    @model_validator(mode="after")
-    def validate_comparison_entry(self) -> "ComparisonEntry":
-        if self.processing_time_sec < 0:
-            raise ValueError("processing_time_sec must be >= 0")
-        if not self.output_image_path:
-            raise ValueError("output_image_path must be non-empty")
-        return self
-
-
-class ComparisonReport(ModelBase):
-    entries: list[ComparisonEntry]
-    input_description: str
-    primary_metric: PrimaryMetric = PrimaryMetric.PSNR
-    best_mode: PipelineMode
-
-    @model_validator(mode="after")
-    def validate_comparison_report(self) -> "ComparisonReport":
-        if len(self.entries) < 2:
-            raise ValueError("comparison report requires at least two entries")
-        if not self.input_description:
-            raise ValueError("input_description must be non-empty")
-        modes = [entry.mode for entry in self.entries]
-        if len(set(modes)) != len(modes):
-            raise ValueError("comparison report modes must be unique")
-        if self.best_mode not in modes:
-            raise ValueError("best_mode must be present in report entries")
-        return self
 
 
 # [SP_WUS_01_21] PreCorrectionConfig — software pre-correction stage [2]

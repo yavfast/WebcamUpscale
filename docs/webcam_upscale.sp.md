@@ -3,7 +3,7 @@
 > **Code:** SP_WUS
 > **Status:** draft
 > **Created:** 2026-05-20
-> **Updated:** 2026-05-27 (v2.1 — StreamConfig: ema_adaptive_threshold field [SP_TAC_01_04])
+> **Updated:** 2026-06-07 (v2.3 — Batch mode removed; StartStream is the sole processing contract)
 >
 > **Concept:** [C_WUS](./webcam_upscale.concept.md)
 > **Depends on specs:** none
@@ -968,3 +968,4 @@ State diagram (video stream mode):
 | 2026-05-22 | v2.0 — Stage-specific data structures and contracts extracted to separate spec documents (SP_CAM, SP_PCR, SP_MOT, SP_TAC, SP_DBL, SP_SUP, SP_FFT, SP_AIC). Original sections replaced with references. Shared types (Frame, PipelineConfig, QualityMetrics, etc.) and orchestration contracts (RunPipeline, CompareModes, Stream) remain inline |
 | 2026-05-27 | v2.1 — StreamConfig [SP_WUS_01_28]: added `ema_adaptive_threshold` field (AdaptiveEmaThresholdConfig, default off) embedding the per-pixel adaptive EMA threshold defined in [SP_TAC_01_04](./temporal_accumulation.sp.md#SP_TAC_01_04). Additive, backward-compatible. Also corrected stale `ema_alpha` default 0.1→0.3 to match code (`models.py`) and C_TAC §3.3 |
 | 2026-06-01 | v2.2 — Documented ProcessingLoop per-frame stages in StartStream (SP_WUS_02_16): the stream applies [2]→[4]→[5] DeBlur→[6]→[7] with the same gating as batch RunPipeline. Closes the spec gap that had let the stream loop silently skip [5] DeBlur (code-spec drift, now fixed in `streaming.py`) |
+| 2026-06-07 | v2.3 — **Batch mode removed** (early proof-of-concept). The `RunPipeline` contract (SP_WUS_02_*) and `ComparisonReport`/`PrimaryMetric` data structures no longer have an implementation: `pipeline.py`, `metrics.py`, `accumulate_frames`, and `/api/pipeline/run|compare|status` were deleted. `StartStream` (SP_WUS_02_16) is the sole processing contract. `PipelineConfig`, `PipelineMode`, `PipelineStageFlags`, `StreamConfig`, `AccumulationConfig`, `SubpixelFusion` retained (stream uses them). Residual RunPipeline/comparison contract sections are historical — kept for traceability; see [C_WUS v2.1](./webcam_upscale.concept.md) |

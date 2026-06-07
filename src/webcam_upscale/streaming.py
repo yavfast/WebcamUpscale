@@ -779,8 +779,8 @@ class _StreamContext:
                     current = accumulator.update(current)
                     self._record_stage_timing("accumulation", (time.perf_counter() - _t0) * 1000.0, "CPU")
 
-                # [5] DeBlur — mirror of pipeline.run_pipeline batch stage so the
-                # stream honours the UI deblur toggle (was silently skipped).
+                # [5] DeBlur — applied per-frame so the stream honours the UI
+                # deblur toggle (was silently skipped before SP_WUS v2.2).
                 if (stages.deblur and config.restoration is not None
                         and config.restoration.enabled):
                     _t0 = time.perf_counter()

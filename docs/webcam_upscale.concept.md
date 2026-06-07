@@ -3,7 +3,7 @@
 > **Code:** C_WUS
 > **Status:** draft
 > **Created:** 2026-05-20
-> **Updated:** 2026-05-22 (v2.0 — stage descriptions extracted to separate concept documents)
+> **Updated:** 2026-06-07 (v2.1 — Batch mode removed; sole mode = Video stream)
 > **Author:** Claude (concept phase)
 > **Owner:** yavfast
 > **Complexity:** high
@@ -42,14 +42,19 @@
 що використовують статичність сцени, та побудувати піпелайн обробки відео потоку,
 який демонструє найкращу комбінацію методів.
 
-**Два режими роботи:**
-- **Batch** — обробка набору кадрів (фото/директорія) для дослідження та порівняння
+**Режим роботи: один — Video stream:**
 - **Video stream** — безперервна обробка відео потоку з камери в реальному часі
-  з відображенням покращеного результату
+  з відображенням покращеного результату (rolling accumulation).
 
-Обидва режими використовують ті самі етапи обробки. Різниця — в оркестрації:
-batch обробляє фіксований набір, stream обробляє безперервний потік з
-адаптацією до поточних умов.
+> **Зміна (2026-06-07):** ранній **Batch** режим (обробка фіксованого набору
+> кадрів фото/директорії для дослідження та порівняння метрик) був proof-of-concept
+> на початку проєкту і **видалений**. Лишився єдиний шлях — обробка живого потоку.
+> Спільні етапи [1]–[8], `PipelineConfig`, `PipelineMode`/`PipelineStageFlags`
+> збережені (їх використовує stream). Прибрано: `run_pipeline`/`compare_modes`
+> (orchestrator), `QualityEvaluator` (метрики порівняння), `accumulate_frames`
+> (batch-акумуляція; subpixel-fusion helpers лишились для `ROLLING_SUBPIXEL`),
+> `/api/pipeline/run|compare|status`, batch UI. Нижче можуть лишатись історичні
+> згадки batch — вони стосуються видаленого режиму.
 
 ### 1.2. Design Constraints  {#C_WUS_01_02}
 
@@ -71,8 +76,7 @@ batch обробляє фіксований набір, stream обробляє 
 - Обробка відео потоку з камери з підвищенням якості зображення
 - Модульний піпелайн з опціональними етапами: camera config → pre-correction → accumulation → deblur → upscale → FFT filters → AI correction
 - Адаптивне налаштування камери та software pre-correction під поточні умови
-- Batch режим для дослідження та порівняння методів
-- Video stream режим для обробки в реальному часі
+- Video stream режим для обробки в реальному часі (єдиний режим; batch видалено 2026-06-07)
 - Порівняння portable shader upscalers та vendor-specific video enhancement backends як допоміжних spatial paths
 - Кількісна та візуальна оцінка результатів
 
@@ -366,3 +370,4 @@ Camera ──[frame]──▶ Display (raw passthrough)
 | 2026-05-20 | v1.8 — Subpixel fusion variants: 5 strategies (Mean, Median, Geometric, Max-of-min, IBP) for HR grid fusion. Lanczos4 interpolation, pre-clip per frame, BORDER_REPLICATE |
 | 2026-05-21 | v1.9 — Video stream mode: two execution modes (batch + video stream). Adaptive Camera Configuration: auto-adjust exposure/gain/contrast per lighting conditions. Software Pre-Correction stage [2]: gamma, white balance, levels, exposure compensation. AI Correction stage [8]: neural post-processing (GFPGAN, NAFNet, etc.). FFT Filters [7] separated as post-upscale stage. All 8 pipeline stages optional and independently configurable. UI layout mirrors pipeline stage order. Pipeline modes table replaced with flexible preset system |
 | 2026-05-22 | v2.0 — Detailed stage descriptions [1]-[8] extracted into separate concept documents (C_CAM, C_PCR, C_MOT, C_TAC, C_DBL, C_SUP, C_FFT, C_AIC). Original sections replaced with reference table. Metrics (3.1.6) and Video Stream Mode (3.1.8) remain inline |
+| 2026-06-07 | v2.1 — **Batch mode removed** (was an early proof-of-concept). Sole mode now = Video stream. Code: deleted `pipeline.py` (`run_pipeline`/`compare_modes`), `metrics.py` (`QualityEvaluator`), `accumulate_frames`, `ComparisonReport`/`PrimaryMetric`, `/api/pipeline/run|compare|status`, batch UI + tests. Retained shared: `PipelineConfig`, `PipelineMode`/`PipelineStageFlags`/`resolve_mode_to_stages`, all stage modules, subpixel-fusion helpers (`_fuse_on_hr_grid`). Mode statement (§1.1) + Scope updated; residual inline "batch"/"Compare modes"/metrics mentions are historical (kept for traceability) |

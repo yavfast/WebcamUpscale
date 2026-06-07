@@ -11,6 +11,7 @@ only lists what is active and what has recently completed.
 | [task_C_SND](tasks/task_C_SND.md) — Sensor Noise Detection & Removal | implement | in-progress ⏸ | claude-session, claude-fix-noise | 2026-05-23 |
 | [task_C_PO](tasks/task_C_PO.md) — Pipeline Processing Optimization | verify | in-progress | claude-session | 2026-06-03 |
 | [task_C_TAC](tasks/task_C_TAC.md) — EMA strategy doc + adaptive-threshold gate | verify | in-progress | claude-session | 2026-05-30 |
+| [task_20260607_batch-removal](tasks/task_20260607_batch-removal.md) — Batch mode removal (sole mode = stream) | review | review-pending | claude-session | 2026-06-07 |
 
 > ⏸ **C_SND** is paused: all subtasks done + committed (bc8f734), but `PL_SND`
 > plan is still `in-progress` (remaining phases incl. calibration UI wiring).

@@ -4,13 +4,11 @@ This file provides guidance to Claude Code (claude.ai/code) when working with co
 
 ## Project Overview
 
-Research prototype for static-scene super-resolution from webcams, IP cameras, video files, and frame directories. Exploits temporal redundancy of static scenes: multiple frames carry the same scene information but with different noise patterns and subpixel offsets, enabling denoising, detail reconstruction, and quality beyond single-frame processing. Python 3.11+, FastAPI backend with a browser UI.
+Research prototype for static-scene super-resolution from live webcams and IP cameras. Exploits temporal redundancy of static scenes: multiple frames carry the same scene information but with different noise patterns and subpixel offsets, enabling denoising, detail reconstruction, and quality beyond single-frame processing. Python 3.11+, FastAPI backend with a browser UI.
 
 **This is a research project — no backward compatibility constraints. Breaking changes are fine.**
 
-Two execution modes:
-- **Batch** — process a fixed set of frames for research and comparison
-- **Video stream** — continuous real-time processing from a live camera with rolling accumulation
+**Single execution mode: video stream** — continuous real-time processing from a live camera with rolling accumulation. (A batch mode — processing a fixed set of frames for offline comparison — existed early as a proof-of-concept and was removed 2026-06-07; only the live stream path remains.)
 
 ## Commands
 
@@ -19,7 +17,7 @@ pip install -e .[dev]           # Install with dev dependencies
 pip install -e .[dev,shader]    # Also install GPU shader runtimes (moderngl, wgpu)
 uvicorn webcam_upscale.api:app --reload  # Dev server at http://127.0.0.1:8000/
 pytest                          # Run all tests
-pytest tests/test_pipeline.py   # Single test file
+pytest tests/test_adaptive_ema.py  # Single test file
 pytest -k test_name             # Single test by name
 ```
 
@@ -47,13 +45,13 @@ The `docs/` directory follows concept → spec → plan convention (see `docs/_i
 
 ### 8-Stage Processing Pipeline
 
-`pipeline.py:run_pipeline` orchestrates an 8-stage pipeline. Every stage is optional and independently enabled. Stages are controlled via two XOR mechanisms in `PipelineConfig`:
-- **Legacy mode** — `PipelineMode` enum (11 predefined combinations like BASELINE, HYBRID, FULL_RESTORE)
+`streaming.py:StreamManager` runs the 8-stage pipeline per frame on the live stream. Every stage is optional and independently enabled. Stages are controlled via two XOR mechanisms in `PipelineConfig` (the shared config object the stream is started with):
+- **Legacy mode** — `PipelineMode` enum (11 predefined combinations like BASELINE, HYBRID, FULL_RESTORE) → `resolve_mode_to_stages`
 - **Flexible stages** — `PipelineStageFlags` (8 booleans, one per stage — recommended)
 
 ```
-Camera/File → [1]CameraConfig → [2]PreCorrection → [3]MotionAnalysis → [4]Accumulation
-           → [5]DeBlur → [6]Upscale → [7]FFTFilter → [8]AICorrection → QualityEvaluator
+Camera → [1]CameraConfig → [2]PreCorrection → [3]MotionAnalysis → [4]Accumulation (rolling)
+       → [5]DeBlur → [6]Upscale → [7]FFTFilter → [8]AICorrection → display
 ```
 
 | Stage | Module | Key algorithms |
@@ -61,7 +59,7 @@ Camera/File → [1]CameraConfig → [2]PreCorrection → [3]MotionAnalysis → [
 | [1] Camera Config | `capture.py` | V4L2 adaptive: histogram-based coupled pairs (brightness+contrast, saturation+gamma) |
 | [2] Pre-Correction | `pre_correction.py`, `noise_detection.py` | Sensor defect removal: MAD-relative adaptive hot/dead detection (vectorized via cv2.medianBlur on |x − local_median|), dark frame subtraction, flat-field normalization, row/column banding correction (~12 ms); plus gamma correction, white balance, auto-levels, exposure compensation |
 | [3] Motion Analysis | `motion.py` | Tri-state classification: STATIC / SHIFTED (phase correlation + overlap ROI) / LOCAL_MOTION (static pixel mask) |
-| [4] Accumulation | `accumulation.py` | Mean, median, weighted, subpixel fusion (5 strategies: Mean/Median/Geometric/MaxOfMin/IBP) |
+| [4] Accumulation | `streaming.py` `RollingAccumulator` | Rolling strategies: EMA, rolling mean, rolling weighted, rolling subpixel (2× SR). Subpixel fusion helpers (`_fuse_on_hr_grid`: Mean/Median/Geometric/MaxOfMin/IBP) live in `accumulation.py` |
 | [5] DeBlur | `restoration.py` | Wiener, Richardson-Lucy, blind deconvolution, neural stubs; PSF estimation (FFT/Gaussian/Disk/Blind) |
 | [6] Upscale | `upscale.py` | Bicubic, shader-compat (FSR/FSRCNNX/VSR), neural stubs (Real-ESRGAN/SwinIR/HAT), MFSR |
 | [7] FFT Filter | `fft_filter.py` | Post-upscale: high-boost, homomorphic, bandpass |
@@ -71,13 +69,13 @@ Minimum pipeline: capture → display (all stages disabled = raw passthrough).
 
 ### API Layer
 
-`api.py:create_app` — FastAPI factory. Pipeline runs and comparisons execute in background threads (not async), with SSE-based progress streaming via `/api/pipeline/status`.
+`api.py:create_app` — FastAPI factory. Stream processing runs in background capture/processing threads (not async).
 
 **API handlers must never block** — they only read cached state or start/stop background tasks.
 
 Key endpoint groups:
-- `/api/pipeline/run`, `/api/pipeline/compare`, `/api/pipeline/status` — batch processing
-- `/api/stream/start`, `/api/stream/stop`, `/api/stream/update`, `/api/stream/frame`, `/api/stream/mjpeg` — video stream mode
+- `/api/stream/start`, `/api/stream/stop`, `/api/stream/update`, `/api/stream/frame`, `/api/stream/mjpeg`, `/api/stream/stats` — video stream mode (the sole processing mode)
+- `/api/pipeline/cancel` — stops the active stream (retained as the UI "Stop" hook; batch run/compare/status endpoints were removed with batch mode)
 - `/api/camera/frame`, `/api/camera/mjpeg`, `/api/camera/capabilities`, `/api/camera/configure`, `/api/camera/auto-tune` — camera management
 - `/api/noise/identify`, `/api/noise/calibrate/*`, `/api/noise/profiles/*` — sensor noise calibration & profiles
 - `/api/ui/state` — GET full UI form state, PATCH partial update. Server is the single source of truth; state persisted to `.ui_state.json` in project root (gitignored). UI bootstraps from server, sends PATCH on field change (debounced 250 ms), polls every 3 s for external edits.
@@ -123,5 +121,5 @@ Key endpoint groups:
 - Neural upscale/deblur paths are compatibility wrappers (stubs) — validate model presence, apply deterministic enhancement without ML runtimes.
 - Test fixtures in `conftest.py` create synthetic 64×64 RGB frames with subpixel shifts and noise.
 - `output/` contains run results keyed by UUID; `test/data/` holds test images; `models/` holds pretrained weights (gitignored).
-- `noise_detection.py` — sensor noise compensation pipeline (`detect_and_correct_noise`): dark frame subtraction → known-defect replacement → MAD-relative adaptive hot/dead detection (vectorized) → flat-field normalization → row/column banding correction. Camera identification (sysfs serial → USB vendor+product+bus_path → fingerprint). Calibration procedures (`calibrate_dark_frame`, `calibrate_flat_field`, `update_temporal_profile`). `noise_profiles.py` — profile persistence (.npy + JSON), `get_calibration_arrays(camera_id) → (dark, mask, flat)` is the unified loader used by `pipeline.py` and `streaming.py`.
+- `noise_detection.py` — sensor noise compensation pipeline (`detect_and_correct_noise`): dark frame subtraction → known-defect replacement → MAD-relative adaptive hot/dead detection (vectorized) → flat-field normalization → row/column banding correction. Camera identification (sysfs serial → USB vendor+product+bus_path → fingerprint). Calibration procedures (`calibrate_dark_frame`, `calibrate_flat_field`, `update_temporal_profile`). `noise_profiles.py` — profile persistence (.npy + JSON), `get_calibration_arrays(camera_id) → (dark, mask, flat)` is the unified loader used by `streaming.py`.
 - Spec document IDs (e.g., `[SP_WUS_01_14]`, `[C_CAM_04_01]`) are used as traceability markers in code comments.

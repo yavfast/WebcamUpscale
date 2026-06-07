@@ -4,7 +4,7 @@ import json
 from pathlib import Path
 from typing import Any
 
-from .models import ComparisonReport, PipelineConfig
+from .models import PipelineConfig
 from .utils import ensure_dir, json_default, redact_stream_url
 
 
@@ -35,16 +35,6 @@ def save_pipeline_config(
     output_path = Path(path)
     ensure_dir(output_path.parent)
     output_path.write_text(json.dumps(payload, indent=2, default=json_default), encoding="utf-8")
-    return output_path
-
-
-def save_comparison_report(path: str | Path, report: ComparisonReport) -> Path:
-    output_path = Path(path)
-    ensure_dir(output_path.parent)
-    output_path.write_text(
-        json.dumps(report.model_dump(mode="json"), indent=2, default=json_default),
-        encoding="utf-8",
-    )
     return output_path
 
 

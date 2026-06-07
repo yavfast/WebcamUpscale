@@ -7,8 +7,6 @@ regardless.
 
 from __future__ import annotations
 
-from pathlib import Path
-
 import cv2
 import numpy as np
 import pytest
@@ -20,8 +18,6 @@ from webcam_upscale.acceleration import (
 )
 from webcam_upscale.exceptions import WebcamUpscaleError
 from webcam_upscale.models import (
-    AccumulationConfig,
-    AccumulationStrategy,
     GpuAccelerationConfig,
     GpuCapabilities,
     GpuMode,
@@ -29,14 +25,11 @@ from webcam_upscale.models import (
     NumericalValidationFailureAction,
     OptimizationConfig,
     PipelineConfig,
-    PipelineMode,
     PipelineStage,
     StageBackend,
     UpscaleConfig,
     UpscaleMethod,
 )
-from webcam_upscale.models import FrameSourceConfig, FrameSourceType
-from webcam_upscale.pipeline import run_pipeline
 from webcam_upscale.umat_ops import StageOps, UMatOps, make_ops, run_with_cpu_fallback
 
 _HAS_OPENCL = cv2.ocl.haveOpenCL()
@@ -204,46 +197,7 @@ def test_clamp_leaves_umat_and_cpu_untouched() -> None:
     assert plan.per_stage_backend[PipelineStage.RESTORATION] is StageBackend.CPU
 
 
-# --- pipeline-level UMAT wiring (SP_PO_02_02 transparency) -------------------
-
-def _umat_config(directory: Path) -> PipelineConfig:
-    return PipelineConfig(
-        mode=PipelineMode.TEMPORAL_ONLY,
-        source=FrameSourceConfig(
-            type=FrameSourceType.DIRECTORY, directory_path=str(directory), max_frames=4
-        ),
-        accumulation=AccumulationConfig(
-            strategy=AccumulationStrategy.SUBPIXEL, frame_count=4
-        ),
-        upscale=UpscaleConfig(method=UpscaleMethod.BICUBIC, scale_factor=2),
-        optimization=OptimizationConfig(gpu=GpuAccelerationConfig(mode=GpuMode.UMAT)),
-    )
-
-
-@_needs_opencl
-def test_pipeline_umat_equivalent_to_cpu(synthetic_directory: Path, tmp_path: Path) -> None:
-    cpu_cfg = _umat_config(synthetic_directory)
-    cpu_cfg = cpu_cfg.model_copy(update={"optimization": None})
-    umat_cfg = _umat_config(synthetic_directory)
-
-    cpu = run_pipeline(cpu_cfg, output_dir=tmp_path / "cpu")
-    umat = run_pipeline(umat_cfg, output_dir=tmp_path / "umat")
-
-    assert cpu.upscale_result is not None and umat.upscale_result is not None
-    diff = float(np.max(np.abs(cpu.upscale_result.image - umat.upscale_result.image)))
-    assert diff <= 1e-3  # OpenCL FP divergence within SP_PO_05_02 tolerance
-
-
-@_needs_opencl
-def test_pipeline_umat_tags_backend_and_transfers(synthetic_directory: Path, tmp_path: Path) -> None:
-    result = run_pipeline(_umat_config(synthetic_directory), output_dir=tmp_path / "umat-timing")
-    assert result.timing is not None
-    upscale = next(t for t in result.timing.stages if t.stage == PipelineStage.UPSCALE)
-    assert upscale.backend is StageBackend.UMAT
-    # UMAT stages perform real CPU↔GPU transfers.
-    assert result.timing.upload_count >= 1 and result.timing.readback_count >= 1
-    assert result.timing.total_transfer_ms >= 0.0
-
+# --- stream-level UMAT wiring (SP_PO_02_02 transparency) ---------------------
 
 @_needs_opencl
 def test_stream_umat_equivalent_to_cpu() -> None:
@@ -335,20 +289,3 @@ def test_stream_records_stage_timings() -> None:
     assert "deblur" in timings and "upscale" in timings
     assert timings["upscale"]["backend"] == "CPU"  # no optimization → CPU
     assert timings["deblur"]["ms"] >= 0.0
-
-
-@_needs_opencl
-def test_pipeline_umat_validation_report(synthetic_directory: Path, tmp_path: Path) -> None:
-    cfg = _umat_config(synthetic_directory)
-    cfg = cfg.model_copy(
-        update={
-            "optimization": OptimizationConfig(
-                gpu=GpuAccelerationConfig(mode=GpuMode.UMAT),
-                numerical_validation=NumericalValidationConfig(enabled=True, float_tolerance=1e-3),
-            )
-        }
-    )
-    result = run_pipeline(cfg, output_dir=tmp_path / "umat-validate")
-    assert result.validation is not None
-    assert result.validation.passed
-    assert PipelineStage.UPSCALE in result.validation.per_stage
