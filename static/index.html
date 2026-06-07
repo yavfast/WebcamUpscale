@@ -111,9 +111,14 @@
           </div>
         </div>
 
-        <label class="inline"><input id="preCorrectGamma" type="checkbox" checked /><span>Auto Gamma</span></label>
+        <label class="inline"><input id="preCorrectGamma" type="checkbox" checked /><span>Adaptive Tone Curve</span></label>
+        <label><span>Tone Target</span><input id="toneTarget" type="range" min="0.2" max="0.7" step="0.01" value="0.45" /><output id="toneTargetVal">0.45</output></label>
+        <label><span>Tone Strength</span><input id="toneStrength" type="range" min="0" max="1" step="0.05" value="0.7" /><output id="toneStrengthVal">0.7</output></label>
+        <label><span>Tone Compression</span><input id="toneCompression" type="range" min="0" max="1" step="0.05" value="0.5" /><output id="toneCompressionVal">0.5</output></label>
         <label class="inline"><input id="preCorrectWB" type="checkbox" checked /><span>White Balance</span></label>
+        <label><span>WB Strength</span><input id="wbStrength" type="range" min="0" max="1" step="0.05" value="0.7" /><output id="wbStrengthVal">0.7</output></label>
         <label class="inline"><input id="preCorrectLevels" type="checkbox" /><span>Auto Levels</span></label>
+        <label><span>Levels Strength</span><input id="levelsStrength" type="range" min="0" max="1" step="0.05" value="0.7" /><output id="levelsStrengthVal">0.7</output></label>
         <label><span>Exposure EV</span><input id="exposureComp" type="range" min="-2" max="2" step="0.1" value="0" /><output id="exposureVal">0</output></label>
       </details>
 

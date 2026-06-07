@@ -831,13 +831,25 @@ class ComparisonReport(ModelBase):
 class PreCorrectionConfig(ModelBase):
     enabled: bool = False
     noise_detection: NoiseDetectionConfig | None = None
+    # [C_PCR_03_01b] gamma_correction is the master toggle for the ADAPTIVE TONE CURVE
+    # (grounded midtone gamma p=ln(t)/ln(m) + sine inverse-S). Bounded operator —
+    # fixed points T(0)=0,T(1)=1, never forces pixels to the extremes.
     gamma_correction: bool = True
-    gamma_target: float = 1.0
+    tone_target: float = 0.45          # target mean luminance the curve drives toward
+    tone_strength: float = 0.7         # damping of midtone gamma toward identity (s)
+    tone_compression: float = 0.5      # max sine inverse-S amplitude (lift shadows / compress highlights)
+    gamma_target: float = 1.0          # manual extra gamma folded into the curve (1.0 = none)
     white_balance: bool = True
+    wb_strength: float = 0.7           # log-domain WB gain damping: g_eff = g_full**s
+    wb_gain_limit: float = 2.0         # clamp gains to [1/limit, limit] before luma-preserving renorm
     auto_levels: bool = False
     levels_clip_percent: float = 0.5
+    levels_strength: float = 0.7       # blend toward stretched: (1-s)*x + s*stretched
+    levels_max_gain: float = 3.0       # cap on stretch amplification (low-contrast guard)
+    levels_headroom: float = 0.02      # map to [headroom, 1-headroom], not pure 0/1
     exposure_compensation: float = 0.0
-    # [C_PCR] Correction PARAMETERS (WB per-channel mean, gamma brightness, auto-levels
+    highlight_knee: float = 0.8        # inverse-exp soft-shoulder knee for exposure highlights
+    # [C_PCR] Correction PARAMETERS (WB per-channel mean, tone mean/edge fractions, auto-levels
     # percentiles) are global statistics — estimated on a strided subsample `result[::N,::N]`
     # for ~N²× cheaper reductions/percentiles. The correction itself still applies to every
     # pixel. 1 = full image (no subsampling); 8 = 1/64 of pixels (default).
@@ -851,6 +863,20 @@ class PreCorrectionConfig(ModelBase):
             raise ValueError("levels_clip_percent must be in (0.0, 5.0)")
         if not -2.0 <= self.exposure_compensation <= 2.0:
             raise ValueError("exposure_compensation must be in [-2.0, 2.0]")
+        if not 0.05 < self.tone_target < 0.95:
+            raise ValueError("tone_target must be in (0.05, 0.95)")
+        for name in ("tone_strength", "tone_compression", "wb_strength", "levels_strength"):
+            v = getattr(self, name)
+            if not 0.0 <= v <= 1.0:
+                raise ValueError(f"{name} must be in [0.0, 1.0]")
+        if not 1.0 <= self.wb_gain_limit <= 8.0:
+            raise ValueError("wb_gain_limit must be in [1.0, 8.0]")
+        if not 1.0 <= self.levels_max_gain <= 20.0:
+            raise ValueError("levels_max_gain must be in [1.0, 20.0]")
+        if not 0.0 <= self.levels_headroom <= 0.2:
+            raise ValueError("levels_headroom must be in [0.0, 0.2]")
+        if not 0.5 <= self.highlight_knee < 1.0:
+            raise ValueError("highlight_knee must be in [0.5, 1.0)")
         if self.param_sample_step < 1:
             raise ValueError("param_sample_step must be >= 1")
         return self

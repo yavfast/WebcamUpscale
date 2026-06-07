@@ -54,14 +54,21 @@ def test_output_contract():
 
 
 def test_wb_step_one_matches_fullres_gains():
-    """At step=1 the WB per-channel mean is the full-frame mean → gains unchanged."""
+    """At step=1 the WB per-channel mean is the full-frame mean → gains reproduce the
+    damped + luma-preserving + clamped formula (SP_PCR v1.1)."""
     img = _smooth_frame()
-    res = pre_correct_image(img, PreCorrectionConfig(
-        white_balance=True, gamma_correction=False, param_sample_step=1))
+    cfg = PreCorrectionConfig(white_balance=True, gamma_correction=False, param_sample_step=1,
+                              wb_strength=0.7, wb_gain_limit=2.0)
+    res = pre_correct_image(img, cfg)
     mean_ch = to_float32(img).mean(axis=(0, 1))
     gray = float(mean_ch.mean())
-    expected = tuple(float(gray / max(m, 1e-6)) for m in mean_ch)
-    assert np.allclose(res.white_balance_gains, expected, atol=1e-5)
+    g = np.power(gray / np.maximum(mean_ch, 1e-6), cfg.wb_strength)       # log damping
+    luma_after = float(np.dot(mean_ch * g, _LUMA))
+    g = g * (float(np.dot(mean_ch, _LUMA)) / luma_after)                 # luma-preserve
+    g = np.clip(g, 1.0 / cfg.wb_gain_limit, cfg.wb_gain_limit)           # hard bound last
+    assert np.allclose(res.white_balance_gains, tuple(float(x) for x in g), atol=1e-5)
+    # invariant: gains bounded, and (clamp not biting here) luma preserved
+    assert all(0.5 - 1e-6 <= x <= 2.0 + 1e-6 for x in res.white_balance_gains)
 
 
 def test_gamma_brightness_reuse_matches_cvtcolor():

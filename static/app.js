@@ -832,8 +832,13 @@ function buildPreCorrectionConfig() {
   const config = {
     enabled: true,
     gamma_correction: $('preCorrectGamma')?.checked ?? true,
+    tone_target: Number($('toneTarget')?.value ?? 0.45),
+    tone_strength: Number($('toneStrength')?.value ?? 0.7),
+    tone_compression: Number($('toneCompression')?.value ?? 0.5),
     white_balance: $('preCorrectWB')?.checked ?? true,
+    wb_strength: Number($('wbStrength')?.value ?? 0.7),
     auto_levels: $('preCorrectLevels')?.checked ?? false,
+    levels_strength: Number($('levelsStrength')?.value ?? 0.7),
     exposure_compensation: Number(exposureComp?.value || 0),
   };
   if (noiseConfig) config.noise_detection = noiseConfig;
@@ -1332,6 +1337,7 @@ const _STATE_FIELDS = [
   'wienerSnr', 'rlMaxIterations', 'rlAlpha', 'psfEstimation', 'psfKernelSize', 'psfSigma', 'psfRadius',
   'fftFilterMethod', 'fftBoostFactor', 'aiModelType', 'streamStrategy', 'streamAlpha',
   'streamWindow', 'streamTargetFps', 'exposureComp', 'aiStrength',
+  'toneTarget', 'toneStrength', 'toneCompression', 'wbStrength', 'levelsStrength',
   'noiseWindowSize', 'noiseHotThreshold',
   'blockMotionBlockSize', 'blockMotionDownscale',
   'blockMotionDiffThreshold', 'blockMotionBlurSigma', 'blockMotionDilateBlocks',
@@ -1489,6 +1495,13 @@ if (psfKernelSize) psfKernelSize.addEventListener('change', _normalizePsfKernelI
 
 // --- Range slider bindings ---
 if (exposureComp) exposureComp.addEventListener('input', () => { if (exposureVal) exposureVal.textContent = exposureComp.value; });
+// Pre-correction tone/WB/levels strength sliders → live numeric readout [C_PCR_03_01b]
+[['toneTarget', 'toneTargetVal'], ['toneStrength', 'toneStrengthVal'],
+ ['toneCompression', 'toneCompressionVal'], ['wbStrength', 'wbStrengthVal'],
+ ['levelsStrength', 'levelsStrengthVal']].forEach(([id, outId]) => {
+  const el = $(id), out = $(outId);
+  if (el && out) el.addEventListener('input', () => { out.textContent = el.value; });
+});
 const noiseThresholdSlider = $('noiseHotThreshold');
 const noiseThresholdVal = $('noiseThresholdVal');
 if (noiseThresholdSlider) noiseThresholdSlider.addEventListener('input', () => { if (noiseThresholdVal) noiseThresholdVal.textContent = noiseThresholdSlider.value; });
