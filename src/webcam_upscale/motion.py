@@ -193,8 +193,11 @@ class BlockMotionDetector:
         mask_small = cv2.resize(
             block_mask.astype(np.uint8), (sw, sh), interpolation=cv2.INTER_NEAREST,
         ).astype(bool)
+        # [C_PO_03_01_09] `ema` is already a fresh float32 array — write the motion
+        # pixels into it in place instead of allocating a third array via np.where.
         ema = (1.0 - self._ref_alpha) * self._small_ref + self._ref_alpha * small_curr
-        self._small_ref = np.where(mask_small, small_curr, ema).astype(np.float32, copy=False)
+        np.copyto(ema, small_curr, where=mask_small)
+        self._small_ref = ema.astype(np.float32, copy=False)
 
         # Upscale block-mask to full frame resolution (NEAREST keeps it sharp
         # on the block grid; any edge slack from B-alignment gets the nearest

@@ -42,6 +42,66 @@ _FOCUS_MASK_CACHE: dict[tuple[int, int, float], np.ndarray] = {}
 _FOCUS_GUARD_MAX_DIM = 256
 
 
+def _as_float01(image: np.ndarray) -> np.ndarray:
+    """[C_PO_03_01_09] float32 fast-path for internal hot-path helpers: inputs from
+    the pipeline are already normalized float32 in [0,1]; `to_float32` on them is a
+    redundant full-frame clip-copy. Non-float32 inputs keep the full conversion."""
+    return image if image.dtype == np.float32 else to_float32(image)
+
+
+# [C_PO_03_01_09] Homomorphic/bandpass radial frequency masks depend only on shape +
+# filter params — never on pixel content (same class as _FOCUS_MASK_CACHE, rule
+# hotpath-shape-derived-cache). Cached read-only, shared with fft_filter.py stage [7].
+_RADIAL_FILTER_CACHE: dict[tuple, np.ndarray] = {}
+
+
+def _radial_normalized(height: int, width: int) -> np.ndarray:
+    key = (height, width, "radial")
+    norm = _RADIAL_FILTER_CACHE.get(key)
+    if norm is None:
+        yy, xx = np.ogrid[:height, :width]
+        cy = (height - 1) / 2.0
+        cx = (width - 1) / 2.0
+        radius = np.sqrt((yy - cy) ** 2 + (xx - cx) ** 2)
+        norm = radius / max(radius.max(), 1.0)
+        norm.flags.writeable = False
+        _RADIAL_FILTER_CACHE[key] = norm
+    return norm
+
+
+# Small cap: entries are full-res (float64 at post-upscale sizes, ~66 MB at 4K) and
+# keyed by params too — a user sweeping UI sliders would otherwise accumulate them.
+_RADIAL_CACHE_MAX = 4
+
+
+def homomorphic_radial_filter(height: int, width: int, gamma_l: float, gamma_h: float) -> np.ndarray:
+    """Cached homomorphic emphasis filter (read-only)."""
+    key = (height, width, "homo", round(float(gamma_l), 6), round(float(gamma_h), 6))
+    filt = _RADIAL_FILTER_CACHE.get(key)
+    if filt is None:
+        normalized = _radial_normalized(height, width)
+        filt = gamma_l + (gamma_h - gamma_l) * (1.0 - np.exp(-5.0 * normalized ** 2))
+        filt.flags.writeable = False
+        if len(_RADIAL_FILTER_CACHE) >= _RADIAL_CACHE_MAX:
+            _RADIAL_FILTER_CACHE.clear()
+        _RADIAL_FILTER_CACHE[key] = filt
+    return filt
+
+
+def bandpass_radial_mask(height: int, width: int, low: float, high: float) -> np.ndarray:
+    """Cached bandpass ring mask (read-only)."""
+    key = (height, width, "band", round(float(low), 6), round(float(high), 6))
+    band = _RADIAL_FILTER_CACHE.get(key)
+    if band is None:
+        normalized = _radial_normalized(height, width)
+        band = ((normalized >= low) & (normalized <= high)).astype(np.float32)
+        band.flags.writeable = False
+        if len(_RADIAL_FILTER_CACHE) >= _RADIAL_CACHE_MAX:
+            _RADIAL_FILTER_CACHE.clear()
+        _RADIAL_FILTER_CACHE[key] = band
+    return band
+
+
 def _high_freq_mask(height: int, width: int, high_freq_threshold: float) -> np.ndarray:
     key = (height, width, round(float(high_freq_threshold), 6))
     mask = _FOCUS_MASK_CACHE.get(key)
@@ -274,7 +334,7 @@ def _richardson_lucy(image: np.ndarray, kernel: np.ndarray, max_iterations: int,
 
 
 def _safe_blur(image: np.ndarray, sigma: float) -> np.ndarray:
-    blurred = cv2.GaussianBlur(to_float32(image), (0, 0), sigma)
+    blurred = cv2.GaussianBlur(_as_float01(image), (0, 0), sigma)
     if blurred.ndim == 2 and image.ndim == 3:
         blurred = blurred[..., np.newaxis]
     return blurred
@@ -282,27 +342,22 @@ def _safe_blur(image: np.ndarray, sigma: float) -> np.ndarray:
 
 def _compat_neural_deblur(image: np.ndarray, method: DeblurMethod) -> np.ndarray:
     sharpen = 1.35 if method == DeblurMethod.NAFNET else 1.5
-    array = to_float32(image)
+    array = _as_float01(image)
     blurred = _safe_blur(array, 1.1)
     return clip_image(array + sharpen * (array - blurred))
 
 
 def _high_boost(image: np.ndarray, factor: float) -> np.ndarray:
-    array = to_float32(image)
+    array = _as_float01(image)
     blurred = _safe_blur(array, 1.0)
     return clip_image(array + factor * (array - blurred))
 
 
 def _homomorphic_filter(image: np.ndarray, gamma_l: float, gamma_h: float) -> np.ndarray:
-    array = to_float32(image)
+    array = _as_float01(image)
     output = np.empty_like(array)
     height, width = array.shape[:2]
-    yy, xx = np.ogrid[:height, :width]
-    cy = (height - 1) / 2.0
-    cx = (width - 1) / 2.0
-    radius = np.sqrt((yy - cy) ** 2 + (xx - cx) ** 2)
-    normalized = radius / max(radius.max(), 1.0)
-    filt = gamma_l + (gamma_h - gamma_l) * (1.0 - np.exp(-5.0 * normalized ** 2))
+    filt = homomorphic_radial_filter(height, width, gamma_l, gamma_h)
 
     for channel in range(array.shape[2]):
         logged = np.log(array[..., channel] + 1e-6)
@@ -313,15 +368,10 @@ def _homomorphic_filter(image: np.ndarray, gamma_l: float, gamma_h: float) -> np
 
 
 def _bandpass_filter(image: np.ndarray, low_cutoff: float, high_cutoff: float) -> np.ndarray:
-    array = to_float32(image)
+    array = _as_float01(image)
     output = np.empty_like(array)
     height, width = array.shape[:2]
-    yy, xx = np.ogrid[:height, :width]
-    cy = (height - 1) / 2.0
-    cx = (width - 1) / 2.0
-    radius = np.sqrt((yy - cy) ** 2 + (xx - cx) ** 2)
-    normalized = radius / max(radius.max(), 1.0)
-    band = ((normalized >= low_cutoff) & (normalized <= high_cutoff)).astype(np.float32)
+    band = bandpass_radial_mask(height, width, low_cutoff, high_cutoff)
 
     for channel in range(array.shape[2]):
         spectrum = np.fft.fftshift(np.fft.fft2(array[..., channel]))
@@ -377,7 +427,10 @@ def restore_image(
         raise WebcamUpscaleError("GPU_UNAVAILABLE", "GPU inference is unavailable")
 
     start = time.perf_counter()
-    array = to_float32(image)
+    # [C_PO_03_01_09] Stream input is already normalized float32 → skip the clip-copy.
+    # The revert path may return `array` itself; clip_image() below still produces a
+    # fresh output array, so the caller's input is never aliased by the result.
+    array = _as_float01(image)
     # [C_PO/fix 2026-06-07] The before/after focus comparison only needs a relative
     # sharpness measure, so run it on a ≤256px proxy — this is the dominant deblur cost
     # at full res (full-frame to_gray + cv2.dft ×2). Both sides use the same downscale,
@@ -404,8 +457,10 @@ def restore_image(
         luma_2d = clip_image(luma)
         if luma_2d.ndim == 3:
             luma_2d = luma_2d[..., 0]
+        # [C_PO_03_01_09] cv2.merge instead of dstack + a redundant astype copy
+        # (all channels are already float32) — same assembly, fewer full-frame passes.
         result = cv2.cvtColor(
-            np.dstack([luma_2d, chroma]).astype(np.float32),
+            cv2.merge([luma_2d, chroma[..., 0], chroma[..., 1]]),
             cv2.COLOR_YCrCb2RGB,
         )
     else:

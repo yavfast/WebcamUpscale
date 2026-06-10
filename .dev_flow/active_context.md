@@ -9,14 +9,16 @@ only lists what is active and what has recently completed.
 | Task | Phase | Status | Contributors | Updated |
 |------|-------|--------|--------------|---------|
 | [task_C_SND](tasks/task_C_SND.md) — Sensor Noise Detection & Removal | implement | in-progress ⏸ | claude-session, claude-fix-noise | 2026-05-23 |
-| [task_C_PO](tasks/task_C_PO.md) — Pipeline Processing Optimization | verify | in-progress | claude-session | 2026-06-03 |
+| [task_C_PO](tasks/task_C_PO.md) — Pipeline Processing Optimization | implement/verify | in-progress | claude-session | 2026-06-10 |
 | [task_C_TAC](tasks/task_C_TAC.md) — EMA strategy doc + adaptive-threshold gate | verify | in-progress | claude-session | 2026-05-30 |
 
 > ⏸ **C_SND** is paused: all subtasks done + committed (bc8f734), but `PL_SND`
 > plan is still `in-progress` (remaining phases incl. calibration UI wiring).
-> **C_PO** concept is still `draft`; `SP_PO`/`PL_PO` not yet created. Level-0 CPU FFT
-> optimization (cv2.dft Wiener+cache, R-L kernel reuse, cv2 measure_focus) landed in
-> 9fd508a; GPU Levels 1–2 (UMat/OpenCL, shaders) not started.
+> **C_PO**: L0+L0.5 landed, L1 (UMat) in verify (Phase 5b, c627542), L2 backlog.
+> 2026-06-10: axes §3.1.9–11 added AND implemented (PL_PO Phase 7, DEC_04/05/06 = A/B/B):
+> copy sweep + defect/banding throttle with selective median + StreamSceneState +
+> param_smoothing. 197 pytest; live pre_correction 37.3→16.5 ms, fps 20.8→29.7.
+> **Awaiting user manual visual verify → commit** (uncommitted working tree).
 
 ## Recently Completed
 
@@ -29,6 +31,8 @@ only lists what is active and what has recently completed.
 | [task_C_PCR_softening](tasks/task_C_PCR_softening.md) — Pre-correction adaptive tone curve (anti-clipping) | commit | 2026-06-07 | claude-session | Root-cause: inverted adaptive-gamma branches (dark→darker). Replaced with grounded tone curve γ=ln(t)/ln(m) (damped) + sine inverse-S; WB log-damp+clamp+luma-preserve; exposure inverse-exp shoulder; soft auto-levels (headroom+cap+blend). 9 new config fields. C_PCR §3.1b+DEC_01/02, SP_PCR v1.1, PL_PCR Phase 2; 196 pytest; user-verified live; commit 6577cf7 |
 
 ## Notes
+
+2026-06-10: C_PO algorithm-review increment (doc-only, concept v: §3.1.9–11). Developer's 5 axes mapped: (1) copies/conversions → §3.1.9 audit of 8 verified residual findings (double YCrCb rolling-mean, redundant to_float32 in deblur/shader-compat, noise-path copy, per-client JPEG re-encode, ROLLING_SUBPIXEL restack, uncached radial masks); (2) selective ops → defect replacement at cached coords; (3) param reuse → §3.1.10 (wire unused `adaptive_detection_interval`, banding/LUT/PSF caches, tone/WB EMA); (4) stream characteristics → §3.1.11 StreamSceneState (noise σ/focus/motion ratio/luma + scene_change; consumers: Wiener SNR, PSF throttle, FFT/AI gating, cache invalidation). Status table synced (L0.5 landed, L1 in verify). DEC_04/05/06 OPEN. Task log overflow archived to session_2026-06-10.md.
 
 2026-06-07: Deblur focus-guard perf (C_DBL/C_PO, task_20260607_deblur-focus-perf) shipped — commit 4a853ab. Measurement overturned the "copies" hypothesis: deblur cost was measure_focus ×2/frame (full-frame to_gray+cv2.dft+radial-mask rebuild). Fix: shape-keyed mask cache (bit-identical) + opt-in ≤256px downscale for the relative revert guard + dropped redundant to_float32. Deblur 47.7→27.6ms @640×480, 215→106ms @1080p; output unchanged. SP_DBL v1.3; new rule hotpath-shape-derived-cache. Parallel per-stage pipeline deferred to a C_PO concept/spec increment (user-approved direction). Recently Completed trimmed to latest 5; row for `task_C_CAM_auto_exposure` (1fdf7f2) dropped from the dashboard (task file retained in `tasks/`).
 

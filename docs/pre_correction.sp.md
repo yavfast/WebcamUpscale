@@ -38,6 +38,7 @@ Fields:
 | exposure_compensation | float | no | 0.0 | ∈ (-2.0, 2.0) | Програмна компенсація експозиції (EV). 0.0 = без зміни |
 | highlight_knee | float | no | 0.8 | ∈ [0.5, 1.0) | Поріг inverse-exp soft-shoulder для світел після `×2^EV` |
 | param_sample_step | int | no | 8 | ≥ 1 | Крок страйдової підвибірки для **оцінки параметрів** корекції (WB-середнє, tone mean/p_dark/p_bright, auto-levels перцентилі). 1 = повний кадр. Сама корекція застосовується до всіх пікселів |
+| param_smoothing | float | no | 0.0 | [0.0, 0.98] | [C_PO_DEC_06] Opt-in EMA-згладжування оцінених параметрів між кадрами стріму: eff = (1−s)·new + s·prev для WB gains / tone p_eff+amplitude / auto-levels перцентилів. 0.0 = off (bit-exact пер-кадрова оцінка). Діє лише з caller-owned `param_state` dict; стрім скидає його на scene_change ([C_PO_03_01_11]) |
 
 Invariants:
 - `enabled == false` → весь етап пропускається, інші поля ігноруються
@@ -261,6 +262,7 @@ Processing logic (pseudocode):
 
 | Date | Change |
 |------|--------|
+| 2026-06-10 | [C_PO_DEC_06] Added `param_smoothing` (default 0.0 = off, bit-exact) + keyword-параметри `pre_correct_image(detection_state=, param_state=)`: detection_state прокидається в `detect_and_correct_noise` (стрім-кеш детекції, SP_SND), param_state — EMA-стан параметрів, очищується стрімом на scene_change. Тести: test_param_reuse.py (off ≡ біт-у-біт; blend між кадрами; relock після clear) |
 | 2026-05-22 | v1.0 — Extracted from [SP_WUS](./webcam_upscale.sp.md) as standalone stage specification |
 | 2026-06-03 | Perf optimization (no contract change to output): added `param_sample_step` (default 8) — correction PARAMETERS estimated on a strided subsample; WB per-channel mean computed once and reused for gamma brightness (analytic luma) instead of a separate cvtColor. Also: overcorrection warning made diagnostic-only/conditional, removed redundant final astype, all-off → passthrough. PreCorrectImage pseudocode updated. Measured ~1.8× (WB+gamma) / ~2.6× (with auto-levels) @640×480; output stays float32∈[0,1], within tol of full-res |
 | 2026-06-07 | v1.1 — Bounded/damped corrections. **New fields:** `tone_target`, `tone_strength`, `tone_compression`, `wb_strength`, `wb_gain_limit`, `levels_strength`, `levels_max_gain`, `levels_headroom`, `highlight_knee`. **Behaviour change:** `gamma_correction` now drives an adaptive tone curve `T(L)` (grounded γ=ln(t)/ln(m) damped + sine inverse-S) — fixes the inverted hard-step gamma. WB log-damped/clamped/luma-preserving; exposure inverse-exp shoulder; auto-levels headroom+gain-cap+blend. New invariants (fixed points, monotonic, luma-preserving, no forced extremes) + verification scenarios. Breaking config change (research project) |

@@ -14,6 +14,16 @@ class ModelBase(BaseModel):
     model_config = ConfigDict(arbitrary_types_allowed=True, validate_assignment=True)
 
 
+def _image_f32_clipped(value: Any) -> np.ndarray:
+    # [C_PO_03_01_09] Shared image-field validator body. `astype(np.float32)` copies
+    # even when the dtype already matches — on per-frame stage results that was a
+    # hidden full-frame copy before the clip-copy. Skip it for float32 input.
+    array = np.asarray(value)
+    if array.dtype != np.float32:
+        array = array.astype(np.float32)
+    return np.clip(array, 0.0, 1.0)
+
+
 class FrameSourceType(str, Enum):
     CAMERA = "CAMERA"
     IP_CAMERA = "IP_CAMERA"
@@ -413,10 +423,7 @@ class AccumulationResult(ModelBase):
     @field_validator("image", mode="before")
     @classmethod
     def validate_accumulated_image(cls, value: Any) -> np.ndarray:
-        array = np.asarray(value)
-        if not np.issubdtype(array.dtype, np.floating):
-            array = array.astype(np.float32)
-        return np.clip(array.astype(np.float32), 0.0, 1.0)
+        return _image_f32_clipped(value)
 
     @model_validator(mode="after")
     def validate_accumulation_result(self) -> "AccumulationResult":
@@ -463,7 +470,7 @@ class UpscaleResult(ModelBase):
     @field_validator("image", mode="before")
     @classmethod
     def validate_upscaled_image(cls, value: Any) -> np.ndarray:
-        return np.clip(np.asarray(value).astype(np.float32), 0.0, 1.0)
+        return _image_f32_clipped(value)
 
     @model_validator(mode="after")
     def validate_upscale_result(self) -> "UpscaleResult":
@@ -580,7 +587,7 @@ class RestorationResult(ModelBase):
     @field_validator("image", mode="before")
     @classmethod
     def validate_restored_image(cls, value: Any) -> np.ndarray:
-        return np.clip(np.asarray(value).astype(np.float32), 0.0, 1.0)
+        return _image_f32_clipped(value)
 
     @model_validator(mode="after")
     def validate_restoration_result(self) -> "RestorationResult":
@@ -799,6 +806,12 @@ class PreCorrectionConfig(ModelBase):
     # for ~N²× cheaper reductions/percentiles. The correction itself still applies to every
     # pixel. 1 = full image (no subsampling); 8 = 1/64 of pixels (default).
     param_sample_step: int = 8
+    # [C_PO_DEC_06] Opt-in EMA smoothing of the estimated correction parameters (WB gains,
+    # tone p_eff/amplitude, auto-levels percentiles) across stream frames: eff = (1-s)·new
+    # + s·prev. 0.0 = off (bit-exact per-frame estimation, default); needs a caller-owned
+    # param_state dict to take effect. Reduces both computation jitter and visible
+    # frame-to-frame "breathing" of the correction. Output then depends on frame history.
+    param_smoothing: float = 0.0
 
     @model_validator(mode="after")
     def validate_pre_correction(self) -> "PreCorrectionConfig":
@@ -824,6 +837,8 @@ class PreCorrectionConfig(ModelBase):
             raise ValueError("highlight_knee must be in [0.5, 1.0)")
         if self.param_sample_step < 1:
             raise ValueError("param_sample_step must be >= 1")
+        if not 0.0 <= self.param_smoothing <= 0.98:
+            raise ValueError("param_smoothing must be in [0.0, 0.98]")
         return self
 
 
@@ -838,7 +853,7 @@ class PreCorrectionResult(ModelBase):
     @field_validator("image", mode="before")
     @classmethod
     def validate_image(cls, value: Any) -> np.ndarray:
-        return np.clip(np.asarray(value).astype(np.float32), 0.0, 1.0)
+        return _image_f32_clipped(value)
 
     @model_validator(mode="after")
     def validate_result(self) -> "PreCorrectionResult":
@@ -1002,6 +1017,10 @@ class NoiseDetectionConfig(ModelBase):
     min_banding_threshold: float = 0.002
     max_banding_correction: float = 0.05
     adaptive_detection_interval: int = 10
+    # [C_PO_03_01_10] Banding offsets drift slowly (readout FPN): recompute the row/col
+    # medians every N frames in stream mode, apply cached offsets in between. 1 = every
+    # frame (current behavior); throttling needs a stream-side AdaptiveDefectState.
+    banding_refresh_interval: int = 1
     save_adaptive_map: bool = True
     self_healing_threshold: int = 5
     profile_path: str | None = None
@@ -1022,6 +1041,8 @@ class NoiseDetectionConfig(ModelBase):
             raise ValueError("min_banding_threshold must be < max_banding_correction")
         if self.adaptive_detection_interval < 1:
             raise ValueError("adaptive_detection_interval must be >= 1")
+        if self.banding_refresh_interval < 1:
+            raise ValueError("banding_refresh_interval must be >= 1")
         if self.self_healing_threshold < 1:
             raise ValueError("self_healing_threshold must be >= 1")
         return self
@@ -1038,12 +1059,17 @@ class NoiseDetectionResult(ModelBase):
     banding_corrected: bool
     row_banding_magnitude: float | None = None
     col_banding_magnitude: float | None = None
+    # [C_PO_03_01_11] Mean local MAD-scale (per-channel average) from the most recent
+    # detection frame — a free byproduct of detection, consumed by StreamSceneState as
+    # the stream noise estimate. Throttled frames carry the cached value forward;
+    # None when adaptive detection never ran.
+    noise_sigma: float | None = None
     processing_time_sec: float
 
     @field_validator("image", mode="before")
     @classmethod
     def validate_image(cls, value: Any) -> np.ndarray:
-        return np.clip(np.asarray(value).astype(np.float32), 0.0, 1.0)
+        return _image_f32_clipped(value)
 
     @model_validator(mode="after")
     def validate_noise_result(self) -> "NoiseDetectionResult":
@@ -1125,7 +1151,7 @@ class FFTFilterResult(ModelBase):
     @field_validator("image", mode="before")
     @classmethod
     def validate_image(cls, value: Any) -> np.ndarray:
-        return np.clip(np.asarray(value).astype(np.float32), 0.0, 1.0)
+        return _image_f32_clipped(value)
 
     @model_validator(mode="after")
     def validate_result(self) -> "FFTFilterResult":
@@ -1163,7 +1189,7 @@ class AICorrectionResult(ModelBase):
     @field_validator("image", mode="before")
     @classmethod
     def validate_image(cls, value: Any) -> np.ndarray:
-        return np.clip(np.asarray(value).astype(np.float32), 0.0, 1.0)
+        return _image_f32_clipped(value)
 
     @model_validator(mode="after")
     def validate_result(self) -> "AICorrectionResult":

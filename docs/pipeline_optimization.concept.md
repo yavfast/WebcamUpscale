@@ -3,7 +3,7 @@
 > **Code:** C_PO
 > **Status:** draft
 > **Created:** 2026-05-21
-> **Updated:** 2026-05-27
+> **Updated:** 2026-06-10
 > **Author:** Claude (concept phase)
 > **Owner:** yavfast
 > **Complexity:** high
@@ -12,7 +12,7 @@
 > **Used by:** —
 > **Spike:** —
 > **Specification:** [SP_PO](./pipeline_optimization.sp.md) (draft — covers Levels 0–2)
-> **Plan:** [PL_PO](./pipeline_optimization.plan.md) (in-progress — L0 done, L0.5 in progress, L1–2 planned)
+> **Plan:** [PL_PO](./pipeline_optimization.plan.md) (in-progress — L0+L0.5 done, L1 Phase 5 in verify, L2 backlog)
 >
 > Оптимізація обчислювального піпелайну [C_WUS] з метою підвищення якості
 > результату та скорочення часу обробки. Три напрямки: перенос важких
@@ -102,15 +102,14 @@ motion. Дані залишаються на GPU між стадіями (Textur
 
 | Level | Scope | Status |
 |-------|-------|--------|
-| **Level 0** | CPU FFT-бекенд + кеш спектрів (Wiener, Richardson-Lucy, `measure_focus`) у `restoration.py` | ✅ landed (commit 9fd508a) |
-| **Level 0.5** | CPU thread-паралелізм — channel/frame/tile, вибірково там, де приносить виграш | ⏳ proposed (not started) |
-| **Level 1** | OpenCV UMat/OpenCL у hot path (resize, warpAffine, dft, фільтри) | ⏳ not started |
-| **Level 2** | GPU-resident pipeline (compute shaders, Texture Pool, single readback) | ⏳ not started |
+| **Level 0** | CPU FFT-бекенд + кеш спектрів (Wiener, Richardson-Lucy, `measure_focus`) у `restoration.py` | ✅ landed (9fd508a; продовження: to_uint8 single-pass, param subsample, MAD float fix — c627542) |
+| **Level 0.5** | CPU thread-паралелізм — channel/frame/tile, вибірково там, де приносить виграш | ✅ landed (PL_PO Phases 1–4, 75660bc/03b7451) — accumulation TILE + debanding channel-parallel; restoration/motion лишені серійними (виміряно low-benefit) |
+| **Level 1** | OpenCV UMat/OpenCL у hot path (resize, warpAffine, dft, фільтри) | 🔄 in verify (PL_PO Phase 5a/5b, 63c3767/c627542) — UMat у UPSCALE/ACCUMULATION/Wiener, batch+stream; UMAT≡CPU 1.3e-6; на малих кадрах transfer-bound (повільніше за CPU — виграш чекає residency L2) |
+| **Level 2** | GPU-resident pipeline (compute shaders, Texture Pool, single readback) | ⏳ not started (backlog за [SP_PO_DEC_05](./pipeline_optimization.sp.md#SP_PO_DEC_05)) |
 
-`SP_PO` / `PL_PO` створені; концепт лишається `draft`. Level 0 впроваджено
-безпосередньо в `restoration.py` як дешевий, поведінково-нейтральний виграш, що не
-потребує окремих spec/plan; рівні 1–2 потребуватимуть spec+plan перед впровадженням
-(саме вони складають основне тіло цього концепту — §2–§3).
+Рівні 0–0.5 впроваджені; Level 1 (UMat) впроваджено в batch і stream, але на
+кадрах ≤1080p він transfer-bound — підтверджує, що справжній GPU-виграш вимагає
+резидентності даних (Level 2). Концепт лишається `draft` до завершення verify L1.
 
 **Ортогональна вісь — Incremental (dirty-region) processing.** Рівні 0–2 пришвидшують
 *однакову* повнокадрову роботу. Незалежна від них вісь зменшує *обсяг* роботи: у
@@ -122,7 +121,10 @@ motion. Дані залишаються на GPU між стадіями (Textur
 
 | Axis | Optimization | Status |
 |------|--------------|--------|
-| **Incremental** | Per-block dirty-skip + result-cache для локальних стадій стрім-режиму (reuse `BlockMotionDetector` mask) | ⏳ proposed (not started) |
+| **Incremental** | Per-block dirty-skip + result-cache для локальних стадій стрім-режиму (reuse `BlockMotionDetector` mask) — §3.1.7 | ⏳ proposed (not started) |
+| **Stage-pipelining** | Перекриття стадій між кадрами у `_processing_loop` (throughput → `1/max(stage)`) — §3.1.8 | ⏳ proposed ([DEC_03](#C_PO_DEC_03) open) |
+| **Param-reuse** | Темпоральне перевикористання обчислених *параметрів* (defect mask, banding, tone-curve, PSF) + вибіркове застосування — §3.1.10 | 🔄 first increment landed 2026-06-10 (defect throttle + selective replacement + banding cache + opt-in param EMA; виміряно: noise-стадія 32.7→8.0 мс @640×480, 272→72 мс @1080p). PSF/LUT-кеші — наступні |
+| **Scene-state** | Спільні rolling-характеристики потоку (noise σ, focus, motion ratio, luma) як вхід складних стадій + сигнал інвалідації — §3.1.11 | 🔄 minimal hub landed 2026-06-10 (`scene_state.py`; споживач №1 — інвалідація кешів; експорт у /api/stream/stats). SNR/PSF/AI-споживачі — наступні |
 
 ### 1.2. Design Constraints  {#C_PO_01_02}
 
@@ -139,6 +141,8 @@ motion. Дані залишаються на GPU між стадіями (Textur
 - Алгоритмічна оптимізація CPU-реалізацій без зміни результату (Level 0)
 - CPU thread-паралелізм (channel/frame/tile) там, де приносить виграш (Level 0.5)
 - Incremental (dirty-region) processing — перерахунок лише змінених блоків + result-cache для локальних стадій стрім-режиму (ортогональна вісь, reuse [C_MOT] block mask)
+- Темпоральне перевикористання обчислених параметрів (defect mask, banding offsets, tone-curve, PSF) з вибірковим застосуванням та політикою інвалідації (вісь Param-reuse, §3.1.10)
+- Спільний об'єкт характеристик потоку (StreamSceneState) як вхід для складних стадій (deblur SNR/PSF, FFT, AI-гейтинг) та сигнал інвалідації кешів (вісь Scene-state, §3.1.11)
 - Перенос обчислювально важких стадій піпелайну на GPU compute/fragment shaders
 - Оптимізація шляху даних: мінімізація CPU↔GPU трансферів
 - Архітектурні патерни з mpv/libplacebo для управління GPU-ресурсами
@@ -592,6 +596,86 @@ pre+accum ~48 мс < бюджет камери) конвеєр не потріб
 
 Розвилки гранулярності / латентності — [DEC_03](#C_PO_DEC_03).
 
+**3.1.9. Аудит шляху даних — кандидати продовження Level 0 (2026-06-10)**  {#C_PO_03_01_09}
+
+Систематичний перегляд hot-path на зайві перетворення/копії (запит developer-а).
+Оцінки вартості — *неміряні орієнтири з code review*; перед впровадженням кожен
+пункт міряється (правило `hotpath-shape-derived-cache`: measure before optimizing).
+
+| # | Місце | Знахідка | Оцінка виграшу |
+|---|-------|----------|----------------|
+| 1 | `streaming.py` `_update_rolling_mean` | Кадр розкладається RGB→YCrCb **двічі** в одному виклику (mean + поточний кадр) | 1 cvtColor/кадр |
+| 2 | `restoration.py` `_wiener_deblur` / `restore_image` | Повторний `to_float32` на вже нормалізованій лумі (для float32 це повнокадрова clip-копія); зайвий `.astype(float32)` після `np.dstack`; `ascontiguousarray(dtype=...)` на вже-float32 | 2–3 повних проходи/кадр |
+| 3 | `shader_runtime.py` compat-ланцюг (`_luma_upscale`→`_detail_boost`→`_edge_weight`) | Потрійний `to_float32` на одному масиві вздовж ланцюга | 2 clip-копії/кадр |
+| 4 | `noise_detection.py` `detect_and_correct_noise` | Захисна `astype(copy=True)` на вже свіжому float32-буфері від `pre_correct_image` (функція мутує in-place — зняття копії потребує контракту "вхід споживається") | 1 повна копія/кадр |
+| 5 | `api.py` `/stream/frame`, `/stream/mjpeg` | Кожен клієнт/запит окремо платить `to_uint8`+RGB→BGR+`imencode` за **той самий** кадр | кеш JPEG за `frame_number` у `OutputDoubleBuffer`; ~10–20 мс/кадр на кожного додаткового клієнта |
+| 6 | `accumulation.py` `_fuse_on_hr_grid` | ROLLING_SUBPIXEL щокадру робить `np.stack` усього вікна + повну редукцію (MEAN/WEIGHTED у стрімі вже інкрементальні) | O(window)→O(1) для mean-сімейства |
+| 7 | `restoration.py` `_homomorphic/_bandpass` + `fft_filter.py` | Content-незалежна радіальна маска (ogrid+sqrt+exp) будується щовиклику — той самий клас, що вже кешований `_FOCUS_MASK_CACHE` | кеш за (H, W, params) |
+| 8 | `motion.py` `BlockMotionDetector.apply` | `np.where`-алокація при EMA-оновленні референсу → `np.copyto` in-place (downscaled-маленька, low) | minor |
+
+**Закриті/спростовані під час аудиту** (щоб не пере-пропонувати): `estimate_psf`
+GAUSSIAN/DISK — виміряно 0.07 мс (не важіль; throttle потрібен лише content-driven
+FFT_AUTO/BLIND); `restore_image` FFT-enhance вже luma-only (3× per-channel FFT — хибна
+гіпотеза); `analyze_motion` із зайвими `astype` — не на stream-шляху (batch-era, лише
+тести); `to_uint8`/`pre_correct` копії — вже усунені (c627542).
+
+**3.1.10. Темпоральне перевикористання параметрів + вибіркове застосування (стрім-вісь)**  {#C_PO_03_01_10}
+
+Параметричний аналог §3.1.7: там перевикористовуються *піксельні результати*
+незмінних блоків, тут — *обчислені параметри* стадій, які у статичній сцені
+стабільні між кадрами, але сьогодні переоцінюються щокадру з повнокадрових
+статистик.
+
+| Параметр | Де обчислюється | Темпоральна природа | Політика перевикористання |
+|----------|-----------------|---------------------|---------------------------|
+| **Defect mask (hot/dead)** | `noise_detection` step [c]: 3×`medianBlur` + 3×`cv2.blur` щокадру (~найдорожча частина pre-correction) | Дефекти сенсора статичні (дрейф — температура/expo) | Детекція раз на N кадрів (поле `adaptive_detection_interval=10` **вже існує в конфігу, але не споживається кодом**). Між оновленнями — **вибіркова заміна**: median околу обчислюється лише в кешованих дефектних координатах (типово сотні пікселів), без повнокадрових фільтрів |
+| **Banding offsets (row/col)** | `_debande_channel`: 2 повні `np.median`/канал щокадру | Readout FPN — повільний дрейф | Refresh раз на N кадрів або за сигналом scene-change (§3.1.11) |
+| **Tone-curve params (p_eff, a), WB gains, auto-levels percentiles** | `pre_correction`, вже на subsample (`param_sample_step`) | Повільні функції сцени | EMA-згладжування параметрів (бонус — менше міжкадрового мерехтіння корекції; змінює поведінку → [DEC_06](#C_PO_DEC_06)) |
+| **Exposure/tone LUT** | Перебудова щокадру, бо `vmax = result.max()` | vmax стабільний у статичній сцені | Кеш LUT за квантованим (vmax-bucket, config) |
+| **PSF (FFT_AUTO / BLIND)** | `estimate_psf` щокадру в deblur-гілці | Блюр стабільний між кадрами статичної сцени | Throttle N кадрів + інвалідація on scene-change. GAUSSIAN/DISK не чіпати (0.07 мс) |
+
+Спільна вимога всіх рядків — **сигнал інвалідації**: коли сцена змінилась
+(експозиція, освітлення, рух камери), кешовані параметри треба скинути.
+Джерело сигналу — §3.1.11; політика — [DEC_05](#C_PO_DEC_05).
+
+Відмінність від §3.1.7 (Incremental): та вісь потребує block-cache піксельних
+виходів і halo-обробку; ця — лише скалярні/розріджені параметри, тож дешевша
+у впровадженні й застосовна навіть до глобальних стадій (Wiener SNR, PSF), де
+dirty-region неможливий.
+
+**3.1.11. StreamSceneState — спільні характеристики потоку (стрім-вісь)**  {#C_PO_03_01_11}
+
+Стадії піпелайну вже обчислюють глобальні характеристики кадру/потоку — і
+викидають їх по використанню:
+
+| Характеристика | Хто вже платить за обчислення | Поточний споживач |
+|----------------|-------------------------------|-------------------|
+| Шумова σ-карта (abs_dev / local_mad) | MAD-детектор, щокадру | ніхто (проміжний буфер) |
+| Focus score (×2/кадр) | deblur revert-guard (`measure_focus`, ≤256px proxy) | лише revert-рішення |
+| Motion ratio + block mask | `BlockMotionDetector`, щокадру | лише гейт акумуляції |
+| Mean luma / percentiles (subsample) | pre-correction (WB/tone/levels) | лише власна стадія |
+| SceneAnalysis (histogram, noise, colorfulness…) | один раз на старті стріму; частина полів взагалі не споживається | конфігуратор камери |
+
+Пропозиція: легкий об'єкт **StreamSceneState** у `StreamManager` — rolling-агрегати
+(EMA / медіана за вікно ~30 кадрів) уже сплачених величин: `noise_sigma`,
+`focus_score`, `motion_ratio`, `mean_luma`, плюс похідний прапорець
+**`scene_change`** (стрибок motion_ratio / mean_luma / зміна capture-конфігурації).
+
+Споживачі (кожен — окремий інкремент, вісь не вимагає «все одразу»):
+
+1. **Інвалідація кешів §3.1.10** — єдиний сигнал замість per-stage евристик.
+2. **Wiener SNR з виміряного `noise_sigma`** замість статичного `wiener_snr` з
+   конфіга — деконволюція адаптується до фактичного шуму потоку.
+3. **PSF throttle** — переоцінка лише на scene_change (content-driven методи).
+4. **FFT-filter / AI-гейтинг** — важкі стадії вмикаються, лише коли сцена
+   стабільна (motion_ratio низький N кадрів поспіль), і пропускаються під час
+   руху, де їхній результат однаково зітреться.
+5. **Діагностика** — експорт у `/api/stream/stats` поряд із `stage_timings`.
+
+Принцип мінімальності: state **не обчислює нічого нового** — лише агрегує те,
+за що стадії вже заплатили; вартість = bookkeeping скалярів. Scope-розвилка —
+[DEC_04](#C_PO_DEC_04).
+
 ### 3.2. Edge Cases  {#C_PO_03_02}
 
 | Scenario | Behaviour |
@@ -606,6 +690,9 @@ pre+accum ~48 мс < бюджет камери) конвеєр не потріб
 | Shader compilation failure (driver bug, unsupported feature) | Catch, log, fallback до CPU для цієї стадії. Retry з спрощеним шейдером (без оптимізацій) |
 | Incremental: warmup / зміна розміру кадру в стрімі | Перший кадр (немає референсу) → усі блоки dirty (повний перерахунок); зміна розміру → скидання result-cache |
 | Incremental: increase у частці руху до ~100% кадру | Усі блоки dirty → деградація до повного перерахунку (не гірше за вимкнений dirty-skip + вартість bookkeeping) |
+| Param-reuse: новий дефект з'являється між refresh-ами (нагрів сенсора) | Видимий до наступної детекції — interval обмежено (≤~60 кадрів); scene_change (зміна expo/gain) форсує refresh |
+| Param-reuse: scene_change під час throttled-вікна | Прапорець §3.1.11 скидає всі параметричні кеші → повна переоцінка на наступному кадрі |
+| Scene-state: warmup (<вікна агрегації) | Споживачі отримують `None`/fallback на поточну поведінку (статичний конфіг, щокадрова оцінка) — state лише розблоковує оптимізації, не є залежністю |
 
 ## 4. Integration Points  {#C_PO_04}
 
@@ -643,6 +730,8 @@ C_PO не змінює зовнішній API піпелайну. Оптиміз
 | **Numerical validation** | Одноразова перевірка еквівалентності GPU та CPU шляхів на тестовому зображенні з report розбіжності |
 | **CPU parallelism strategy** | Per-stage вибір зернистості CPU-паралелізму (off / channel / frame / tile), за замовчуванням auto — обирається за локальністю операції та доступними ядрами. Діє, коли стадія виконується на CPU; незалежний від GPU-toggle |
 | **Incremental processing toggle** | Прапорець dirty-region обробки для стрім-режиму (default off). Коли увімкнено — локальні стадії перераховують лише змінені блоки (джерело — `BlockMotionDetector` mask, [C_MOT]) і кешують вихід незмінних блоків. Прозоро для результату (поза halo-tolerance) |
+| **Parameter reuse policy** | Per-параметр інтервали refresh (defect detection, banding, PSF) + політика інвалідації (інтервал / scene-change / обидва — [DEC_05](#C_PO_DEC_05)). `adaptive_detection_interval` нарешті споживається. Default — поточна поведінка (щокадрова переоцінка) |
+| **Stream scene state** | Read-only знімок rolling-характеристик потоку (noise σ, focus, motion ratio, mean luma, scene_change) у `/api/stream/stats`; внутрішньо — вхід для Wiener SNR / PSF throttle / AI-гейтингу ([DEC_04](#C_PO_DEC_04)) |
 
 ## 5. Design Decisions  {#C_PO_DEC}
 
@@ -714,6 +803,64 @@ Level 0.5 досягається лише розподілом даних пов
 - **Resolution trigger:** рішення developer-а (нижче) → потім SP_PO-контракт на чергу/
   back-pressure/порядок + PL_PO-фаза.
 
+### DEC_04 — Scope StreamSceneState (§3.1.11)  {#C_PO_DEC_04}
+
+- **Status:** resolved — **A** (developer approved the recommended option, 2026-06-10).
+- **Context:** скільки відповідальності дати об'єкту характеристик потоку.
+
+**Options considered:**
+| Option | Consequence |
+|--------|-------------|
+| A — мінімальний stats-hub: 4 rolling-агрегати + `scene_change`; споживачі підключаються інкрементально | Дешевий bookkeeping; кожен споживач (SNR, throttle, гейтинг) — окреме рішення/інкремент |
+| B — повний telemetry-hub: A + експорт усіх полів у UI + історія | Більше API/UI-поверхні одразу; частина полів без споживача (порушує мінімальність) |
+| C — не будувати: кожна стадія тримає локальні кеші/евристики | Немає нового об'єкта, але N приватних сигналів інвалідації та дубльована агрегація |
+
+- **Decision:** **A** — мінімальний hub (`scene_state.StreamSceneState`): 4 rolling-агрегати
+  (mean_luma, noise_sigma, focus_score, motion_ratio) + `scene_change`; перший споживач —
+  інвалідація параметричних кешів (§3.1.10); read-only знімок у `/api/stream/stats`.
+  Споживачі Wiener-SNR / PSF-throttle / AI-гейтинг — наступні інкременти.
+- **Rationale:** producers уже сплачені; hub — лише скалярний bookkeeping (~0.1 мс/кадр).
+
+### DEC_05 — Політика інвалідації параметричних кешів (§3.1.10)  {#C_PO_DEC_05}
+
+- **Status:** resolved — **B** (developer approved the recommended option, 2026-06-10).
+- **Context:** коли скидати кешовані defect mask / banding / LUT / PSF.
+
+**Options considered:**
+| Option | Consequence |
+|--------|-------------|
+| A — лише інтервал (раз на N кадрів) | Найпростіше, без залежності від §3.1.11; стейл-вікно до N кадрів при зміні сцени |
+| B — інтервал + scene_change (форс-refresh) | Обмежений стейл і за раптових змін; потребує мінімального scene-state (DEC_04 ≠ C) |
+| C — лише scene_change | Без періодичного refresh повільний дрейф (нагрів сенсора) не ловиться |
+
+- **Decision:** **B** — інтервал (`adaptive_detection_interval`, `banding_refresh_interval`)
+  + форс-refresh на `scene_change` (luma-jump / motion-spike / hot config-update / зміна
+  розміру кадру). Реалізовано в `AdaptiveDefectState` + `_processing_loop`.
+- **Rationale:** обмежує stale-вікно при раптових змінах, а періодичний refresh ловить
+  повільний дрейф (нагрів сенсора), якого scene_change не бачить.
+
+### DEC_06 — EMA-згладжування корекційних параметрів (§3.1.10)  {#C_PO_DEC_06}
+
+- **Status:** resolved — **B** (developer approved the recommended option, 2026-06-10).
+- **Context:** tone-curve/WB/auto-levels параметри сьогодні переоцінюються щокадру
+  з subsample-статистик → виходи між кадрами «дихають» разом із шумом статистик.
+  EMA по *параметрах* зменшує і обчислення, і міжкадрове мерехтіння корекції, але
+  результат кадру перестає бути чистою функцією цього кадру (порушує de-facto
+  bit-exact очікування тестів; повільніша реакція на реальну зміну освітлення).
+
+**Options considered:**
+| Option | Consequence |
+|--------|-------------|
+| A — не згладжувати (статус-кво) | Параметри щокадру; мерехтіння корекції лишається |
+| B — EMA параметрів (α≈0.1–0.2) + reset on scene_change, opt-in прапорець | Менше мерехтіння + менше обчислень; output залежить від історії — тести порівнюють у режимі off |
+| C — згладжувати лише найдорожчі (banding), решту лишити | Половинчасто: виграш малий, складність та сама |
+
+- **Decision:** **B** — `PreCorrectionConfig.param_smoothing` (default 0.0 = off, bit-exact;
+  >0 → EMA по WB gains / tone p_eff+amplitude / auto-levels percentiles), стан скидається
+  на `scene_change`. Тести фіксують: off ≡ біт-у-біт поточній поведінці.
+- **Rationale:** opt-in зберігає відтворюваність за замовчуванням; увімкнений режим дає
+  менше обчислювального і візуального «дихання» корекції у стрімі.
+
 ## Changelog
 
 | Date | Change |
@@ -727,3 +874,5 @@ Level 0.5 досягається лише розподілом даних пов
 | 2026-06-01 | Added **Incremental (dirty-region) processing** as an orthogonal optimization axis (DEC_02, variant A): §1.1 axis intro + status row, Scope IS bullet, new mechanism §3.1.7 (per-block dirty-skip + result-cache, reuse [C_MOT] `BlockMotionDetector` mask; stream-only + local-stages-only constraints), [C_MOT] internal dependency, edge cases (warmup/resize/full-motion), API contract "Incremental processing toggle". SP_PO/PL_PO links updated to created (concept stays `draft`) |
 | 2026-06-03 | Added **§3.1.8 Stream stage-pipelining** (new stream-axis: overlap stages across frames in `StreamManager._processing_loop`; throughput → `1/max(stage)` vs `1/Σ`, ordered bounded queues, stateful accumulation = single ordered stage, throughput↑/latency↑ trade-off) + **DEC_03** (granularity fork: per-stage / balanced-groups / encode-only — OPEN, lean B). Motivated by live profiling (serial chain ~119ms→8fps, single-core-idle illusion) |
 | 2026-06-03 | Added **Pre-correction (MAD hot/dead)** row to §1.1.1 hotspot table — the dual-`medianBlur` detector is the dominant pre-correction cost (~24ms @ 640×480), an *algorithmic* lever (not GPU). Benchmark [tests/benchmark_mad_alternatives.py] measured alternatives; the decision + measured table live in [C_SND_DEC_01](./sensor_noise_detection.concept.md#C_SND_DEC_01) (owner concept is C_SND). Cross-ref only — no scope change here |
+| 2026-06-10 | **Implementation increment** (developer approved DEC_04=A / DEC_05=B / DEC_06=B): (1) §3.1.9 sweep — clip_image/validators float32 fast-path (2 приховані копії/кадр), redundant to_float32 у restoration/shader-compat, dstack→cv2.merge ×3, radial-mask cache (restoration+fft_filter, спільний), rolling-mean/weighted luma через dot замість повного cvtColor, selective `_median_at` замість повнокадрового medianBlur у known-defect replacement (і batch), copyto в block-detector. (2) §3.1.10 — `AdaptiveDefectState`: detection throttle (нарешті споживає `adaptive_detection_interval`) + вибіркова заміна за кешованими координатами (біт-у-біт із повною детекцією на статичному кадрі), banding cache (`banding_refresh_interval`), opt-in `param_smoothing` (DEC_06). (3) §3.1.11 — `scene_state.StreamSceneState` (DEC_04 A): rolling noise σ/focus/motion ratio/mean luma + `scene_change` (luma-jump/motion-spike/config-update), wired як інвалідація кешів (DEC_05 B) + `/api/stream/stats.scene_state`. Виміряно: noise-стадія 32.7→8.0 мс @640×480 (4.1×), 272→72 мс @1080p. 197 pytest (+14). Deferred: JPEG-кеш на клієнта, ROLLING_SUBPIXEL інкрементальна фузія, SNR/PSF-споживачі scene-state |
+| 2026-06-10 | **Algorithm-review increment** (developer request: менше конвертацій/копій, вибіркові операції, перевикористання параметрів, спільні характеристики потоку). (1) Status sync: L0.5 → landed, L1 → in verify (концепт відставав від PL_PO Phases 1–5b). (2) New §3.1.9 — data-path audit: 8 verified findings (double YCrCb у rolling-mean, надлишкові to_float32 у deblur/shader-compat, copy у noise path, per-client JPEG re-encode, ROLLING_SUBPIXEL restack, некешовані радіальні маски) + спростовані гіпотези зафіксовано. (3) New axis **Param-reuse** §3.1.10 — темпоральні кеші параметрів (defect mask через невикористовуваний `adaptive_detection_interval` + вибіркова заміна за координатами, banding, tone/WB EMA, LUT-кеш, PSF throttle) + DEC_05 (інвалідація), DEC_06 (EMA, не bit-exact). (4) New axis **Scene-state** §3.1.11 — StreamSceneState: rolling-агрегати вже сплачених величин (noise σ, focus, motion ratio, luma) + `scene_change`; споживачі: інвалідація кешів, Wiener SNR з виміряного шуму, PSF throttle, FFT/AI-гейтинг + DEC_04 (scope). Axis-таблиця §1.1, Scope IS, edge cases, API contracts розширені. Оцінки §3.1.9–10 неміряні — gate перед кодом: benchmark per item |

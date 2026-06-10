@@ -4,7 +4,7 @@
 |-------|-------|
 | **Task ID** | C_PO |
 | **Created** | 2026-05-21 |
-| **Last updated** | 2026-06-03 |
+| **Last updated** | 2026-06-10 |
 | **Status** | in-progress |
 | **Contributors** | claude-session |
 
@@ -185,6 +185,42 @@
 **Activity:**
 - 2026-06-03: User asked (ask) why WB & gamma recompute means separately and whether params can be estimated on a pixel subset. Measured: WB mean full 32ms@1080p vs [::8] 0.58ms; auto-levels percentile 128ms→2.8ms; gamma luma analytic = dot(channel means, ITU-R 601) Δ≈0. Implemented both (fix). Live pre_correction WB+gamma+noise ~35→27ms @640×480; tests assert subsample within tol of full-res + analytic luma within 0.01 of cvtColor. Review PASS — non-blocking: gamma branch can flip under saturation (mean>1); documented in C_PCR §3.1a caveat (heuristic, output valid).
 
+### Subtask: Algorithm review — copies/selective/param-reuse/scene-state (concept increment)
+
+- **Author:** claude-session
+- **Status:** done
+- **Goal:** Systematic algorithm review per developer's 5 axes (менше конвертацій/копій; вибіркові операції; перевикористання параметрів з попередніх кадрів; спільні характеристики потоку для deblur/FFT/AI; інші) → C_PO concept increment
+
+**Progress:**
+- [x] 4 parallel read-only module analyses (streaming/accumulation, restoration/fft/shader-compat, pre-correction/noise, motion/capture/infra) + claim verification against source and task history
+- [x] Filter out already-landed/refuted items (to_uint8, pre_correct copy, param subsample, GAUSSIAN PSF 0.07ms, luma-only FFT, analyze_motion off-hot-path)
+- [x] Concept: status sync (L0.5 landed, L1 in verify) + §3.1.9 data-path audit (8 findings) + §3.1.10 Param-reuse axis + §3.1.11 StreamSceneState axis + DEC_04/05/06 (open) + edge cases/API/Scope/changelog
+- [x] Developer resolved DEC_04/05/06 (approved recommended A/B/B) → implemented in the next subtask
+
+**Activity:**
+- 2026-06-10: Review done; concept updated (doc-only, no code). Key new findings: `adaptive_detection_interval` defined but never consumed (defect detection full-frame every frame); selective defect replacement at cached coords can replace 3× full-frame medianBlur between refreshes; per-client JPEG re-encode; double YCrCb in rolling-mean; radial FFT masks uncached (rule hotpath-shape-derived-cache applies); StreamSceneState aggregates already-paid stats (noise σ from MAD, focus, motion_ratio, luma) → Wiener SNR / PSF throttle / AI-gating / cache invalidation. All §3.1.9–10 costs are unmeasured estimates — benchmark gate before each implementation
+
+### Subtask: PL_PO Phase 7 — Param-reuse + Scene-state implementation (DEC_04/05/06 = A/B/B)
+
+- **Author:** claude-session
+- **Status:** review-pending
+- **Goal:** Implement the developer-approved recommendations: copy sweep (§3.1.9 items 1–3, 7–8), AdaptiveDefectState throttle + selective `_median_at`, StreamSceneState hub + invalidation wiring, opt-in `param_smoothing`
+
+**Progress:**
+- [x] Copy sweep: clip_image/model-validator float32 fast-paths (2 hidden copies/frame), redundant to_float32 in restoration/shader-compat, dstack→cv2.merge ×3, shared radial-mask cache (restoration+fft_filter), rolling mean/weighted luma via dot, selective median in known-defect replacement (batch too), copyto in block-detector
+- [x] noise_detection: AdaptiveDefectState — detection throttle (consumes `adaptive_detection_interval`), selective replacement at cached coords (bit-exact vs full detection on static frame), banding-vector cache (`banding_refresh_interval`), noise_sigma export
+- [x] scene_state.py StreamSceneState (DEC_04 A) + streaming wiring (invalidation DEC_05 B, monotonic config-version counter) + /api/stream/stats.scene_state
+- [x] pre_correction: `param_smoothing` (DEC_06 B, default 0 = bit-exact) + detection_state/param_state passthrough
+- [x] Tests: +14 (test_param_reuse.py 9, test_scene_state.py 5); 197 pytest green; selective median bit-exact vs cv2.medianBlur (exhaustive, reviewer-verified)
+- [x] Docs: C_PO DECs resolved + changelog; SP_SND contract (state param, selective pseudocode); SP_PCR (param_smoothing); PL_PO Phase 7
+- [x] Clean-context review: PASS-with-warnings; applied 4 (dirty-flag race → monotonic counter, radial-cache cap 16→4, noise_sigma docstring, dropped redundant clip)
+- [x] Automated live verify: stream @ camera 0, interval=10 → pre_correction 16.5–18 ms @ 29.7 fps (camera-paced); interval=1 (old behavior) → 37.3 ms @ 20.8 fps (processing-bound); scene_state live (noise_sigma 0.0063 from MAD byproduct); hot-update mid-stream OK
+- [ ] User manual visual verify on live UI → commit approval
+
+**Activity:**
+- 2026-06-10: Formal /dev-flow review (2nd clean-context pass, post-fix tree): **PASS, no blocking**. All 4 applied fixes independently verified (monotonic counter race-free under GIL + lock-serialized writer; radial-cache cap functional; removed banding clip provably output-neutral). Spec/plan/rules compliance confirmed (hotpath-shape-derived-cache satisfied incl. measure-first). 5 cosmetic warnings (bare asserts on throttled paths, cap evicts shared base radial entry, throttled defects_found shows cached count in stats, compat-helpers contract narrowed to normalized-float32, changelog row ordering) — acknowledged, not blocking. 197 pytest re-confirmed
+- 2026-06-10: Implemented all 4 increments, review PASS (warnings applied), bench: noise stage 32.7→8.0 ms @640×480 (4.1×), 272→72 ms @1080p; live: pre_correction 37.3→16.5 ms, fps 20.8→29.7. Deferred: JPEG per-client cache, ROLLING_SUBPIXEL incremental fusion, scene-state consumers #2-4 (Wiener SNR / PSF throttle / AI gating). Known by-design: sustained motion (ratio>0.5) re-invalidates caches every frame (cost = pre-change level)
+
 ## Coordination Notes
 
 - 2026-06-03 [claude-session] — **MAD fix-cycle done (C_SND_DEC_01 resolved → variant B).** `noise_detection.py` step [c]: `local_mad` now float box mean-AD (`cv2.blur`×0.845) instead of uint8 median-of-abs-dev; `local_med` unchanged. **Live verify:** defects 44316→3078 (~14%→~1%), pre_correction 41→35ms, fps 16.7 (capture-bound at this config). Synthetic recall 1.0 on realistic hot/dead. +2 regression tests; 162 pytest. Docs propagated: C_SND concept §3.1.1/§3.1.1a/DEC_01, SP_SND_02_02 pseudocode, PL_SND backlog→done, C_PO hotspot row. **Pre-commit review (clean-context subagent): PASS** — bit-identical to_uint8 confirmed, .copy() removal safe (no in-place mutation; noise path copies input), box mean-AD sound (0.845, min_mad floor, per-channel determinism preserved). 2 cosmetic warnings applied (to_uint8 aliasing docstring; benchmark dead const). **Open:** user manual live verify → commit. Next speed lever for stream: throttle detection every N frames (static defects).
@@ -217,6 +253,8 @@
 
 ## Shared Activity Log
 
+- 2026-06-10: **PL_PO Phase 7 implemented** (DEC_04/05/06 resolved A/B/B per developer approval) — copy sweep + AdaptiveDefectState throttle/selective median + scene_state.py + param_smoothing. Review PASS (4 warnings applied), 197 pytest (+14), bench 32.7→8.0 ms @640×480, live 37.3→16.5 ms / 20.8→29.7 fps. Open: user manual visual verify → commit — claude-session
+- 2026-06-10: Algorithm-review concept increment (doc-only): C_PO status sync (L0.5 landed / L1 in verify) + new §3.1.9 data-path audit + §3.1.10 Param-reuse axis + §3.1.11 StreamSceneState axis + DEC_04/05/06 open → awaiting developer decisions. Log overflow archived to session_history/session_2026-06-10.md — claude-session
 - 2026-06-03: **Committed ad4672f** — [C_CAM] Phase 10 (full V4L2 control enumeration + auto-exposure). Review PASS, 173 pytest, live FPS 8.3→17.7 — claude-session
 - 2026-06-03: **C_CAM Phase 10 implemented** (the TODO filed earlier) — full typed V4L2 control enumeration (`_query_v4l2_controls_full`/`_parse_v4l2_ctrls_menus`, 12 vs 7 controls), `CameraControlInfo` +control_type/menu_items/active, `CameraService.set_control` (v4l2-ctl --set-ctrl), api capabilities/configure by-name, typed UI (app.js?v=6). **Live: auto_exposure=Manual → camera_fps 8.3→17.7** (solves the FPS finding). 173 pytest (+6), review PASS. Docs: PL_CAM Phase 10 DONE + C_CAM §2.1. Uncommitted — awaiting commit — claude-session
 - 2026-06-03: **Committed c627542** — Phase 5b UMat + C_SND MAD fix + C_PCR pre-correction perf + UI FPS badge + C_CAM TODO (one combined commit; tree entangled Phase 5b with session work in shared files). 167 pytest, all reviewed. Open: DEC_03 (pipeline granularity) → Increment 2 — claude-session
@@ -226,22 +264,4 @@
 - 2026-06-03: UI — added raw-camera FPS badge to the Original frame (`/api/stream/stats` now returns `camera_fps` from `CameraService.get_fps()`; app.js `#originalFps` in pollFps; app.js?v=5). Lets user compare raw vs processed FPS directly. Live: raw 20.0 / proc 19.9. 162 pytest — claude-session
 - 2026-06-03: MAD detector fix landed (C_SND_DEC_01→B): float box mean-AD scale; over-flag 44316→3078 live (~14%→~1%), pre_correction 41→35ms, recall 1.0; +2 tests, 162 pytest; review PASS; docs propagated. Open: user verify → commit — claude-session
 - 2026-06-03: Stream data-path profiled (live + instrumented chain) — confirmed user's hypothesis: serial single-thread chain (~119ms→8fps, "idle" = single-core illusion), UMAT worse (no residency), copies scale with resolution. Increment 1 landed: `to_uint8` single-pass + dropped redundant `pre_correct` copy (bit-identical, 160 pytest). Next: pipelining (concept/spec) — claude-session
-- 2026-06-03: MAD-detector alternatives benchmarked ([tests/benchmark_mad_alternatives.py]) — current over-flags (12.5%, prec 0.01) via uint8-MAD quantisation; B (float box mean-AD) faster+more precise, C (morph) best quality. Proposals → C_SND (§3.1.1a, DEC_01, plan backlog) + C_PO hotspot row; 12 correctness tests; 160 pytest. Proposal only (not implemented) — claude-session
-- 2026-06-03: PL_PO Phase 5b automated live verify PASS — server up (:8000), OpenCL/RTX live, UMAT dispatch + honest backend/transfer labelling confirmed via API, UMAT≡CPU max diff 1.3e-6. Minor deferred finding: validation report not serialized to payload. Open: user manual visual verify → then commit — claude-session
-- 2026-06-01: PL_PO Phase 5b implemented (uncommitted) — UMat hot-path (`umat_ops.py`) for UPSCALE/ACCUMULATION/RESTORATION-Wiener + `resolve_acceleration_plan` wired into `run_pipeline`; CPU fallback + opt-in numerical validation + transfer timing. 142 pytest pass (+18). Pending: pre-commit review + user live verify — claude-session
-- 2026-06-01: Committed **63c3767** — PL_PO Phase 5a (Level 1 foundation: GPU config + acceleration.py decision layer). Review PASS, 124 pytest. Next: Phase 5b (UMat wrappers + wire into pipeline, needs scope + live verify) — claude-session
-- 2026-06-01: Committed **03b7451** — PL_PO Phase 4 (timing report). Review PASS, 110 pytest. Level 0.5 complete (Phases 1–4). Remaining: Levels 1–2, Incremental SP/PL propagation — claude-session
-- 2026-06-01: PL_PO Phase 4 done (uncommitted) — timing report models + per-stage instrumentation in run_pipeline; 110 pytest. Pending pre-commit review + commit. Remaining: Levels 1–2, Incremental SP/PL propagation — claude-session
-- 2026-06-01: Committed **75660bc** — C_PO Level 0.5 (Phases 1–3) + SP_PO + PL_PO + Incremental axis. Review WARNINGS-only, 108 pytest. Remaining: PL_PO Phase 4 (timing report), Levels 1–2 — claude-session
-- 2026-06-01: Concept C_PO — added Incremental (dirty-region) axis (§3.1.7, DEC_02; reuse C_MOT block mask); concept-only, no spec/plan yet — claude-session
-- 2026-06-01: Level 0.5 Phase 3 — accumulation fusion wired (TILE, bit-exact); restoration/motion left serial (low benefit); 108 pytest pass — claude-session
-- 2026-06-01: PL_PO authored + Level 0.5 Phases 1–2 implemented (models config + parallel.py + 15 tests); 103 pytest pass; server restarted — claude-session
-- 2026-06-01: Subtask "SP_PO specification (Levels 0–2)" → done; SP_PO authored (draft), docs/_index.md + concept Specification link updated — claude-session
-- 2026-06-01: Subtask "Concept sync to current state" → done (concept body now reflects landed Level 0) — claude-session
-
-> Older entries (2026-05-21 task-creation + initial analysis) archived to `../session_history/session_2026-06-01.md`.
-- 2026-05-21: Concept C_PO written (draft) — claude-session
-- 2026-05-21: C_WUS updated to v1.9 — video stream mode, adaptive camera, pre-correction, AI correction, optional stages, UI layout — claude-session
-- 2026-05-21: SP_WUS updated to v1.12 — 8 new data structures, 6 new contracts, flexible pipeline stages, video stream API — claude-session
-- 2026-05-21: PL_WUS updated to v1.12 — 9 new phases (13-21): models, pre-correction, adaptive camera, FFT filter, AI correction, flexible orchestration, video stream, API, frontend — claude-session
-- 2026-05-21: Phases 13-21 implemented — new models, pre_correction.py, fft_filter.py, ai_correction.py, streaming.py, flexible pipeline, API stream endpoints, pipeline-ordered UI — claude-session
+> Older entries (2026-05-21 … 2026-06-03) archived to `../session_history/session_2026-06-01.md` and `../session_history/session_2026-06-10.md`.

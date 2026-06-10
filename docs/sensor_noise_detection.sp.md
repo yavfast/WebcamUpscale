@@ -388,7 +388,7 @@ Input:
 | image | ndarray[H, W, C] | yes | float32; значення ∈ [0.0, 1.0]; C ∈ {1, 3} |
 | config | NoiseDetectionConfig | yes | enabled == true |
 | profile | CalibrationProfile or null | no | Завантажений профіль для поточної камери |
-| frame_index | int | no | 0 | Номер кадру в поточній сесії (для adaptive_detection_interval) |
+| state | AdaptiveDefectState or null | no | null | Стрім-кеш детекції ([C_PO_03_01_10]): лічильник кадрів + кешовані координати дефектів + banding-вектори + noise_sigma. null (batch/one-shot) = повна детекція щовиклику |
 
 Output:
 | Field | Type | Description |
@@ -435,7 +435,19 @@ Processing logic (pseudocode):
 
         // [b] Adaptive hot/dead pixel detection (per R, G, B)
         runtime_defects = ZEROS_BOOL(H, W, C)
-        run_adaptive = config.adaptive_detection AND (frame_index % config.adaptive_detection_interval == 0)
+        // [C_PO_03_01_10] state.frame_index веде лічильник; без state — детекція щокадру.
+        // Кеш інвалідується зміною shape кадру або зовнішнім scene_change (state.invalidate()).
+        run_adaptive = config.adaptive_detection AND (state IS NULL OR state.defect_coords IS NULL
+                       OR config.adaptive_detection_interval <= 1
+                       OR state.frame_index % config.adaptive_detection_interval == 0)
+
+        IF config.adaptive_detection AND NOT run_adaptive:
+            // Між refresh-ами: вибіркова заміна лише за кешованими координатами.
+            // _median_at == значення cv2.medianBlur у цих пікселях (clamped border,
+            // непарне k² → точний елемент, та сама uint8-квантизація).
+            FOR c IN 0..C-1:
+                (ys, xs) = state.defect_coords[c]
+                result[ys, xs, c] = MEDIAN_AT(result[:, :, c], ys, xs, config.adaptive_window_size)
 
         IF run_adaptive:
             FOR c IN 0..C-1:
@@ -504,6 +516,9 @@ Processing logic (pseudocode):
         row_mag = null
         col_mag = null
         IF config.banding_correction:
+            // [C_PO_03_01_10] Зі state: повний перерахунок медіан лише раз на
+            // config.banding_refresh_interval кадрів; між ними — повторне застосування
+            // кешованих 1-D векторів корекції (два broadcast-віднімання на канал).
             FOR c IN 0..C-1:
                 // Row banding
                 row_medians = [MEDIAN(result[y, :, c]) FOR y IN 0..H-1]
@@ -1087,4 +1102,5 @@ State diagram:
 | 2026-05-22 | Initial version — 12 data structures, 11 contracts, per-camera calibration, 5 noise correction methods, .badpixels export |
 | 2026-05-22 | v1.1 — Review fixes: CameraIdSource promoted to standalone enum (SP_SND_01_03a). NoiseDetectionResult counting semantics clarified (defects_found = unique positions, per_channel_defects counts per channel independently). Extension of SP_WUS PreCorrectionConfig/Result formally documented |
 | 2026-05-23 | Implementation alignment — code restored to SP_SND_02_02 (MAD-relative adaptive detection via cv2.medianBlur on |x − med|; vectorized hot+dead per channel). Row/column banding correction and flat-field normalization wired into `detect_and_correct_noise` and `pre_correct_image(flat_field=...)`. Helper `get_calibration_arrays()` returns `(dark, mask, flat)` for pipeline/streaming. No spec changes — clarification only |
+| 2026-06-10 | [C_PO_03_01_10] Stream throttle realized — `adaptive_detection_interval` (specified 2026-05-22, до цього не споживався кодом) нарешті виконується: новий `AdaptiveDefectState` (frame_index → замінив параметр frame_index у контракті; кешовані координати дефектів, banding-вектори, noise_sigma), вибіркова заміна `_median_at` (біт-у-біт із medianBlur у дефектних пікселях; на статичному кадрі вихід ідентичний повній детекції), новий config-поле `banding_refresh_interval` (default 1 = поточна поведінка), known-defect replacement [b] тепер теж вибірковий (без повнокадрового medianBlur — і в batch). NoiseDetectionResult.noise_sigma (середній local_mad) експортується для StreamSceneState [C_PO_03_01_11]. Виміряно: detection+banding 32.7→8.0 мс @640×480 (int=10). Тести: tests/test_param_reuse.py |
 | 2026-06-03 | SP_SND_02_02 scale estimator updated ([C_SND_DEC_01]): `local_mad` now float box mean-abs-dev (0.845·meanAD) instead of uint8 median-of-abs-dev — the latter over-flagged clean frames (~12-14 %, real-frame 14.4 %→0.18 %). `local_median` unchanged. Pseudocode updated; behaviour-changing (research project, no bit-exact constraint) |

@@ -784,14 +784,16 @@ def _resize(image: np.ndarray, scale_factor: int) -> np.ndarray:
 
 
 def _optional_denoise(image: np.ndarray, enabled: bool, sigma_color: float) -> np.ndarray:
-    array = to_float32(image)
+    # [C_PO_03_01_09] float32 fast-path: the compat chain re-ran to_float32 (a full
+    # clip-copy) at every helper hop on already-normalized data.
+    array = image if image.dtype == np.float32 else to_float32(image)
     if not enabled:
         return array
     return clip_image(cv2.bilateralFilter(array, d=5, sigmaColor=sigma_color, sigmaSpace=3.0))
 
 
 def _edge_weight(image: np.ndarray) -> np.ndarray:
-    array = to_float32(image)
+    array = image if image.dtype == np.float32 else to_float32(image)
     if array.shape[2] == 1:
         gray = array[..., 0]
     else:
@@ -803,7 +805,7 @@ def _edge_weight(image: np.ndarray) -> np.ndarray:
 
 
 def _detail_boost(image: np.ndarray, amount: float, sigma: float = 0.85) -> np.ndarray:
-    array = to_float32(image)
+    array = image if image.dtype == np.float32 else to_float32(image)
     blurred = cv2.GaussianBlur(array, (0, 0), sigma)
     if blurred.ndim == 2:
         blurred = blurred[..., np.newaxis]
@@ -812,7 +814,7 @@ def _detail_boost(image: np.ndarray, amount: float, sigma: float = 0.85) -> np.n
 
 
 def _luma_upscale(image: np.ndarray, scale_factor: int, detail_amount: float, detail_sigma: float) -> np.ndarray:
-    array = to_float32(image)
+    array = image if image.dtype == np.float32 else to_float32(image)
     if array.shape[2] == 1:
         return _detail_boost(_resize(array, scale_factor), detail_amount, sigma=detail_sigma)
 
@@ -825,7 +827,9 @@ def _luma_upscale(image: np.ndarray, scale_factor: int, detail_amount: float, de
     upscaled_cr = _resize(cr_channel[..., np.newaxis], scale_factor)[..., 0]
     upscaled_cb = _resize(cb_channel[..., np.newaxis], scale_factor)[..., 0]
 
-    merged = np.stack([upscaled_luma, upscaled_cr, upscaled_cb], axis=-1).astype(np.float32)
+    # [C_PO_03_01_09] cv2.merge — channels are already float32; np.stack + astype paid
+    # an extra full-frame copy at upscaled resolution.
+    merged = cv2.merge([upscaled_luma, upscaled_cr, upscaled_cb])
     return clip_image(cv2.cvtColor(merged, cv2.COLOR_YCrCb2RGB))
 
 

@@ -8,7 +8,7 @@ import time
 import numpy as np
 
 from .models import PreCorrectionConfig, PreCorrectionResult
-from .noise_detection import detect_and_correct_noise
+from .noise_detection import AdaptiveDefectState, detect_and_correct_noise
 from .utils import to_float32
 
 logger = logging.getLogger(__name__)
@@ -51,6 +51,9 @@ def pre_correct_image(
     dark_frame: np.ndarray | None = None,
     defect_mask: np.ndarray | None = None,
     flat_field: np.ndarray | None = None,
+    *,
+    detection_state: "AdaptiveDefectState | None" = None,
+    param_state: dict | None = None,
 ) -> PreCorrectionResult:
     """Apply software pre-correction: [defect removal] → WB → exposure → tone curve → auto-levels.
 
@@ -77,10 +80,25 @@ def pre_correct_image(
     def _subsample_mean() -> np.ndarray:
         return result[::step, ::step].mean(axis=(0, 1))
 
+    # [C_PO_DEC_06] Opt-in EMA smoothing of estimated correction parameters across
+    # frames: eff = (1−s)·new + s·prev. Active only when the caller owns a state dict
+    # AND param_smoothing > 0 — otherwise a pass-through (bit-exact current behavior).
+    # The stream clears the dict on scene_change so the params re-lock immediately.
+    s_param = float(config.param_smoothing)
+
+    def _smooth(key: str, value):
+        if param_state is None or s_param <= 0.0:
+            return value
+        prev = param_state.get(key)
+        new = value if prev is None else (1.0 - s_param) * value + s_param * prev
+        param_state[key] = new
+        return new
+
     # [0] Sensor defect removal — first step, before all other corrections
     if config.noise_detection is not None and config.noise_detection.enabled:
         nr, _ = detect_and_correct_noise(
-            result, config.noise_detection, dark_frame, defect_mask, flat_field
+            result, config.noise_detection, dark_frame, defect_mask, flat_field,
+            state=detection_state,
         )
         result = nr.image
         noise_result = nr
@@ -104,6 +122,8 @@ def pre_correct_image(
             gains = gains * (float(np.dot(mean_ch, _LUMA)) / luma_after)
         lo, hi = 1.0 / config.wb_gain_limit, config.wb_gain_limit
         gains = np.clip(gains, lo, hi)
+        # Smoothing after the clamp: a convex combination of in-bounds gains stays in bounds.
+        gains = np.asarray(_smooth("wb_gains", gains), dtype=np.float32)
         wb_gains = (float(gains[0]), float(gains[1]), float(gains[2]))
         result *= gains[np.newaxis, np.newaxis, :]  # in-place — result is ours
         mean_ch = mean_ch * gains  # propagate through the linear gain (mean is linear)
@@ -146,12 +166,12 @@ def pre_correct_image(
         # damped toward identity and with manual gamma folded in, then clamped.
         p = float(np.log(config.tone_target) / np.log(m))
         p_eff = 1.0 + config.tone_strength * (p - 1.0)
-        p_eff = float(np.clip(p_eff * config.gamma_target, 0.4, 2.5))
+        p_eff = float(_smooth("tone_p_eff", float(np.clip(p_eff * config.gamma_target, 0.4, 2.5))))
         applied_gamma = p_eff
         # sine inverse-S amplitude, adaptive to how much the scene sits at the edges
         p_dark = float(np.mean(l_samp < 0.15))
         p_bright = float(np.mean(l_samp > 0.85))
-        a = config.tone_compression * min(1.0, max(0.0, p_dark + p_bright))
+        a = float(_smooth("tone_amplitude", config.tone_compression * min(1.0, max(0.0, p_dark + p_bright))))
         two_pi = float(2.0 * np.pi)
         # [PL_PCR perf] Sample T(L) into a LUT (1024 power+sin evals, negligible) and map the
         # full frame by index — replaces per-pixel np.power+np.sin over the luma. The curve is
@@ -186,8 +206,8 @@ def pre_correct_image(
     # [PL_PCR perf] stretch + blend collapse to one affine map result·A + B, applied in-place.
     if config.auto_levels:
         sample = result[::step, ::step]
-        low = float(np.percentile(sample, config.levels_clip_percent))
-        high = float(np.percentile(sample, 100.0 - config.levels_clip_percent))
+        low = float(_smooth("levels_low", float(np.percentile(sample, config.levels_clip_percent))))
+        high = float(_smooth("levels_high", float(np.percentile(sample, 100.0 - config.levels_clip_percent))))
         span = high - low
         if span > 1e-6:
             out_lo = config.levels_headroom

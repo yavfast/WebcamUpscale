@@ -161,6 +161,18 @@ Note: AI_CORRECTION/PRE_CORRECTION not timed (outside the SP_PO_01_15 accelerate
 > `workers=` arg, not via `single_thread_backends`' main-thread `set_workers(1)` context
 > (not reliably thread-local across the pool). cv2's `setNumThreads(1)` guard is fine as-is.
 
+### Phase 7 — Param-reuse + Scene-state axes (first increment) [DONE]
+
+**Depends on:** — (orthogonal to Levels 0–2)
+**Implements:** [C_PO_03_01_09..11](./pipeline_optimization.concept.md#C_PO_03_01_09), DEC_04=A / DEC_05=B / DEC_06=B (developer-approved 2026-06-10)
+
+- **Copy sweep [DONE]** — `clip_image`/model-validators float32 fast-path (2 приховані копії/кадр), redundant `to_float32` у restoration/shader-compat, `dstack→cv2.merge` ×3, radial-mask cache (restoration + fft_filter), rolling-mean/weighted luma via dot, selective `_median_at` у known-defect replacement, `np.copyto` у block-detector EMA. Bit-exact (183 наявні тести зелені без змін).
+- **Defect/banding throttle [DONE]** — `AdaptiveDefectState` (noise_detection.py): детекція раз на `adaptive_detection_interval` (нарешті споживається), між refresh-ами вибіркова заміна за кешованими координатами (статичний кадр → біт-у-біт із повною детекцією); banding-вектори кешуються (`banding_refresh_interval`, default 1 = off). Виміряно: 32.7→8.0 мс @640×480 (4.1×), 272→72 мс @1080p (int=10).
+- **StreamSceneState [DONE]** — `scene_state.py` (DEC_04 A): rolling mean_luma/noise_sigma/focus_score/motion_ratio + `scene_change` (luma-jump, motion-spike, config-update, shape-change); wired у `_processing_loop` як інвалідація кешів (DEC_05 B) + `/api/stream/stats.scene_state`. Producers безкоштовні: noise_sigma — байпродукт MAD, focus — з revert-guard, motion_ratio — з блок-гейту.
+- **Param smoothing [DONE]** — `PreCorrectionConfig.param_smoothing` (DEC_06 B, default 0.0 = bit-exact off): EMA по WB gains / tone p_eff+amplitude / levels-перцентилях; стан скидається на scene_change.
+- Тести: tests/test_param_reuse.py (9) + tests/test_scene_state.py (5); 197 pytest.
+- **Deferred у наступні інкременти:** JPEG-кеш per frame_number (multi-client encode), ROLLING_SUBPIXEL інкрементальна фузія, scene-state споживачі №2-4 (Wiener SNR з noise_sigma, PSF throttle, AI-гейтинг), LUT-кеш за квантованим vmax.
+
 ### Phase 6 — Level 2: GPU-resident pipeline [BACKLOG]
 
 **Depends on:** Phase 5
@@ -172,7 +184,7 @@ Note: AI_CORRECTION/PRE_CORRECTION not timed (outside the SP_PO_01_15 accelerate
 
 - Level 2 GPU-resident pipeline (Phase 6) — research-stage, behind DEC_05.
 - FFT_FILTER (homomorphic/bandpass) CHANNEL parallelism — clean per-channel target on full RGB; deferred (optional stage, only when enabled + a measured bottleneck).
-- PRE_CORRECTION [DONE — measured bottleneck, 2026-06-01]: MAD medianBlur f32→uint8 (~2.5×/call); debanding (np.median) channel-parallel via `parallel_channels(guard=False)` (cv2 already multi-threads medianBlur, so only the non-cv2 debanding benefits from channel splitting). 640×480 pre_correction ~57→40 ms, bit-exact. **Open follow-ups:** (a) ~24 ms MAD floor → needs algorithmic change (downscaled detection or throttle every N frames), not threading; (b) MAD over-flagging (~92% pixels) is a per-scene threshold tuning issue (quality, not speed).
+- PRE_CORRECTION [DONE — measured bottleneck, 2026-06-01]: MAD medianBlur f32→uint8 (~2.5×/call); debanding (np.median) channel-parallel via `parallel_channels(guard=False)` (cv2 already multi-threads medianBlur, so only the non-cv2 debanding benefits from channel splitting). 640×480 pre_correction ~57→40 ms, bit-exact. **Open follow-ups:** (a) ~~24 ms MAD floor~~ [DONE 2026-06-10 — Phase 7 throttle: detection every N frames + selective replacement]; (b) MAD over-flagging (~92% pixels) is a per-scene threshold tuning issue (quality, not speed).
 - CAMERA_CONFIG / AI_CORRECTION parallelism — only if a measured bottleneck appears (minimality).
 
 ## Design Decisions  {#PL_PO_DEC}
@@ -215,6 +227,7 @@ Note: AI_CORRECTION/PRE_CORRECTION not timed (outside the SP_PO_01_15 accelerate
 
 | Date | Change |
 |------|--------|
+| 2026-06-10 | Phase 7 (Param-reuse + Scene-state, first increment) — copy sweep + AdaptiveDefectState throttle/selective replacement + StreamSceneState + param_smoothing. DEC_04/05/06 resolved (A/B/B). Noise stage 32.7→8.0 мс @640×480. 197 pytest (+14) |
 | 2026-06-01 | Initial plan — 7 phases (0 done, 1–4 Level 0.5, 5 Level 1, 6 Level 2 backlog). Tech decisions: ThreadPoolExecutor, centralized `parallel.py`, oversubscription guard via cv2.setNumThreads/scipy.set_workers. DEC_01 (threads) + DEC_02 (helper module) |
 | 2026-06-01 | Phases 1–3 implemented. Phase 3 scope refined by a code finding: RESTORATION is luma-only (CHANNEL no-op) and MOTION is grayscale → wired only ACCUMULATION fusion (TILE, bit-exact); FFT_FILTER CHANNEL moved to backlog. 108 pytest pass |
 | 2026-06-01 | Phase 4 implemented — StageBackend/StageTiming/PipelineTimingReport models + per-stage timing in run_pipeline (attached to PipelineExecutionResult.timing); accumulation tagged CPU_PARALLEL+grain when enabled. 110 pytest pass |

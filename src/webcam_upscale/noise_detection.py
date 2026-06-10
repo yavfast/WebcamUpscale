@@ -170,10 +170,13 @@ def _debande_channel(
     channel: np.ndarray,
     min_threshold: float,
     max_correction: float,
-) -> tuple[np.ndarray, float, float]:
+) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
     """Row/column median offset removal for a single channel.
 
-    Returns (corrected_channel, row_magnitude, col_magnitude).
+    Returns (corrected_channel, row_correction, col_correction) — the 1-D
+    correction vectors are returned (not just their magnitudes) so a stream-side
+    cache ([C_PO_03_01_10]) can re-apply them on throttled frames without paying
+    the four full-frame `np.median` reductions.
     """
     # Row banding: per-row median minus global median of rows
     row_medians = np.median(channel, axis=1)
@@ -197,9 +200,67 @@ def _debande_channel(
     ).astype(np.float32)
     corrected = corrected - col_correction[np.newaxis, :]
 
-    row_mag = float(np.mean(np.abs(row_correction)))
-    col_mag = float(np.mean(np.abs(col_correction)))
-    return corrected, row_mag, col_mag
+    return corrected, row_correction, col_correction
+
+
+def _median_at(
+    channel: np.ndarray,
+    ys: np.ndarray,
+    xs: np.ndarray,
+    ksize: int,
+    *,
+    quantize_u8: bool,
+) -> np.ndarray:
+    """[C_PO_03_01_10] Median of the k×k neighborhood at selected pixels only.
+
+    Selective replacement for sparse defect coordinates: O(k²·n) gathers for n
+    pixels instead of a full-frame median filter O(k²·H·W). Matches the
+    corresponding `cv2.medianBlur` value at those pixels exactly: clamped
+    indices == BORDER_REPLICATE, odd k² sample count → `np.median` picks the
+    same element, and `quantize_u8=True` reproduces the uint8-domain median
+    (same `(x*255).astype(uint8)` truncation) used by the adaptive detector.
+    """
+    h, w = channel.shape
+    r = ksize // 2
+    offs = np.arange(-r, r + 1)
+    yy = np.clip(ys[None, :] + offs[:, None], 0, h - 1)  # (k, n)
+    xx = np.clip(xs[None, :] + offs[:, None], 0, w - 1)  # (k, n)
+    win = channel[yy[:, None, :], xx[None, :, :]].reshape(ksize * ksize, -1)
+    win = np.clip(win, 0.0, 1.0)
+    if quantize_u8:
+        win_u8 = (win * 255.0).astype(np.uint8)
+        return (np.median(win_u8, axis=0) / 255.0).astype(np.float32)
+    return np.median(win, axis=0).astype(np.float32)
+
+
+class AdaptiveDefectState:
+    """[C_PO_03_01_10] Stream-side cache of adaptive-detection byproducts between
+    refresh frames.
+
+    Sensor defects and banding offsets are temporally stable for a static scene,
+    so the stream reruns full detection only every `adaptive_detection_interval`
+    (resp. `banding_refresh_interval`) frames; in between, defect pixels are
+    re-replaced selectively at the cached coordinates and the cached banding
+    vectors are re-applied. Invalidation: frame-shape change or an external
+    scene-change signal ([C_PO_DEC_05] option B). Batch/one-shot callers simply
+    pass no state and keep per-call full detection.
+    """
+
+    def __init__(self) -> None:
+        self.frame_index = 0
+        self.shape: tuple[int, int, int] | None = None
+        # Per-channel (ys, xs) defect coordinates from the last full detection.
+        self.defect_coords: list[tuple[np.ndarray, np.ndarray]] | None = None
+        # Per-channel (row_correction, col_correction) from the last banding pass.
+        self.banding: list[tuple[np.ndarray, np.ndarray]] | None = None
+        self.noise_sigma: float | None = None
+
+    def invalidate(self) -> None:
+        self.frame_index = 0
+        self.shape = None
+        self.defect_coords = None
+        self.banding = None
+        self.noise_sigma = None
 
 
 def detect_and_correct_noise(
@@ -208,6 +269,8 @@ def detect_and_correct_noise(
     dark_frame: np.ndarray | None = None,
     defect_mask: np.ndarray | None = None,
     flat_field: np.ndarray | None = None,
+    *,
+    state: AdaptiveDefectState | None = None,
 ) -> tuple[NoiseDetectionResult, None]:
     """[SP_SND_02_02] Sensor noise compensation pipeline.
 
@@ -221,12 +284,21 @@ def detect_and_correct_noise(
     # medians/channel) are independent per RGB channel → run them concurrently (bit-exact,
     # ~3× on the heavy stages). Skip the pool overhead on small frames.
     workers = resolve_workers(None) if (h * w) >= 100_000 else 1
+    # Working buffer: the copy is the function's mutation sandbox — callers may
+    # reuse their input across calls (e.g. repeated detection on the same frame),
+    # so in-place mutation of `image` is not part of the contract.
     result = image.astype(np.float32, copy=True)
     dark_frame_applied = False
     flat_field_applied = False
     banding_corrected = False
     row_mag_total: float | None = None
     col_mag_total: float | None = None
+    noise_sigma: float | None = None
+
+    # [C_PO_03_01_10] Throttle bookkeeping — a shape change invalidates every cache.
+    if state is not None and state.shape != (h, w, c):
+        state.invalidate()
+        state.shape = (h, w, c)
 
     # [a] Dark frame subtraction — removes per-pixel offset FPN
     if dark_frame is not None and config.dark_frame_subtraction:
@@ -240,50 +312,90 @@ def detect_and_correct_noise(
 
     # [b] Replace known defects from calibration map first so they don't
     #     bias the adaptive median in step [c].
+    #     [C_PO_03_01_10] The replacement value is only needed AT the defect
+    #     coordinates — a full-frame float medianBlur to read a handful of pixels
+    #     was pure waste (in batch mode too). _median_at(quantize_u8=False)
+    #     reproduces the float medianBlur value exactly (clamped border, odd k²).
     if defect_mask is not None and defect_mask.shape == result.shape:
         for ch in range(c):
             ch_mask = defect_mask[:, :, ch]
             if ch_mask.any():
-                med = cv2.medianBlur(np.clip(result[:, :, ch], 0.0, 1.0), ksize)
-                result[:, :, ch] = np.where(ch_mask, med, result[:, :, ch])
-                per_channel_defects[ch] += int(ch_mask.sum())
+                ys, xs = np.nonzero(ch_mask)
+                result[ys, xs, ch] = _median_at(
+                    result[:, :, ch], ys, xs, ksize, quantize_u8=False
+                )
+                per_channel_defects[ch] += int(ys.size)
                 any_defect |= ch_mask
 
     # [c] Adaptive MAD-relative detection per channel — locally adaptive
     #     threshold suppresses random hot/dead pixels without flagging
     #     legitimate scene detail.
     if config.adaptive_detection:
-        hot_k = float(config.hot_threshold)
-        dead_k = float(config.dead_threshold)
-        dark_level = float(config.dark_level)
-        min_mad = float(config.min_mad)
+        # [C_PO_03_01_10] Stream throttle: defects are static per camera, so with a
+        # `state` the full detection (2 filter passes/channel) runs only every
+        # `adaptive_detection_interval` frames; in between, only the cached defect
+        # coordinates are re-replaced via the selective median (~O(defects), not O(H·W)).
+        interval = int(config.adaptive_detection_interval)
+        cached_coords = state.defect_coords if state is not None else None
+        detect_now = (
+            state is None
+            or cached_coords is None
+            or interval <= 1
+            or state.frame_index % interval == 0
+        )
+        if detect_now:
+            hot_k = float(config.hot_threshold)
+            dead_k = float(config.dead_threshold)
+            dark_level = float(config.dark_level)
+            min_mad = float(config.min_mad)
 
-        # [C_SND_DEC_01] The scale (MAD) is estimated in FLOAT, not uint8. The old
-        # `medianBlur(mad_u8)` quantised small abs-deviations to ~0 → they hit the
-        # min_mad floor → almost every pixel read as a huge deviation (measured:
-        # 12.5% of a *clean* frame flagged, precision 0.01). A separable float box
-        # mean-absolute-deviation (cv2.blur) avoids the quantisation, is cheaper than
-        # a second median, and approximates MAD via meanAD×0.845 (for Gaussian noise
-        # MAD=0.6745σ, meanAD=0.7979σ → MAD≈0.845·meanAD), so hot/dead_threshold keep
-        # their "number of MADs" meaning. local_med stays a uint8 median — it is the
-        # baseline + the defect replacement value, where ±1/255 quantisation is
-        # harmless. See benchmark tests/benchmark_mad_alternatives.py.
-        MEANAD_TO_MAD = 0.845
-        for ch in range(c):
-            channel = np.clip(result[:, :, ch], 0.0, 1.0)
-            local_med = cv2.medianBlur((channel * 255.0).astype(np.uint8), ksize).astype(np.float32) / 255.0
-            abs_dev = np.abs(channel - local_med)
-            local_mad = np.maximum(cv2.blur(abs_dev, (ksize, ksize)) * MEANAD_TO_MAD, min_mad)
-            deviation = abs_dev / local_mad
+            # [C_SND_DEC_01] The scale (MAD) is estimated in FLOAT, not uint8. The old
+            # `medianBlur(mad_u8)` quantised small abs-deviations to ~0 → they hit the
+            # min_mad floor → almost every pixel read as a huge deviation (measured:
+            # 12.5% of a *clean* frame flagged, precision 0.01). A separable float box
+            # mean-absolute-deviation (cv2.blur) avoids the quantisation, is cheaper than
+            # a second median, and approximates MAD via meanAD×0.845 (for Gaussian noise
+            # MAD=0.6745σ, meanAD=0.7979σ → MAD≈0.845·meanAD), so hot/dead_threshold keep
+            # their "number of MADs" meaning. local_med stays a uint8 median — it is the
+            # baseline + the defect replacement value, where ±1/255 quantisation is
+            # harmless. See benchmark tests/benchmark_mad_alternatives.py.
+            MEANAD_TO_MAD = 0.845
+            coords: list[tuple[np.ndarray, np.ndarray]] = []
+            sigma_acc = 0.0
+            for ch in range(c):
+                channel = np.clip(result[:, :, ch], 0.0, 1.0)
+                local_med = cv2.medianBlur((channel * 255.0).astype(np.uint8), ksize).astype(np.float32) / 255.0
+                abs_dev = np.abs(channel - local_med)
+                local_mad = np.maximum(cv2.blur(abs_dev, (ksize, ksize)) * MEANAD_TO_MAD, min_mad)
+                # [C_PO_03_01_11] Free byproduct: the mean local scale ≈ the frame's
+                # noise sigma — exported for StreamSceneState.
+                sigma_acc += float(local_mad.mean())
+                deviation = abs_dev / local_mad
 
-            hot_mask = (deviation > hot_k) & (channel > local_med)
-            dead_mask = (deviation > dead_k) & (channel < local_med) & (channel < dark_level)
-            defect = hot_mask | dead_mask
+                hot_mask = (deviation > hot_k) & (channel > local_med)
+                dead_mask = (deviation > dead_k) & (channel < local_med) & (channel < dark_level)
+                defect = hot_mask | dead_mask
 
-            if defect.any():
-                result[:, :, ch] = np.where(defect, local_med, result[:, :, ch])
-                per_channel_defects[ch] += int(defect.sum())
-                any_defect |= defect
+                ys, xs = np.nonzero(defect)
+                coords.append((ys, xs))
+                if ys.size:
+                    result[ys, xs, ch] = local_med[ys, xs]
+                    per_channel_defects[ch] += int(ys.size)
+                    any_defect |= defect
+            noise_sigma = sigma_acc / c
+            if state is not None:
+                state.defect_coords = coords
+                state.noise_sigma = noise_sigma
+        else:
+            assert cached_coords is not None and state is not None
+            for ch, (ys, xs) in enumerate(cached_coords):
+                if ys.size:
+                    result[ys, xs, ch] = _median_at(
+                        result[:, :, ch], ys, xs, ksize, quantize_u8=True
+                    )
+                    per_channel_defects[ch] += int(ys.size)
+                    any_defect[ys, xs] = True
+            noise_sigma = state.noise_sigma
 
     # [d] Flat-field normalization — removes per-pixel gain FPN + vignette
     if flat_field is not None and config.flat_field_correction:
@@ -296,31 +408,62 @@ def detect_and_correct_noise(
     #     Critical for closed-lens / low-light: CMOS sensors always exhibit
     #     row or column FPN that single-pixel median cannot remove.
     if config.banding_correction:
-        def _deband(ch: int):
-            return _debande_channel(
-                result[:, :, ch],
-                config.min_banding_threshold,
-                config.max_banding_correction,
-            )
-
+        # [C_PO_03_01_10] Banding offsets drift slowly (readout FPN): with a `state`,
+        # the four full-frame np.median reductions per channel run only every
+        # `banding_refresh_interval` frames; in between the cached 1-D correction
+        # vectors are re-applied (two broadcast subtractions per channel).
+        refresh = int(config.banding_refresh_interval)
+        cached_banding = state.banding if state is not None else None
+        compute_now = (
+            state is None
+            or cached_banding is None
+            or refresh <= 1
+            or state.frame_index % refresh == 0
+        )
         row_mags: list[float] = []
         col_mags: list[float] = []
-        # guard=False: debanding is pure np.median (GIL-releasing, no internal threads),
-        # so channel-splitting without pinning cv2 gives ~3× (measured 31→11 ms).
-        for ch, (corrected, rmag, cmag) in enumerate(parallel_channels(_deband, c, workers=workers, guard=False)):
-            result[:, :, ch] = corrected
-            row_mags.append(rmag)
-            col_mags.append(cmag)
-        result = np.clip(result, 0.0, 1.0)
-        banding_corrected = True
+        if compute_now:
+            def _deband(ch: int):
+                return _debande_channel(
+                    result[:, :, ch],
+                    config.min_banding_threshold,
+                    config.max_banding_correction,
+                )
+
+            # guard=False: debanding is pure np.median (GIL-releasing, no internal threads),
+            # so channel-splitting without pinning cv2 gives ~3× (measured 31→11 ms).
+            corrections: list[tuple[np.ndarray, np.ndarray]] = []
+            for ch, (corrected, row_corr, col_corr) in enumerate(
+                parallel_channels(_deband, c, workers=workers, guard=False)
+            ):
+                result[:, :, ch] = corrected
+                corrections.append((row_corr, col_corr))
+                row_mags.append(float(np.mean(np.abs(row_corr))))
+                col_mags.append(float(np.mean(np.abs(col_corr))))
+            if state is not None:
+                state.banding = corrections
+        else:
+            assert cached_banding is not None
+            for ch, (row_corr, col_corr) in enumerate(cached_banding):
+                chan = result[:, :, ch]
+                chan -= row_corr[:, np.newaxis]
+                chan -= col_corr[np.newaxis, :]
+                row_mags.append(float(np.mean(np.abs(row_corr))))
+                col_mags.append(float(np.mean(np.abs(col_corr))))
+        banding_corrected = True  # final in-place clip below covers the banding deltas
         row_mag_total = float(np.mean(row_mags)) if row_mags else 0.0
         col_mag_total = float(np.mean(col_mags)) if col_mags else 0.0
 
     defects_found = int(any_defect.sum())
+    if state is not None:
+        state.frame_index += 1
     elapsed = time.perf_counter() - start
 
+    # [C_PO_03_01_09] Clip in place — `result` is the function's own working buffer;
+    # the model validator no longer pays the astype copy for float32 input.
+    np.clip(result, 0.0, 1.0, out=result)
     noise_result = NoiseDetectionResult(
-        image=np.clip(result, 0.0, 1.0),
+        image=result,
         defects_found=defects_found,
         defects_corrected=defects_found,
         per_channel_defects=tuple(per_channel_defects),
@@ -329,6 +472,7 @@ def detect_and_correct_noise(
         banding_corrected=banding_corrected,
         row_banding_magnitude=row_mag_total,
         col_banding_magnitude=col_mag_total,
+        noise_sigma=noise_sigma,
         processing_time_sec=elapsed,
     )
 

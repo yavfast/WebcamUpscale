@@ -35,8 +35,10 @@ from .models import (
     StreamConfig,
     resolve_mode_to_stages,
 )
+from .noise_detection import AdaptiveDefectState
 from .pre_correction import pre_correct_image
 from .restoration import estimate_psf, restore_image
+from .scene_state import StreamSceneState
 from .umat_ops import StageOps, run_with_cpu_fallback
 
 TYPE_CHECKING = False
@@ -62,6 +64,9 @@ class StreamStats:
     # [SP_PO_01_10] EMA-smoothed per-stage profiling: name → {ms, backend, transfer_ms}.
     # Updated each frame in _processing_loop; surfaced via /api/stream/stats.
     stage_timings: dict[str, dict] = field(default_factory=dict)
+    # [C_PO_03_01_11] StreamSceneState snapshot (mean_luma / noise_sigma / focus /
+    # motion_ratio / scene_change) — surfaced via /api/stream/stats.
+    scene: dict = field(default_factory=dict)
 
 
 class RollingAccumulator:
@@ -102,6 +107,9 @@ class RollingAccumulator:
         # [SP_TAC_02_02] Block-motion gate state — default None (no gating)
         self._block_motion_config: "BlockMotionConfig | None" = None
         self._block_detector: "BlockMotionDetector | None" = None
+        # [C_PO_03_01_11] Motion ratio of the most recent update() (None when the
+        # gate is off / warming up) — read by the loop for StreamSceneState.
+        self.last_motion_ratio: float | None = None
         self.apply_block_motion(config.block_motion)
 
     def _make_dead_zone(
@@ -159,10 +167,21 @@ class RollingAccumulator:
         for _ in range(len(self._window)):
             self._window_masks.append(None)
 
+    # ITU-R 601 luma weights — identical to the Y row of cv2 RGB2YCrCb for float input.
+    _LUMA_WEIGHTS = np.array([0.299, 0.587, 0.114], dtype=np.float32)
+
     @staticmethod
     def _rgb_to_ycrcb(rgb: np.ndarray) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
         ycrcb = cv2.cvtColor(rgb, cv2.COLOR_RGB2YCrCb)
         return ycrcb[..., 0], ycrcb[..., 1], ycrcb[..., 2]
+
+    @classmethod
+    def _rgb_luma(cls, rgb: np.ndarray) -> np.ndarray:
+        # [C_PO_03_01_09] The rolling-mean/weighted paths need ONLY the Y channel of
+        # the blended RGB — a dot product replaces the full 3-channel cvtColor pass
+        # (Cr/Cb of the mean were discarded). Same coefficients as cv2's float path;
+        # difference is float summation order (≤ a few ulp).
+        return rgb @ cls._LUMA_WEIGHTS
 
     @staticmethod
     def _ycrcb_to_rgb(y: np.ndarray, cr: np.ndarray, cb: np.ndarray) -> np.ndarray:
@@ -180,13 +199,16 @@ class RollingAccumulator:
 
         # [SP_TAC_02_02] Streaming block-motion gate (single detector, optional)
         zone_mask: np.ndarray | None = None
+        self.last_motion_ratio = None
         if self._block_detector is not None:
             # Detector expects uint8 RGB; reconstruct from the float32 input.
             frame_uint8 = (np.clip(f, 0.0, 1.0) * 255.0).astype(np.uint8)
             zone = self._block_detector.apply(frame_uint8)
             # Skip the mask on the first frame (no reference yet — empty mask).
-            if not zone.is_warmup and zone.mask.shape == f.shape[:2]:
-                zone_mask = zone.mask
+            if not zone.is_warmup:
+                self.last_motion_ratio = zone.motion_ratio
+                if zone.mask.shape == f.shape[:2]:
+                    zone_mask = zone.mask
 
         # Reset the dead-zone snapshot — only rolling strategies populate it.
         self._last_dead_zone = None
@@ -379,7 +401,7 @@ class RollingAccumulator:
         if rgb_mean.ndim < 3 or rgb_mean.shape[2] != 3:
             return rgb_mean
 
-        y_mean, _, _ = self._rgb_to_ycrcb(rgb_mean)
+        y_mean = self._rgb_luma(rgb_mean)
         _y_cur, cr_cur, cb_cur = self._rgb_to_ycrcb(frame)
         chroma_alpha = 1.0 / max(len(self._window) / self.CHROMA_FACTOR, 1.0)
         prev_cr, prev_cb = self._result_cr, self._result_cb
@@ -422,7 +444,7 @@ class RollingAccumulator:
         if rgb_w.ndim < 3 or rgb_w.shape[2] != 3:
             return rgb_w
 
-        y_w, _, _ = self._rgb_to_ycrcb(rgb_w)
+        y_w = self._rgb_luma(rgb_w)
         _y_cur, cr_cur, cb_cur = self._rgb_to_ycrcb(frame)
         chroma_alpha = weights[-1] * self.CHROMA_FACTOR
         prev_cr, prev_cb = self._result_cr, self._result_cb
@@ -559,6 +581,11 @@ class _StreamContext:
         self.config = config
         self.stages = config.stages if config.stages is not None else (resolve_mode_to_stages(config.mode) if config.mode else PipelineStageFlags())
         self._dark_frame_dirty = True
+        # [C_PO_DEC_05] Hot config update may change correction semantics — treat as
+        # a scene change so the parameter caches (defects/banding/smoothing) re-lock.
+        # Monotonic counter (not a bool flag): an update landing between the loop's
+        # read and clear can never be swallowed — the loop compares last-seen value.
+        self._param_caches_version = getattr(self, "_param_caches_version", 0) + 1
 
     # [SP_PO_01_10] EMA-smoothed per-stage profiling so the live display is stable
     # (raw per-frame timings jitter). α=0.25 → ~last-4-frame weighting.
@@ -697,6 +724,12 @@ class _StreamContext:
         accumulator = RollingAccumulator(self.stream_config)
         dark_frame, defect_mask, flat_field = self._load_calibration()
         self._dark_frame_dirty = False
+        # [C_PO_03_01_11] Per-stream rolling scene statistics + [C_PO_03_01_10]
+        # parameter caches (defect/banding throttle state, pre-correction smoothing).
+        scene = StreamSceneState()
+        defect_state = AdaptiveDefectState()
+        precorr_params: dict = {}
+        seen_caches_version = getattr(self, "_param_caches_version", 0)
 
         while not self._stop_event.is_set() or not self.input_queue.empty():
             if getattr(self, '_dark_frame_dirty', False):
@@ -740,6 +773,16 @@ class _StreamContext:
             try:
                 current = to_float32(frame.pixels)
 
+                # [C_PO_03_01_11] Scene statistics + cache-invalidation signal.
+                # [C_PO_DEC_05] option B: caches refresh on interval AND on scene_change.
+                cur_version = getattr(self, "_param_caches_version", 0)
+                if cur_version != seen_caches_version:
+                    seen_caches_version = cur_version
+                    scene.force_change()
+                if scene.begin_frame(current):
+                    defect_state.invalidate()
+                    precorr_params.clear()
+
                 # Pre-correction (defect removal + WB/gamma/levels)
                 if (stages.pre_correction and config.pre_correction is not None
                         and config.pre_correction.enabled):
@@ -747,12 +790,15 @@ class _StreamContext:
                     pc = pre_correct_image(
                         current, config.pre_correction,
                         dark_frame, defect_mask, flat_field,
+                        detection_state=defect_state,
+                        param_state=precorr_params,
                     )
                     current = pc.image
                     if pc.noise_result:
                         self.stats.noise_defects_found = pc.noise_result.defects_found
                         self.stats.noise_defects_corrected = pc.noise_result.defects_corrected
                         self.stats.dark_frame_applied = pc.noise_result.dark_frame_applied
+                        scene.report_noise_sigma(pc.noise_result.noise_sigma)
                     self._record_stage_timing("pre_correction", (time.perf_counter() - _t0) * 1000.0, "CPU")
 
                 # Rolling accumulation
@@ -777,6 +823,7 @@ class _StreamContext:
                     # if BlockMotionConfig differs from the previously applied one).
                     accumulator.apply_block_motion(sc.block_motion)
                     current = accumulator.update(current)
+                    scene.report_motion_ratio(accumulator.last_motion_ratio)
                     self._record_stage_timing("accumulation", (time.perf_counter() - _t0) * 1000.0, "CPU")
 
                 # [5] DeBlur — applied per-frame so the stream honours the UI
@@ -798,10 +845,19 @@ class _StreamContext:
                             config.restoration.psf_radius,
                         )
                     restoration_config = config.restoration
-                    current, _bk, _xfer = _dispatch(
-                        PipelineStage.RESTORATION,
-                        lambda ops: restore_image(current, restoration_config, psf, ops=ops).image,
-                    )
+                    # [C_PO_03_01_11] Capture the focus score the revert-guard already
+                    # measures — free input for StreamSceneState.
+                    _restore_focus: list[float] = []
+                    _restore_input = current
+
+                    def _run_restore(ops, _inp=_restore_input, _cfg=restoration_config, _psf=psf):
+                        res = restore_image(_inp, _cfg, _psf, ops=ops)
+                        _restore_focus.append(res.focus_after.score)
+                        return res.image
+
+                    current, _bk, _xfer = _dispatch(PipelineStage.RESTORATION, _run_restore)
+                    if _restore_focus:
+                        scene.report_focus(_restore_focus[-1])
                     self._record_stage_timing("deblur", (time.perf_counter() - _t0) * 1000.0, _bk, _xfer)
 
                 # Upscale
@@ -825,6 +881,7 @@ class _StreamContext:
                 now = time.monotonic()
                 self._fps_times.append(now)
                 self.stats.frame_number += 1
+                self.stats.scene = scene.snapshot()
                 self.output_buffer.swap(current, self.stats.frame_number)
 
                 if len(self._fps_times) >= 2:

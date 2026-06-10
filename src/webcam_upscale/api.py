@@ -762,6 +762,9 @@ def create_app(project_root: Path | None = None, output_root: Path | None = None
                 "camera_fps": camera_fps,
                 # [SP_PO_01_10] EMA-smoothed per-stage profiling (name → {ms, backend, transfer_ms})
                 "stage_timings": ctx.stats.stage_timings,
+                # [C_PO_03_01_11] Rolling scene statistics (mean_luma / noise_sigma /
+                # focus_score / motion_ratio / scene_change)
+                "scene_state": ctx.stats.scene,
             }
 
         try:

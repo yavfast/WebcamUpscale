@@ -110,7 +110,14 @@ def list_image_files(directory: str | Path) -> list[Path]:
 
 
 def clip_image(image: np.ndarray) -> np.ndarray:
-    return np.clip(to_float32(image), 0.0, 1.0)
+    # [C_PO_03_01_09] float32 fast-path: to_float32 on float32 input is itself a
+    # full-frame clip-copy, so clip(to_float32(x)) paid two copies per call on the
+    # stream hot path. One clip, same values. to_float32 output is already clipped,
+    # so the non-float32 branch needs no second clip either.
+    array = np.asarray(image)
+    if array.dtype == np.float32:
+        return np.clip(array, 0.0, 1.0)
+    return to_float32(array)
 
 
 def redact_stream_url(url: str | None) -> str | None:
