@@ -15,10 +15,11 @@ only lists what is active and what has recently completed.
 > ⏸ **C_SND** is paused: all subtasks done + committed (bc8f734), but `PL_SND`
 > plan is still `in-progress` (remaining phases incl. calibration UI wiring).
 > **C_PO**: L0+L0.5 landed, L1 (UMat) in verify (Phase 5b, c627542), L2 backlog.
-> 2026-06-10: axes §3.1.9–11 added AND implemented (PL_PO Phase 7, DEC_04/05/06 = A/B/B):
-> copy sweep + defect/banding throttle with selective median + StreamSceneState +
-> param_smoothing. 197 pytest; live pre_correction 37.3→16.5 ms, fps 20.8→29.7.
-> **Awaiting user manual visual verify → commit** (uncommitted working tree).
+> PL_PO Phase 7 (axes §3.1.9–11, DEC_04/05/06 = A/B/B) **committed 6e0e983** (2026-06-10):
+> copy sweep + defect/banding throttle + StreamSceneState + param_smoothing; live
+> pre_correction 37.3→16.5 ms, fps 20.8→29.7. Open increments: scene-state consumers
+> #2-4 (Wiener SNR / PSF throttle / AI gating), JPEG cache, SUBPIXEL incremental
+> fusion, DEC_03 stage-pipelining.
 
 ## Recently Completed
 

@@ -203,7 +203,7 @@
 ### Subtask: PL_PO Phase 7 — Param-reuse + Scene-state implementation (DEC_04/05/06 = A/B/B)
 
 - **Author:** claude-session
-- **Status:** review-pending
+- **Status:** done
 - **Goal:** Implement the developer-approved recommendations: copy sweep (§3.1.9 items 1–3, 7–8), AdaptiveDefectState throttle + selective `_median_at`, StreamSceneState hub + invalidation wiring, opt-in `param_smoothing`
 
 **Progress:**
@@ -215,7 +215,7 @@
 - [x] Docs: C_PO DECs resolved + changelog; SP_SND contract (state param, selective pseudocode); SP_PCR (param_smoothing); PL_PO Phase 7
 - [x] Clean-context review: PASS-with-warnings; applied 4 (dirty-flag race → monotonic counter, radial-cache cap 16→4, noise_sigma docstring, dropped redundant clip)
 - [x] Automated live verify: stream @ camera 0, interval=10 → pre_correction 16.5–18 ms @ 29.7 fps (camera-paced); interval=1 (old behavior) → 37.3 ms @ 20.8 fps (processing-bound); scene_state live (noise_sigma 0.0063 from MAD byproduct); hot-update mid-stream OK
-- [ ] User manual visual verify on live UI → commit approval
+- [x] User approved → **committed 6e0e983**
 
 **Activity:**
 - 2026-06-10: Formal /dev-flow review (2nd clean-context pass, post-fix tree): **PASS, no blocking**. All 4 applied fixes independently verified (monotonic counter race-free under GIL + lock-serialized writer; radial-cache cap functional; removed banding clip provably output-neutral). Spec/plan/rules compliance confirmed (hotpath-shape-derived-cache satisfied incl. measure-first). 5 cosmetic warnings (bare asserts on throttled paths, cap evicts shared base radial entry, throttled defects_found shows cached count in stats, compat-helpers contract narrowed to normalized-float32, changelog row ordering) — acknowledged, not blocking. 197 pytest re-confirmed
@@ -253,6 +253,7 @@
 
 ## Shared Activity Log
 
+- 2026-06-10: **Committed 6e0e983** — PL_PO Phase 7 (copy sweep + defect/banding throttle + StreamSceneState + param_smoothing). 2× review PASS, 197 pytest, live 37.3→16.5 ms / 20.8→29.7 fps. Next C_PO increments: scene-state consumers #2-4, JPEG cache, SUBPIXEL incremental fusion, DEC_03 stage-pipelining — claude-session
 - 2026-06-10: **PL_PO Phase 7 implemented** (DEC_04/05/06 resolved A/B/B per developer approval) — copy sweep + AdaptiveDefectState throttle/selective median + scene_state.py + param_smoothing. Review PASS (4 warnings applied), 197 pytest (+14), bench 32.7→8.0 ms @640×480, live 37.3→16.5 ms / 20.8→29.7 fps. Open: user manual visual verify → commit — claude-session
 - 2026-06-10: Algorithm-review concept increment (doc-only): C_PO status sync (L0.5 landed / L1 in verify) + new §3.1.9 data-path audit + §3.1.10 Param-reuse axis + §3.1.11 StreamSceneState axis + DEC_04/05/06 open → awaiting developer decisions. Log overflow archived to session_history/session_2026-06-10.md — claude-session
 - 2026-06-03: **Committed ad4672f** — [C_CAM] Phase 10 (full V4L2 control enumeration + auto-exposure). Review PASS, 173 pytest, live FPS 8.3→17.7 — claude-session

@@ -10,7 +10,7 @@ This directory holds **per-task context files**.
 ## Active Tasks
 
 - [task_C_SND](task_C_SND.md) — `claude-session, claude-fix-noise` — `implement` — Sensor Noise Detection & Removal (paused: subtasks done + committed bc8f734, PL_SND plan still in-progress)
-- [task_C_PO](task_C_PO.md) — `claude-session` — `implement/verify` — Pipeline Processing Optimization (L0+L0.5 landed; L1 UMat in verify; PL_PO Phase 7 implemented 2026-06-10: copy sweep + defect/banding throttle + StreamSceneState + param_smoothing, DEC_04/05/06=A/B/B; 197 pytest, live 37.3→16.5 ms; awaiting user visual verify → commit)
+- [task_C_PO](task_C_PO.md) — `claude-session` — `implement/verify` — Pipeline Processing Optimization (L0+L0.5 landed; L1 UMat in verify; PL_PO Phase 7 committed 6e0e983: copy sweep + defect/banding throttle + StreamSceneState + param_smoothing, DEC_04/05/06=A/B/B; live 37.3→16.5 ms, fps 20.8→29.7)
 - [task_C_TAC](task_C_TAC.md) — `claude-session` — `verify` — EMA strategy doc + adaptive-threshold gate (design unit 5fd4867; PL_TAC Phase 3 committed 2738642; automated verify PASS 79/79 — only manual live visual verify by user remains)
 
 ## Recently Completed
