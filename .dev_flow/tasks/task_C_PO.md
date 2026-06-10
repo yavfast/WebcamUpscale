@@ -305,7 +305,7 @@
 
 ## Shared Activity Log
 
-- 2026-06-10: **PL_PO Phase 8 implemented** — `_fuse_max_of_min` O(N²)→O(N) two-register second-maximum form, bit-exact (`array_equal`) vs preserved reference; 213→77 мс @N=8 HR; review PASS (350-trial fuzz); 212 pytest (+15). Awaiting commit approval — claude-session
+- 2026-06-10: **Committed 08b64e9** — PL_PO Phase 8: `_fuse_max_of_min` O(N²)→O(N) two-register second-maximum form, bit-exact (`array_equal`) vs preserved reference; 213→77 мс @N=8 HR; review PASS (350-trial fuzz); 212 pytest (+15) — claude-session
 - 2026-06-10: **Committed b0b897c** — GPU FFT spike + SP_PO_DEC_05=B + PL_PO Phase 6 sub-phases 6.0–6i + PL_PO_DEC_03/04/05 + Phase 8 (O(N) max-of-min) + skill gpu/. Review: BLOCK→fixed (pad-vs-crop уніфіковано до crop; 1080p ремір ~0.55 мс steady-state; typo/Progress) → PASS — claude-session
 - 2026-06-10: **Phase 6 full plan authored** — PL_PO Phase 6 розгорнуто в підфази 6.0–6i (вся по-піксельна обробка [2]–[8] в одну резидентну OpenCL/UMat-зону, 1 upload → 1 uint8-readback). Per-stage inventory (delegated), 3 нові DEC resolved (DEC_03 одна зона / DEC_04 pre-corr гібрид / DEC_05 R-L порт ≥2× гейт). Наступний крок: Phase 6.0 docs rework — claude-session
 - 2026-06-10: **Spike gpu_fft concluded** (docs/gpu_fft.spike.md) — OpenCV HAS GPU 2D-FFT (T-API/OpenCL `dft(UMat)`: 0.48 ms @640×480 resident vs 1.8 CPU; rel-err 1e-7); silent ×40 CPU fallback on non-2/3/5-smooth sizes (measured); resident chain must stay in one GPU API. Skill `gpu/gpu-fft-opencv-opencl` persisted. **SP_PO_DEC_05 resolved = B** (developer-approved): cv2 UMat dft chain; PL_PO Phase 6 unblocked (backlog, awaiting prioritization) — claude-session
