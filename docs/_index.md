@@ -47,3 +47,9 @@
 | PL_AIC | AI Correction — Stage [8] | completed | [ai_correction.plan.md](./ai_correction.plan.md) |
 | PL_SND | Sensor Noise Detection & Removal | draft | [sensor_noise_detection.plan.md](./sensor_noise_detection.plan.md) |
 | PL_PO | Pipeline Processing Optimization (Levels 0–2) | in-progress | [pipeline_optimization.plan.md](./pipeline_optimization.plan.md) |
+
+## Spikes
+
+| Topic | Status | Serves | File |
+|-------|--------|--------|------|
+| GPU 2D-FFT — OpenCV capability + alternatives | concluded | SP_PO_DEC_05 (Level 2 FFT) | [gpu_fft.spike.md](./gpu_fft.spike.md) |

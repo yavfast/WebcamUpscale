@@ -42,7 +42,9 @@
 - [x] Phase 3 — Level 0.5: wire parallelism into stages (accumulation fusion; see finding)
 - [x] Phase 4 — Level 0.5: timing report + integration tests
 - [x] Phase 5 — Level 1: UMat/OpenCL — 5a foundation + 5b UMat hot-path wrappers wired into `run_pipeline` (pending review + live verify)
-- [backlog] Phase 6 — Level 2: GPU-resident pipeline (blocked on SP_PO_DEC_05)
+- [x] Phase 7 — Param-reuse + Scene-state axes, first increment (committed 6e0e983)
+- [ ] Phase 6 — Level 2: GPU-resident stream pipeline — sub-phases 6.0–6i planned 2026-06-10 (DEC_03/04/05 resolved), not started
+- [ ] Phase 8 — Fusion fix: MAX_OF_MIN O(N²)→O(N) на CPU (біт-точно, виміряно 3.3×; незалежний від Level 2)
 
 ## Phases
 
@@ -173,16 +175,108 @@ Note: AI_CORRECTION/PRE_CORRECTION not timed (outside the SP_PO_01_15 accelerate
 - Тести: tests/test_param_reuse.py (9) + tests/test_scene_state.py (5); 197 pytest.
 - **Deferred у наступні інкременти:** JPEG-кеш per frame_number (multi-client encode), ROLLING_SUBPIXEL інкрементальна фузія, scene-state споживачі №2-4 (Wiener SNR з noise_sigma, PSF throttle, AI-гейтинг), LUT-кеш за квантованим vmax.
 
-### Phase 6 — Level 2: GPU-resident pipeline [BACKLOG]
+### Phase 6 — Level 2: GPU-resident stream pipeline (OpenCL/UMat zone) [PLANNED]
 
-**Depends on:** Phase 5
-**Implements:** [SP_PO_01_06..09](./pipeline_optimization.sp.md#SP_PO_01_06), [SP_PO_02_05..08](./pipeline_optimization.sp.md#SP_PO_02_05)
+**Depends on:** Phase 5 (UMat ops + acceleration plan), Phase 7 (StreamSceneState — invalidation hub)
+**Implements:** [SP_PO_01_06..09](./pipeline_optimization.sp.md#SP_PO_01_06) (rework у 6.0), [SP_PO_02_05..08](./pipeline_optimization.sp.md#SP_PO_02_05) (rework у 6.0), [C_PO] Level 2
+**Unblocked:** [SP_PO_DEC_05](./pipeline_optimization.sp.md#SP_PO_DEC_05) resolved 2026-06-10 = B (spike [gpu_fft.spike.md](./gpu_fft.spike.md)). Sub-phase breakdown затверджено 2026-06-10 (PL_PO_DEC_03/04/05).
 
-**Blocked on:** [SP_PO_DEC_05](./pipeline_optimization.sp.md#SP_PO_DEC_05) (GPU FFT implementation — open). Texture Pool, Compute Dispatch, Shader Cache, Pipeline Executor; single-readback chain. Starts when DEC_05 resolves with target-GPU benchmarks.
+**Мета:** перенести всю по-піксельну обробку стадій [2]–[8] live-стріму в одну
+резидентну OpenCL/UMat-зону: **1 upload після CPU-прелюдії → весь ланцюг на GPU →
+1 readback (uint8) перед JPEG-енкодом**. На CPU лишаються (архітектурні межі, не
+борг): захоплення (V4L2), оцінка параметрів на субсемплах, вибіркова заміна
+дефектів за кешованими координатами, decision-логіка/StreamSceneState (скаляри),
+JPEG-енкод і API.
+
+**Цільовий потік кадру:**
+
+    CPU:  capture → bgr_to_rgb → to_float32
+          → noise: selective defect replace (cached coords) + MAD-детекція (лише на throttle-кадрах)
+          → param estimation на subsample (WB/tone/levels) → LUT-білд (256-entry)
+    UPLOAD (1×, float32)
+    GPU:  [2] dark-subtract → flat-divide → banding-subtract (кешовані UMat-калібрування)
+          → WB multiply → exposure+tone via cv2.LUT(uint8-домен) → levels affine
+          [3] motion: cvtColor+resize (downscale на GPU) → малий readback → CPU block-логіка → upload маски
+          [4] accumulation: YCrCb cvtColor → EMA addWeighted на персистентних UMat → masked copyTo
+          [5] deblur: Wiener dft→mulSpectrums→idft / R-L резидентні ітерації
+          [6] upscale: resize INTER_CUBIC/LANCZOS4 + GaussianBlur detail-blend
+          [7] fft_filter: dft → mulSpectrums(кешована радіальна маска-UMat) → idft; log/exp через cv2.log/cv2.exp
+          [8] ai_correction stubs: bilateralFilter / addWeighted
+          → convertTo uint8 (на GPU — readback у 4 рази менший)
+    READBACK (1×, uint8) → JPEG encode → клієнти
+
+**Інваріанти (з DEC_05 + spike):** обидва розміри 2/3/5-smooth — інакше **crop**
+до `getOptimalDFTSize`-floor на вході (рішення розробника 2026-06-10: crop, не pad);
+одноразовий OpenCL dft self-test при старті стріму; будь-який `cv2.error` у
+резидентному ланцюгу → CPU-кадр через `run_with_cpu_fallback` (деградація, не збій);
+допуск GPU vs CPU ≤1e-3 (FFT-шляхи, SP_PO_05_02), інші оп ≤1e-4.
+
+**Sub-phases** (кожна — окремий інкремент: tests → review → live verify; правило
+`hotpath-shape-derived-cache` "measure before optimizing" = бенчмарк-гейт на вході
+кожної підфази):
+
+| # | Sub-phase | Зміст | Gate / acceptance |
+|---|-----------|-------|-------------------|
+| 6.0 | **Docs rework** | C_PO Level 2: одна OpenCL-зона замість shader-compute (DEC_03); SP_PO_01_06..09 + 02_05..08: TexturePool/ComputeProgram/ShaderCache (шейдерні сутності) → звузити до UMat-зони: `ResidentChainExecutor`, життєвий цикл персистентного GPU-стану (інвалідація через StreamSceneState scene_change/shape change), smooth-size-crop контракт, startup self-test контракт | Гейти Concept→Spec→Plan проходять; жодного контракту без споживача |
+| 6a | **Ops vocabulary** (`umat_ops.py`) | Додати в `StageOps`/`UMatOps`: `add_weighted`, `multiply`, `divide`, `add`, `subtract`, `copy_to(mask)`, `lut`, `cvt_color`, `split`/`merge`, `convert_to`(dtype/scale), `log`, `exp`, `min`/`max`(clip), `bilateral_filter` — кожен із CPU-двійником | Unit-еквівалентність CPU≡UMat ≤1e-6 на кожен op; перевірка що LUT/copyTo(mask) реально мають OpenCL-шлях (бенчмарк, не припущення) |
+| 6b | **Resident chain executor** (`streaming.py`) | `_processing_loop`: один `to_device` після CPU-прелюдії, UMat наскрізь без проміжних `to_host`; readback uint8 перед енкодом; per-stage timing із чесною атрибуцією transfer; smooth-crop guard + startup self-test; `GpuMode.RESIDENT` стає implemented (`clamp_plan_to_implemented` оновити, UI dropdown +RESIDENT) | Ланцюг [5]+[6] (вже UMat-able) резидентно: сумарний transfer = 1 up + 1 down (assert у тесті); live FPS ≥ поточного UMAT-режиму |
+| 6c | **Accumulation resident state** | `_result_y/cr/cb` як персистентні UMat (життя = стрім, інвалідація на scene_change/shape); EMA через `add_weighted`; masked reset через `copy_to(mask-UMat)`; rolling mean/weighted через running-sum UMat (add/subtract краю вікна); вікно кадрів = кільцевий буфер попередньо виділених UMat. SUBPIXEL-фузії на GPU через min/max-мережі (**виміряно 2026-06-10, біт-точно**): MEDIAN — сортувальна мережа з `cv2.min`/`cv2.max` (Batcher для довільного N, кеш мережі по N; N=8 @HR 1280×960: 719→23.58 мс, 30×; N=5: 423→8.5 мс); MAX_OF_MIN ≡ по-піксельний **другий максимум** (доведено: max по парах min(fᵢ,fⱼ) = 2-га порядкова статистика) → O(N) два регістри замість O(N²) пар (CPU 195→59 мс, GPU resident 23.61 мс, 8×; збіг із MEDIAN-цифрою не копіпаст — обидві фузії bandwidth-bound із порівнянною кількістю проходів, виміряні окремо) | Біт-еквівалентність EMA ≤1e-4; MEDIAN/MAX_OF_MIN — `array_equal` vs np.median/поточної реалізації; пам'ять: window UMats ≤ `vram_budget_mb`; деградація на CPU при VRAM-тиску |
+| 6d | **Pre-correction hybrid port** (DEC_04) | Full-frame ops на UMat: dark/flat/banding із кешованими калібрувальними UMat (banding-вектори тайляться в матрицю раз на refresh), WB `multiply`, exposure+tone через 256-entry `cv2.LUT` (uint8-домен; точність = display step 1/255 — відповідає правилу `lut-perf-safety`), levels affine. CPU-прелюдія: selective defect replace + MAD на throttle-кадрах + param estimation на subsample | Поелементна різниця vs CPU-шлях ≤1/255; live pre_correction(GPU) ≤ поточних 16.5 мс; LUT-тести vs пряма математика (lut-perf-safety) |
+| 6e | **R-L resident port** (DEC_05) | `_richardson_lucy` → повний complex `cv2.dft`-ланцюг: kernel/mirror спектри як кешовані UMat (по shape), ітерації `mul_spectrums`/`divide`/`multiply` без CPU-дотиків; luma-only як зараз | **Бенчмарк-гейт: виміряний виграш ≥2× @640×480, інакше фаза закривається з фіксацією результату** (очікування ~3-5× — неміряне); якість ≤1e-3 vs scipy-еталон |
+| 6f | **FFT-фільтри на GPU** | `_apply_fft` (restoration) + `fft_filter.py`: np.fft → `cv2.dft`+`mul_spectrums`; радіальні маски/фільтри — кешовані UMat по (shape, params) (правило hotpath-shape-derived-cache); homomorphic через `cv2.log`/`cv2.exp`; high-boost через `gaussian_blur`+`add_weighted` | Еквівалентність ≤1e-3; стадія [7] @1080p швидша за CPU-шлях (бенчмарк) |
+| 6g | **Motion на резидентному вході** | `BlockMotionDetector`: cvtColor+resize(downscale) на GPU з резидентного кадру → readback малого кадру (~КБ) → CPU block-логіка (як є) → маска вгору як UMat для 6c | Виміряти: якщо малий readback per frame дорожчий за теперішній CPU-шлях — лишити CPU (фаза-перевірка, не зобов'язання) |
+| 6h | **Output path** | `convert_to` uint8 на GPU перед readback (transfer ÷4); інтеграція з відкладеним JPEG-кешем per frame_number (C_PO deferred-інкремент) — енкод раз, роздача всім клієнтам | Виміряний readback-час ÷~4 @1080p; MJPEG-клієнти без візуальних змін |
+| 6i | **Verify & acceptance** | Live A/B CPU vs RESIDENT на реальній камері: @640×480 і @1080p; цілі: processing-latency @1080p ≤ кадрового бюджету камери (камера-paced, не processing-bound); transfer-частка ≤10% GPU-часу; всі 197+ pytest зелені; live hot-update mid-stream (RESIDENT↔UMAT↔OFF) | Користувацький visual verify на live UI → commit-гейт |
+
+**Порядок і залежності:** 6.0 → 6a → 6b → далі 6c/6d/6e/6f незалежні інкременти
+(будь-який порядок, кожен самостійно мерджиться), → 6g/6h → 6i. Кожна підфаза
+проходить test → clean-context review → live verify за загальним циклом.
+
+**Ризики (відстежувати у підфазах):**
+- Python-диспатч UMat-оп має накладні ~10-50 мкс/виклик — довгі ланцюги дрібних
+  оп можуть з'їсти виграш на 640×480 (бенчмарк-гейти ловлять).
+- OpenCL-компіляція кернелів на перших кадрах — прогрів у startup self-test.
+- `cv2.LUT`/`copyTo(mask)` OpenCL-шляхи треба підтвердити вимірюванням у 6a
+  (не всі cv2-функції мають OpenCL-кернели — як з'ясувалося з dft, наявність
+  перевіряється тільки бенчмарком).
+- VRAM: персистентні акумулятори + вікно кадрів @4K ≈ сотні МБ — межа через
+  `vram_budget_mb` + деградація.
+- Правило `server-singleton`/`pre-edit server check`: bulk-edit streaming.py —
+  зупиняти dev-сервер.
+
+### Phase 8 — Fusion fix: MAX_OF_MIN O(N²) → O(N) (CPU) [PLANNED]
+
+**Depends on:** — (незалежний від Levels 0–2; стосується `accumulation.py`, спільної SUBPIXEL-машинерії)
+**Implements:** алгоритмічний фікс `_fuse_max_of_min` за тотожністю, доведеною й виміряною 2026-06-10 (див. changelog та [task_C_PO](../.dev_flow/tasks/task_C_PO.md))
+
+**Тотожність:** `max по всіх парах min(fᵢ, fⱼ)` ≡ по-піксельна **2-га порядкова
+статистика зверху** (другий максимум). Поточна реалізація перебирає C(N,2) пар —
+O(N²) повнокадрових проходів; двохрегістрова форма дає те саме за O(N):
+
+    m1 = frames[0].copy(); m2 = full_like(-inf)
+    for f in frames[1:]:
+        np.maximum(m2, np.minimum(m1, f), out=m2)   # 2-й максимум
+        np.maximum(m1, f, out=m1)                    # 1-й максимум
+    return m2
+
+**Виміряно** (N=8, HR 1280×960×3 float32): 194.6 → 58.6 мс (3.3×), `array_equal`
+із поточною реалізацією. Семантика фузії незмінна: відкидання одного
+найяскравішого викиду на піксель.
+
+**Scope:**
+- `_fuse_max_of_min` → O(N) два регістри (з `out=`, без проміжних алокацій);
+  гілка `len(frames) <= 2` → mean лишається як є.
+- Тести: `array_equal` vs стара реалізація (еталон зберегти в тесті) на випадкових
+  стеках N ∈ {3, 4, 5, 8}, включно з NaN-вільними крайніми значеннями 0/1.
+- Докстрінг: зафіксувати тотожність «= другий максимум» (пояснює семантику краще
+  за назву).
+- GPU-версія цієї ж форми — у Phase 6c (не тут).
+
+**Gate:** біт-точність (`array_equal`) обов'язкова — це фікс продуктивності, не зміна поведінки.
 
 ## Backlog
 
-- Level 2 GPU-resident pipeline (Phase 6) — research-stage, behind DEC_05.
+- Level 2 GPU-resident pipeline (Phase 6) — DEC_05 resolved (B, spike 2026-06-10); awaiting prioritization.
 - FFT_FILTER (homomorphic/bandpass) CHANNEL parallelism — clean per-channel target on full RGB; deferred (optional stage, only when enabled + a measured bottleneck).
 - PRE_CORRECTION [DONE — measured bottleneck, 2026-06-01]: MAD medianBlur f32→uint8 (~2.5×/call); debanding (np.median) channel-parallel via `parallel_channels(guard=False)` (cv2 already multi-threads medianBlur, so only the non-cv2 debanding benefits from channel splitting). 640×480 pre_correction ~57→40 ms, bit-exact. **Open follow-ups:** (a) ~~24 ms MAD floor~~ [DONE 2026-06-10 — Phase 7 throttle: detection every N frames + selective replacement]; (b) MAD over-flagging (~92% pixels) is a per-scene threshold tuning issue (quality, not speed).
 - CAMERA_CONFIG / AI_CORRECTION parallelism — only if a measured bottleneck appears (minimality).
@@ -223,10 +317,67 @@ Note: AI_CORRECTION/PRE_CORRECTION not timed (outside the SP_PO_01_15 accelerate
 **Rationale:** Tiling, halo-склейка та oversubscription guard — однакові для всіх стадій; одне місце легше тестувати на seam-free та thread-count інваріанти.
 **Rejected because:** B дублює складну й помилко-схильну логіку.
 
+### DEC_03 — Upscale у резидентному ланцюгу: одна OpenCL-зона  {#PL_PO_DEC_03}
+
+> **Status:** resolved
+> **Date:** 2026-06-10
+
+**Question:** Стадія [6] Upscale в GPU-ланцюгу — cv2.resize у тій самій OpenCL-зоні чи shader_runtime (moderngl/wgpu) як окрема зона?
+
+**Options considered:**
+| Option | Consequence |
+|--------|-------------|
+| A — одна OpenCL-зона: `cv2.resize(UMat)` у ланцюгу; shader-методи = свідомий opt-out з резидентності | Жодних розривів ланцюга за замовчуванням; FSR/FSRCNNX доступні, але з readback→GL→upload |
+| B — дві зони завжди (OpenCL + shader runtime) | Постійний розрив із readback+upload на кожному кадрі |
+| C — видалити shader runtime | Втрата FSR/FSRCNNX |
+
+**Decision:** A (developer-approved 2026-06-10).
+**Rationale:** З Python нема zero-copy інтеропу OpenCL↔GL/Vulkan (spike gpu_fft) — резидентність можлива лише в межах одного API. cv2.resize/GaussianBlur уже на UMat (Phase 5b). Вибір shader-методу користувачем фіксує межу зон у timing-звіті.
+**Rejected because:** B платить транзфер щокадру без потреби; C викидає робочий функціонал.
+
+### DEC_04 — Pre-correction на GPU: гібрид  {#PL_PO_DEC_04}
+
+> **Status:** resolved
+> **Date:** 2026-06-10
+
+**Question:** Як перенести стадію [2] (tone LUT по luma, вибіркова заміна дефектів — без прямих UMat-аналогів)?
+
+**Options considered:**
+| Option | Consequence |
+|--------|-------------|
+| A — гібрид: full-frame ops на GPU + 256-entry `cv2.LUT` (uint8-домен); estimation/selective — CPU-прелюдія | Резидентність одразу після захоплення; точність LUT = display step 1/255 |
+| B — стадія [2] повністю CPU, upload після неї | +16 мс CPU/кадр поза GPU; пізніший старт резидентності |
+| C — все на GPU включно з MAD-детекцією | Детекція і так тротлиться 1/N кадрів — складність без виграшу |
+
+**Decision:** A (developer-approved 2026-06-10).
+**Rationale:** Елементні корекції (WB/exposure/levels/dark/flat/banding) тривіально лягають на UMat-ops; tone curve через квантований uint8 LUT відповідає правилу `lut-perf-safety` (resolution ≥ display step); рідкісні координати дефектів і субсемпл-оцінки — копійчані на CPU.
+**Rejected because:** B лишає найбільшу CPU-стадію поза GPU; C оптимізує те, що вже за-throttle-но.
+
+### DEC_05 — Richardson-Lucy: резидентний порт із бенчмарк-гейтом  {#PL_PO_DEC_05}
+
+> **Status:** resolved
+> **Date:** 2026-06-10
+
+**Question:** Портувати R-L (105 мс @10 ітер. 640×480, найважча операція) зі scipy на резидентний cv2.dft-ланцюг?
+
+**Options considered:**
+| Option | Consequence |
+|--------|-------------|
+| A — так, окремою фазою (6e) з гейтом ≥2× | 1 upload → N ітерацій на GPU → 1 readback; очікувано ~3-5× (неміряне) |
+| B — лишити scipy | Найважча операція піпелайну назавжди CPU-bound |
+
+**Decision:** A (developer-approved 2026-06-10).
+**Rationale:** Ітерації R-L — самодостатній ланцюг без CPU-взаємодії (ідеальна резидентна форма); резидентний dft уже виміряний (0.48 мс @640×480). Гейт: виміряний виграш <2× → фаза закривається з фіксацією результату, scipy лишається.
+**Rejected because:** B залишає домінантну вартість деблюру поза Level 2 без спроби.
+
 ## Changelog
 
 | Date | Change |
 |------|--------|
+| 2026-06-10 | Phase 8 added — MAX_OF_MIN O(N²)→O(N) CPU-фікс як окрема фаза (біт-точно, 195→59 мс @N=8 HR; незалежний від Level 2; GPU-версія тієї ж форми — у 6c) |
+| 2026-06-10 | 6c exception refuted by measurement: MEDIAN-фузія = сортувальна мережа cv2.min/max (біт-точно vs np.median, 719→23.6 мс @N=8 HR); MAX_OF_MIN ≡ 2-й максимум → O(N) замість O(N²) (біт-точно, CPU 195→59 мс / GPU 23.6 мс). Кандидат на негайний CPU-фікс: O(N) max-of-min незалежно від Phase 6 |
+| 2026-06-10 | Phase 6 expanded to full sub-phase plan 6.0–6i (повний перенос по-піксельної обробки [2]–[8] у одну резидентну OpenCL/UMat-зону: 1 upload → ланцюг → 1 uint8-readback). Per-stage portability inventory; DEC_03 (одна OpenCL-зона, shader = opt-out), DEC_04 (pre-correction гібрид: GPU-елементні + uint8 LUT), DEC_05 (R-L резидентний порт, гейт ≥2×). CPU-межі зафіксовано: capture, param estimation на субсемплах, selective defect replace, decision-логіка, JPEG/API |
+| 2026-06-10 | Phase 6 unblocked — SP_PO_DEC_05 resolved = B (OpenCV UMat dft chain) per spike [gpu_fft.spike.md](./gpu_fft.spike.md); scope notes added (OpenCL/UMat resident zone, smooth-size guard, startup self-test) |
 | 2026-06-10 | Phase 7 (Param-reuse + Scene-state, first increment) — copy sweep + AdaptiveDefectState throttle/selective replacement + StreamSceneState + param_smoothing. DEC_04/05/06 resolved (A/B/B). Noise stage 32.7→8.0 мс @640×480. 197 pytest (+14) |
 | 2026-06-01 | Initial plan — 7 phases (0 done, 1–4 Level 0.5, 5 Level 1, 6 Level 2 backlog). Tech decisions: ThreadPoolExecutor, centralized `parallel.py`, oversubscription guard via cv2.setNumThreads/scipy.set_workers. DEC_01 (threads) + DEC_02 (helper module) |
 | 2026-06-01 | Phases 1–3 implemented. Phase 3 scope refined by a code finding: RESTORATION is luma-only (CHANNEL no-op) and MOTION is grayscale → wired only ACCUMULATION fusion (TILE, bit-exact); FFT_FILTER CHANNEL moved to backlog. 108 pytest pass |

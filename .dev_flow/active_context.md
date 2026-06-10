@@ -19,7 +19,9 @@ only lists what is active and what has recently completed.
 > copy sweep + defect/banding throttle + StreamSceneState + param_smoothing; live
 > pre_correction 37.3→16.5 ms, fps 20.8→29.7. Open increments: scene-state consumers
 > #2-4 (Wiener SNR / PSF throttle / AI gating), JPEG cache, SUBPIXEL incremental
-> fusion, DEC_03 stage-pipelining.
+> fusion, DEC_03 stage-pipelining. Spike gpu_fft (2026-06-10) closed SP_PO_DEC_05 = B
+> (OpenCV UMat dft) → PL_PO Phase 6 (Level 2) unblocked; full sub-phase plan 6.0–6i
+> authored 2026-06-10 (PL_PO_DEC_03/04/05 resolved) — next: Phase 6.0 docs rework.
 
 ## Recently Completed
 

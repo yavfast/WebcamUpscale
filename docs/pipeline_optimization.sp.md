@@ -753,8 +753,9 @@ Rule: одночасний паралелізм лише на одному рі�
 
 ### DEC_05 — Реалізація FFT на GPU (Level 2)  {#SP_PO_DEC_05}
 
-> **Status:** open
-> **Date:** 2026-06-01
+> **Status:** resolved
+> **Date:** 2026-06-10 (opened 2026-06-01)
+> **Spike:** [gpu_fft.spike.md](./gpu_fft.spike.md)
 
 **Question:** Як реалізувати 2D-FFT у GPU-resident шляху?
 
@@ -765,9 +766,9 @@ Rule: одночасний паралелізм лише на одному рі�
 | B — вбудована FFT GPU-бібліотеки/розширення | Менше коду; залежить від доступності на бекенді |
 | C — fragment-shader render-to-texture (для ES/WebGL) | Працює без compute; повільніше |
 
-**Decision:** OPEN — see resolution trigger.
-**Rationale:** Вибір залежить від бенчмарків на цільових GPU та доступності розширень — передчасно фіксувати на рівні spec для дослідницької Level 2.
-**Resolution trigger:** закривається на старті фази Level 2 у PL_PO (коли є цільовий GPU-бекенд і виміри); до того Level 2-контракти лишаються на рівні `ComputeDispatch`-абстракції.
+**Decision:** B — вбудований OpenCL-шлях OpenCV: `cv2.dft`/`cv2.mulSpectrums`/`cv2.idft` поверх UMat (T-API) — розширення наявного Phase 5b UMat-шляху до резидентного ланцюга. Developer-approved 2026-06-10.
+**Rationale:** Spike виміряв на цільовому GPU (RTX 2080 Ti): T-API dft виконується на OpenCL — 0.48 мс @640×480 / ~0.55 мс @1080p резидентно (steady-state; перші виклики на новому розмірі дорожчі через компіляцію кернела) проти 1.8 / 19.3 мс CPU, похибка ~1e-7 (допуск ≤1e-4); нуль нових залежностей; увесь FFT-ланцюг лишається в одному GPU-API з рештою UMat-ops. Супровідні вимоги до Level 2-контрактів: (1) **smooth-size guard** — обидва розміри 2/3/5-smooth, інакше тихий CPU-відкат ~40× (виміряно: 1913×1087 → 73 мс без жодної помилки); механізм — **crop до найбільшого smooth-розміру ≤ N** (рішення розробника 2026-06-10, заміняє pad-рекомендацію spike: кадри з камер і так стандартних розмірів, обрізання простіше й без крайових артефактів паддінгу); (2) одноразовий OpenCL dft **self-test при старті** (відомий NVIDIA-збій компіляції кернела на розмірностях ≳8000; також прогріває кернели цільового розміру). Escalation path для довільних розмірів/батчів: pyvkfft (VkFFT, OpenCL backend, активний, MIT) — через окремий pyopencl-контекст і копії на межі UMat.
+**Rejected because:** A — готових WGSL/GLSL FFT-бібліотек не існує; ручний Stockham = багато коду без виграшу, поки OpenCL-шлях вкладається в бюджет. C — повільніший і так само ізольований. CUDA-шляхи (CuPy/torch/самозбірка cv2.cuda) — другий GPU-API без інтеропу з UMat/GL/wgpu + важкі залежності. Наслідок для Level 2: FFT-важкі стадії (RESTORATION Wiener, FFT_FILTER) живуть у OpenCL/UMat-зоні; shader_runtime (moderngl/wgpu) лишається для upscale-шейдерів — резидентний ланцюг не перетинає межу GPU-API (з Python zero-copy інтеропу між ними нема).
 
 ### DEC_06 — Default Level 0.5: opt-in чи auto-on  {#SP_PO_DEC_06}
 
@@ -790,4 +791,5 @@ Rule: одночасний паралелізм лише на одному рі�
 
 | Date | Change |
 |------|--------|
+| 2026-06-10 | DEC_05 resolved = B (OpenCV T-API `cv2.dft/mulSpectrums/idft` на UMat) per spike [gpu_fft.spike.md](./gpu_fft.spike.md): виміряно OpenCL dft на RTX 2080 Ti (0.48 мс @640×480 резидентно, похибка 1e-7), тихий CPU-відкат на не-smooth розмірах (~40×). Нові вимоги Level 2: smooth-size guard + startup dft self-test; pyvkfft = escalation path |
 | 2026-06-01 | Initial version — full SP_PO covering Levels 0–2: OptimizationConfig + CpuParallelism/Gpu/NumericalValidation configs, ParallelGrain/GpuMode enums, Texture Pool / Compute Dispatch / Shader Cache / Pipeline Executor entities (Level 2), timing report, GPU capabilities, Level-0 cached-spectra invariants (landed). 12 contracts, backend-negotiation + texture-lifecycle + oversubscription state machines, verification criteria, rollback per level. Design decisions DEC_01..06 (DEC_05 open — GPU FFT impl, resolves at PL_PO Level 2 phase) |

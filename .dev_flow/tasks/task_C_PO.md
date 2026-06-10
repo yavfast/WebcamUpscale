@@ -221,6 +221,40 @@
 - 2026-06-10: Formal /dev-flow review (2nd clean-context pass, post-fix tree): **PASS, no blocking**. All 4 applied fixes independently verified (monotonic counter race-free under GIL + lock-serialized writer; radial-cache cap functional; removed banding clip provably output-neutral). Spec/plan/rules compliance confirmed (hotpath-shape-derived-cache satisfied incl. measure-first). 5 cosmetic warnings (bare asserts on throttled paths, cap evicts shared base radial entry, throttled defects_found shows cached count in stats, compat-helpers contract narrowed to normalized-float32, changelog row ordering) — acknowledged, not blocking. 197 pytest re-confirmed
 - 2026-06-10: Implemented all 4 increments, review PASS (warnings applied), bench: noise stage 32.7→8.0 ms @640×480 (4.1×), 272→72 ms @1080p; live: pre_correction 37.3→16.5 ms, fps 20.8→29.7. Deferred: JPEG per-client cache, ROLLING_SUBPIXEL incremental fusion, scene-state consumers #2-4 (Wiener SNR / PSF throttle / AI gating). Known by-design: sustained motion (ratio>0.5) re-invalidates caches every frame (cost = pre-change level)
 
+### Subtask: Research spike — GPU 2D-FFT (closes SP_PO_DEC_05 evidence gap)
+
+- **Author:** claude-session
+- **Status:** done
+- **Goal:** Answer "чи має OpenCV GPU 2D-FFT; якщо ні — які готові альтернативи" → `docs/gpu_fft.spike.md`, unblock Phase 6 (Level 2) decision DEC_05
+
+**Progress:**
+- [x] Local probe: cv2 4.11 T-API `dft(UMat)` runs on OpenCL (RTX 2080 Ti); cv2.cuda wheel has no CUDA
+- [x] Benchmark: GPU-resident 0.48/4.2/2.2 ms vs CPU 1.8/19.3/123.7 ms (640×480/1080p/4K), rel-err ~1e-7
+- [x] Delegated external research (~10 sources): ocl_dft limits, pyvkfft/CuPy/torch/gpyfft/reikna/WGSL landscape, interop
+- [x] Verified silent CPU fallback: non-smooth 1913×1087 → 73.4 ms (~40×, no error) vs 1.8 ms smooth
+- [x] Spike concluded + skill `gpu/gpu-fft-opencv-opencl` persisted
+- [x] DEC_05 options presented to developer → **resolved = B** (cv2 UMat dft chain); SP_PO DEC_05 flipped + PL_PO Phase 6 unblocked (stays backlog until prioritized)
+
+**Activity:**
+- 2026-06-10: Spike `docs/gpu_fft.spike.md` concluded. Verdict: OpenCV МАЄ GPU FFT (T-API/OpenCL, вже використовується Phase 5b Wiener-ланцюгом). Key constraints: 2/3/5-smooth sizes or silent ×40 CPU fallback (pad-guard обов'язковий); resident chain must stay in ONE GPU API (no Python interop between UMat/GL/wgpu) → FFT-стадії Level 2 = OpenCL/UMat зона, shader_runtime лишається для upscale. Escalation path: pyvkfft (OpenCL backend, active, MIT). Rejected: CUDA routes, clFFT/reikna (dead), hand-written WGSL Stockham
+
+### Subtask: Phase 6 full plan — GPU-resident stream pipeline (all stages)
+
+- **Author:** claude-session
+- **Status:** done
+- **Goal:** "Перевести весь функціонал всіх етапів на GPU" → повний план: інвентаризація портабельності per-stage + розгортання PL_PO Phase 6 у підфази 6.0–6i
+
+**Progress:**
+- [x] Delegated per-stage hot-path inventory (10 modules): cv2-op vs numpy/scipy vs scalar/control + inter-frame state map
+- [x] Interview: 3 forks resolved (DEC_03 одна OpenCL-зона / DEC_04 pre-corr гібрид / DEC_05 R-L порт із гейтом ≥2×)
+- [x] PL_PO Phase 6 → sub-phases 6.0 (docs rework) → 6a (ops vocabulary) → 6b (resident executor) → 6c-6f (accumulation state / pre-corr / R-L / FFT-фільтри) → 6g-6h (motion / output uint8-readback + JPEG cache) → 6i (live A/B acceptance)
+- [ ] Next: Phase 6.0 (C_PO Level 2 + SP_PO_01_06..09/02_05..08 rework під UMat-зону) — після пріоритезації розробником
+
+**Activity:**
+- 2026-06-10: Plan authored. Key architecture: 1 upload після CPU-прелюдії (defect replace + param estimation на subsample) → [2]-[8] резидентно на UMat → convertTo uint8 на GPU → 1 readback → JPEG. CPU-межі: capture, param estimation, decision-логіка, JPEG/API. Винятки зафіксовано: SUBPIXEL MEDIAN/MAX_OF_MIN фузії (нема cv2-op), motion block-логіка (малий readback, фаза-перевірка 6g). Ризики: Python-диспатч overhead на дрібних оп, LUT/copyTo OpenCL-наявність перевіряється бенчмарком у 6a, VRAM-бюджет вікна кадрів
+- 2026-06-10: 6c-виняток спростовано виміром (user query «детальніше про MEDIAN/MAX_OF_MIN»): (1) **MAX_OF_MIN ≡ по-піксельний 2-й максимум** (доведено еквівалентність) → O(N) два регістри замість O(N²) пар: CPU 195→59 мс @N=8 HR 1280×960 біт-точно — кандидат на негайний CPU-фікс; GPU resident 23.6 мс (8×). (2) **MEDIAN = сортувальна мережа cv2.min/max** (Knuth N=8: 19 компараторів; Batcher для довільного N): біт-точно vs np.median, 719→23.6 мс (30×), N=5: 423→8.5 мс. Обидві фузії тепер у 6c як GPU-портовані, не винятки
+- 2026-06-10: User approved → **PL_PO Phase 8 added**: O(N) max-of-min CPU-фікс як окрема фаза (scope: `_fuse_max_of_min` два регістри з out=, array_equal-тести N∈{3,4,5,8}, докстрінг-тотожність; gate = біт-точність). Готовий до /dev-flow implement
+
 ## Coordination Notes
 
 - 2026-06-03 [claude-session] — **MAD fix-cycle done (C_SND_DEC_01 resolved → variant B).** `noise_detection.py` step [c]: `local_mad` now float box mean-AD (`cv2.blur`×0.845) instead of uint8 median-of-abs-dev; `local_med` unchanged. **Live verify:** defects 44316→3078 (~14%→~1%), pre_correction 41→35ms, fps 16.7 (capture-bound at this config). Synthetic recall 1.0 on realistic hot/dead. +2 regression tests; 162 pytest. Docs propagated: C_SND concept §3.1.1/§3.1.1a/DEC_01, SP_SND_02_02 pseudocode, PL_SND backlog→done, C_PO hotspot row. **Pre-commit review (clean-context subagent): PASS** — bit-identical to_uint8 confirmed, .copy() removal safe (no in-place mutation; noise path copies input), box mean-AD sound (0.845, min_mad floor, per-channel determinism preserved). 2 cosmetic warnings applied (to_uint8 aliasing docstring; benchmark dead const). **Open:** user manual live verify → commit. Next speed lever for stream: throttle detection every N frames (static defects).
@@ -253,6 +287,8 @@
 
 ## Shared Activity Log
 
+- 2026-06-10: **Phase 6 full plan authored** — PL_PO Phase 6 розгорнуто в підфази 6.0–6i (вся по-піксельна обробка [2]–[8] в одну резидентну OpenCL/UMat-зону, 1 upload → 1 uint8-readback). Per-stage inventory (delegated), 3 нові DEC resolved (DEC_03 одна зона / DEC_04 pre-corr гібрид / DEC_05 R-L порт ≥2× гейт). Наступний крок: Phase 6.0 docs rework — claude-session
+- 2026-06-10: **Spike gpu_fft concluded** (docs/gpu_fft.spike.md) — OpenCV HAS GPU 2D-FFT (T-API/OpenCL `dft(UMat)`: 0.48 ms @640×480 resident vs 1.8 CPU; rel-err 1e-7); silent ×40 CPU fallback on non-2/3/5-smooth sizes (measured); resident chain must stay in one GPU API. Skill `gpu/gpu-fft-opencv-opencl` persisted. **SP_PO_DEC_05 resolved = B** (developer-approved): cv2 UMat dft chain; PL_PO Phase 6 unblocked (backlog, awaiting prioritization) — claude-session
 - 2026-06-10: **Committed 6e0e983** — PL_PO Phase 7 (copy sweep + defect/banding throttle + StreamSceneState + param_smoothing). 2× review PASS, 197 pytest, live 37.3→16.5 ms / 20.8→29.7 fps. Next C_PO increments: scene-state consumers #2-4, JPEG cache, SUBPIXEL incremental fusion, DEC_03 stage-pipelining — claude-session
 - 2026-06-10: **PL_PO Phase 7 implemented** (DEC_04/05/06 resolved A/B/B per developer approval) — copy sweep + AdaptiveDefectState throttle/selective median + scene_state.py + param_smoothing. Review PASS (4 warnings applied), 197 pytest (+14), bench 32.7→8.0 ms @640×480, live 37.3→16.5 ms / 20.8→29.7 fps. Open: user manual visual verify → commit — claude-session
 - 2026-06-10: Algorithm-review concept increment (doc-only): C_PO status sync (L0.5 landed / L1 in verify) + new §3.1.9 data-path audit + §3.1.10 Param-reuse axis + §3.1.11 StreamSceneState axis + DEC_04/05/06 open → awaiting developer decisions. Log overflow archived to session_history/session_2026-06-10.md — claude-session
@@ -260,9 +296,4 @@
 - 2026-06-03: **C_CAM Phase 10 implemented** (the TODO filed earlier) — full typed V4L2 control enumeration (`_query_v4l2_controls_full`/`_parse_v4l2_ctrls_menus`, 12 vs 7 controls), `CameraControlInfo` +control_type/menu_items/active, `CameraService.set_control` (v4l2-ctl --set-ctrl), api capabilities/configure by-name, typed UI (app.js?v=6). **Live: auto_exposure=Manual → camera_fps 8.3→17.7** (solves the FPS finding). 173 pytest (+6), review PASS. Docs: PL_CAM Phase 10 DONE + C_CAM §2.1. Uncommitted — awaiting commit — claude-session
 - 2026-06-03: **Committed c627542** — Phase 5b UMat + C_SND MAD fix + C_PCR pre-correction perf + UI FPS badge + C_CAM TODO (one combined commit; tree entangled Phase 5b with session work in shared files). 167 pytest, all reviewed. Open: DEC_03 (pipeline granularity) → Increment 2 — claude-session
 - 2026-06-03: Camera FPS investigation (ask) → root cause = auto-exposure (Aperture-Priority, ~240ms integration in dim light caps capture ~12fps, not 30; v4l2-confirmed). Filed **TODO in C_CAM** (concept §2.1 callout + PL_CAM Phase 10): dynamic enumeration of ALL V4L2 controls (typed int/menu/bool) + auto-exposure off switch + exposure-time control, replacing hardcoded 7-control CAMERA_CONTROL_MAP. Docs-only — claude-session
-- 2026-06-03: pre_correct_image param-estimation optimized (fix): `param_sample_step` (def 8) subsamples WB/gamma/levels stats; one shared per-channel mean for WB+gamma (analytic luma, drops cvtColor). Live ~35→27ms; 167 pytest; review PASS; C_PCR docs propagated — claude-session
-- 2026-06-03: pre_correct_image no-op overhead cut (Increment 1): `modified` flag gates the final clip; overcorrection-warning now conditional (modified + logger.isEnabledFor — it's diagnostic-only, no effect on output); dropped redundant final `astype`; untouched frame returns to_float32 passthrough. All-OFF stream path ~4ms→~1.6ms, bit-identical, 162 pytest. Parallelism rejected for elementwise ops (memory-bandwidth-bound → ~no gain); win is fewer passes — claude-session
-- 2026-06-03: UI — added raw-camera FPS badge to the Original frame (`/api/stream/stats` now returns `camera_fps` from `CameraService.get_fps()`; app.js `#originalFps` in pollFps; app.js?v=5). Lets user compare raw vs processed FPS directly. Live: raw 20.0 / proc 19.9. 162 pytest — claude-session
-- 2026-06-03: MAD detector fix landed (C_SND_DEC_01→B): float box mean-AD scale; over-flag 44316→3078 live (~14%→~1%), pre_correction 41→35ms, recall 1.0; +2 tests, 162 pytest; review PASS; docs propagated. Open: user verify → commit — claude-session
-- 2026-06-03: Stream data-path profiled (live + instrumented chain) — confirmed user's hypothesis: serial single-thread chain (~119ms→8fps, "idle" = single-core illusion), UMAT worse (no residency), copies scale with resolution. Increment 1 landed: `to_uint8` single-pass + dropped redundant `pre_correct` copy (bit-identical, 160 pytest). Next: pipelining (concept/spec) — claude-session
 > Older entries (2026-05-21 … 2026-06-03) archived to `../session_history/session_2026-06-01.md` and `../session_history/session_2026-06-10.md`.
