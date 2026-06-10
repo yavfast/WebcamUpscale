@@ -287,6 +287,7 @@
 
 ## Shared Activity Log
 
+- 2026-06-10: **Committed b0b897c** — GPU FFT spike + SP_PO_DEC_05=B + PL_PO Phase 6 sub-phases 6.0–6i + PL_PO_DEC_03/04/05 + Phase 8 (O(N) max-of-min) + skill gpu/. Review: BLOCK→fixed (pad-vs-crop уніфіковано до crop; 1080p ремір ~0.55 мс steady-state; typo/Progress) → PASS — claude-session
 - 2026-06-10: **Phase 6 full plan authored** — PL_PO Phase 6 розгорнуто в підфази 6.0–6i (вся по-піксельна обробка [2]–[8] в одну резидентну OpenCL/UMat-зону, 1 upload → 1 uint8-readback). Per-stage inventory (delegated), 3 нові DEC resolved (DEC_03 одна зона / DEC_04 pre-corr гібрид / DEC_05 R-L порт ≥2× гейт). Наступний крок: Phase 6.0 docs rework — claude-session
 - 2026-06-10: **Spike gpu_fft concluded** (docs/gpu_fft.spike.md) — OpenCV HAS GPU 2D-FFT (T-API/OpenCL `dft(UMat)`: 0.48 ms @640×480 resident vs 1.8 CPU; rel-err 1e-7); silent ×40 CPU fallback on non-2/3/5-smooth sizes (measured); resident chain must stay in one GPU API. Skill `gpu/gpu-fft-opencv-opencl` persisted. **SP_PO_DEC_05 resolved = B** (developer-approved): cv2 UMat dft chain; PL_PO Phase 6 unblocked (backlog, awaiting prioritization) — claude-session
 - 2026-06-10: **Committed 6e0e983** — PL_PO Phase 7 (copy sweep + defect/banding throttle + StreamSceneState + param_smoothing). 2× review PASS, 197 pytest, live 37.3→16.5 ms / 20.8→29.7 fps. Next C_PO increments: scene-state consumers #2-4, JPEG cache, SUBPIXEL incremental fusion, DEC_03 stage-pipelining — claude-session
