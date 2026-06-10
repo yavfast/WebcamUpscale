@@ -22,6 +22,8 @@ only lists what is active and what has recently completed.
 > fusion, DEC_03 stage-pipelining. Spike gpu_fft (2026-06-10) closed SP_PO_DEC_05 = B
 > (OpenCV UMat dft) → PL_PO Phase 6 (Level 2) unblocked; full sub-phase plan 6.0–6i
 > authored 2026-06-10 (PL_PO_DEC_03/04/05 resolved) — next: Phase 6.0 docs rework.
+> Phase 8 (O(N) max-of-min) **implemented 2026-06-10**: bit-exact, 213→77 мс @N=8 HR,
+> review PASS, 212 pytest — awaiting commit approval.
 
 ## Recently Completed
 

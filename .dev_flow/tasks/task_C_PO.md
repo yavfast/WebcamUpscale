@@ -255,6 +255,24 @@
 - 2026-06-10: 6c-виняток спростовано виміром (user query «детальніше про MEDIAN/MAX_OF_MIN»): (1) **MAX_OF_MIN ≡ по-піксельний 2-й максимум** (доведено еквівалентність) → O(N) два регістри замість O(N²) пар: CPU 195→59 мс @N=8 HR 1280×960 біт-точно — кандидат на негайний CPU-фікс; GPU resident 23.6 мс (8×). (2) **MEDIAN = сортувальна мережа cv2.min/max** (Knuth N=8: 19 компараторів; Batcher для довільного N): біт-точно vs np.median, 719→23.6 мс (30×), N=5: 423→8.5 мс. Обидві фузії тепер у 6c як GPU-портовані, не винятки
 - 2026-06-10: User approved → **PL_PO Phase 8 added**: O(N) max-of-min CPU-фікс як окрема фаза (scope: `_fuse_max_of_min` два регістри з out=, array_equal-тести N∈{3,4,5,8}, докстрінг-тотожність; gate = біт-точність). Готовий до /dev-flow implement
 
+### Subtask: PL_PO Phase 8 — MAX_OF_MIN O(N²)→O(N) CPU fix
+
+- **Author:** claude-session
+- **Status:** done
+- **Goal:** Replace `_fuse_max_of_min` pair loop with the bit-exact two-register second-maximum form (out=, no intermediate allocations); array_equal gate vs reference implementation
+
+**Progress:**
+- [x] Read plan Phase 8 + current `_fuse_max_of_min` (accumulation.py:64) + call sites (single: `_FUSION_SIMPLE` dispatch)
+- [x] Implement O(N) form + identity comment (matches neighbor-helper style, [PL_PO Phase 8] marker)
+- [x] Tests: tests/test_fusion_max_of_min.py (15) — array_equal vs preserved O(N²) reference, N ∈ {3,4,5,8} color+gray, 0/1 extremes, sort-identity, mean fallback, no-mutation
+- [x] Full pytest 212 green; bench on this box 213→77 мс (2.8×) @N=8 HR 1280×960, array_equal
+- [x] Clean-context review PASS (350-trial byte-exact fuzz incl. ties/aliased/non-contiguous; tiled path confirmed pixel-local); 2 nits applied (N=4 extremes, checklist)
+- [x] Plan: Phase 8 → DONE + changelog; server restarted (rule server-auto-restart)
+
+**Activity:**
+- 2026-06-10: Phase 8 done. Gate met: bit-exact (`array_equal`) vs preserved reference. Verify note: live SUBPIXEL path hardcodes MEAN fusion (streaming.py:481) → MAX_OF_MIN has no live-reachable path until Phase 6c; verification = bit-exactness tests + 212-test regression suite (no behavior change possible by construction). Awaiting commit approval
+- 2026-06-10: Started Phase 8 implement (developer pre-approved scope; identity + 3.3× speedup measured 2026-06-10)
+
 ## Coordination Notes
 
 - 2026-06-03 [claude-session] — **MAD fix-cycle done (C_SND_DEC_01 resolved → variant B).** `noise_detection.py` step [c]: `local_mad` now float box mean-AD (`cv2.blur`×0.845) instead of uint8 median-of-abs-dev; `local_med` unchanged. **Live verify:** defects 44316→3078 (~14%→~1%), pre_correction 41→35ms, fps 16.7 (capture-bound at this config). Synthetic recall 1.0 on realistic hot/dead. +2 regression tests; 162 pytest. Docs propagated: C_SND concept §3.1.1/§3.1.1a/DEC_01, SP_SND_02_02 pseudocode, PL_SND backlog→done, C_PO hotspot row. **Pre-commit review (clean-context subagent): PASS** — bit-identical to_uint8 confirmed, .copy() removal safe (no in-place mutation; noise path copies input), box mean-AD sound (0.845, min_mad floor, per-channel determinism preserved). 2 cosmetic warnings applied (to_uint8 aliasing docstring; benchmark dead const). **Open:** user manual live verify → commit. Next speed lever for stream: throttle detection every N frames (static defects).
@@ -287,6 +305,7 @@
 
 ## Shared Activity Log
 
+- 2026-06-10: **PL_PO Phase 8 implemented** — `_fuse_max_of_min` O(N²)→O(N) two-register second-maximum form, bit-exact (`array_equal`) vs preserved reference; 213→77 мс @N=8 HR; review PASS (350-trial fuzz); 212 pytest (+15). Awaiting commit approval — claude-session
 - 2026-06-10: **Committed b0b897c** — GPU FFT spike + SP_PO_DEC_05=B + PL_PO Phase 6 sub-phases 6.0–6i + PL_PO_DEC_03/04/05 + Phase 8 (O(N) max-of-min) + skill gpu/. Review: BLOCK→fixed (pad-vs-crop уніфіковано до crop; 1080p ремір ~0.55 мс steady-state; typo/Progress) → PASS — claude-session
 - 2026-06-10: **Phase 6 full plan authored** — PL_PO Phase 6 розгорнуто в підфази 6.0–6i (вся по-піксельна обробка [2]–[8] в одну резидентну OpenCL/UMat-зону, 1 upload → 1 uint8-readback). Per-stage inventory (delegated), 3 нові DEC resolved (DEC_03 одна зона / DEC_04 pre-corr гібрид / DEC_05 R-L порт ≥2× гейт). Наступний крок: Phase 6.0 docs rework — claude-session
 - 2026-06-10: **Spike gpu_fft concluded** (docs/gpu_fft.spike.md) — OpenCV HAS GPU 2D-FFT (T-API/OpenCL `dft(UMat)`: 0.48 ms @640×480 resident vs 1.8 CPU; rel-err 1e-7); silent ×40 CPU fallback on non-2/3/5-smooth sizes (measured); resident chain must stay in one GPU API. Skill `gpu/gpu-fft-opencv-opencl` persisted. **SP_PO_DEC_05 resolved = B** (developer-approved): cv2 UMat dft chain; PL_PO Phase 6 unblocked (backlog, awaiting prioritization) — claude-session

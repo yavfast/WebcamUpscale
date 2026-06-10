@@ -44,7 +44,7 @@
 - [x] Phase 5 — Level 1: UMat/OpenCL — 5a foundation + 5b UMat hot-path wrappers wired into `run_pipeline` (pending review + live verify)
 - [x] Phase 7 — Param-reuse + Scene-state axes, first increment (committed 6e0e983)
 - [ ] Phase 6 — Level 2: GPU-resident stream pipeline — sub-phases 6.0–6i planned 2026-06-10 (DEC_03/04/05 resolved), not started
-- [ ] Phase 8 — Fusion fix: MAX_OF_MIN O(N²)→O(N) на CPU (біт-точно, виміряно 3.3×; незалежний від Level 2)
+- [x] Phase 8 — Fusion fix: MAX_OF_MIN O(N²)→O(N) на CPU (біт-точно `array_equal`, 213→77 мс @N=8 HR; 15 тестів)
 
 ## Phases
 
@@ -244,7 +244,7 @@ JPEG-енкод і API.
 - Правило `server-singleton`/`pre-edit server check`: bulk-edit streaming.py —
   зупиняти dev-сервер.
 
-### Phase 8 — Fusion fix: MAX_OF_MIN O(N²) → O(N) (CPU) [PLANNED]
+### Phase 8 — Fusion fix: MAX_OF_MIN O(N²) → O(N) (CPU) [DONE]
 
 **Depends on:** — (незалежний від Levels 0–2; стосується `accumulation.py`, спільної SUBPIXEL-машинерії)
 **Implements:** алгоритмічний фікс `_fuse_max_of_min` за тотожністю, доведеною й виміряною 2026-06-10 (див. changelog та [task_C_PO](../.dev_flow/tasks/task_C_PO.md))
@@ -374,6 +374,7 @@ O(N²) повнокадрових проходів; двохрегістрова
 
 | Date | Change |
 |------|--------|
+| 2026-06-10 | Phase 8 DONE — `_fuse_max_of_min` переписано у двохрегістрову O(N)-форму (2-й максимум, out=, без проміжних алокацій); 213→77 мс @N=8 HR 1280×960 на цій машині, `array_equal` vs еталон (збережений у tests/test_fusion_max_of_min.py); 15 тестів (+fuzz рев'юера 350 тріалів byte-exact); 212 pytest. Примітка: live-шлях SUBPIXEL зараз хардкодить MEAN (streaming.py) — MAX_OF_MIN досяжний лише через `_fuse_on_hr_grid` API/тести до Phase 6c |
 | 2026-06-10 | Phase 8 added — MAX_OF_MIN O(N²)→O(N) CPU-фікс як окрема фаза (біт-точно, 195→59 мс @N=8 HR; незалежний від Level 2; GPU-версія тієї ж форми — у 6c) |
 | 2026-06-10 | 6c exception refuted by measurement: MEDIAN-фузія = сортувальна мережа cv2.min/max (біт-точно vs np.median, 719→23.6 мс @N=8 HR); MAX_OF_MIN ≡ 2-й максимум → O(N) замість O(N²) (біт-точно, CPU 195→59 мс / GPU 23.6 мс). Кандидат на негайний CPU-фікс: O(N) max-of-min незалежно від Phase 6 |
 | 2026-06-10 | Phase 6 expanded to full sub-phase plan 6.0–6i (повний перенос по-піксельної обробки [2]–[8] у одну резидентну OpenCL/UMat-зону: 1 upload → ланцюг → 1 uint8-readback). Per-stage portability inventory; DEC_03 (одна OpenCL-зона, shader = opt-out), DEC_04 (pre-correction гібрид: GPU-елементні + uint8 LUT), DEC_05 (R-L резидентний порт, гейт ≥2×). CPU-межі зафіксовано: capture, param estimation на субсемплах, selective defect replace, decision-логіка, JPEG/API |

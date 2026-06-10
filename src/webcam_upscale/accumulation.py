@@ -62,14 +62,21 @@ def _fuse_geometric(frames: list[np.ndarray]) -> np.ndarray:
 
 
 def _fuse_max_of_min(frames: list[np.ndarray]) -> np.ndarray:
+    # [PL_PO Phase 8] Max over all pairwise minima ≡ per-pixel SECOND maximum:
+    # the largest min(f_i, f_j) is attained by the pair holding the two largest
+    # values, and their min is the second-largest. Fusion semantics: discard the
+    # single brightest outlier per pixel. Two running registers give the identical
+    # (bit-exact) result in O(N) full-frame passes instead of C(N,2) pairs.
     if len(frames) <= 2:
         return clip_image(np.mean(np.stack(frames, axis=0), axis=0))
-    running_max = np.minimum(frames[0], frames[1])
-    for i in range(len(frames)):
-        for j in range(i + 1, len(frames)):
-            pair_min = np.minimum(frames[i], frames[j])
-            running_max = np.maximum(running_max, pair_min)
-    return clip_image(running_max)
+    first = np.maximum(frames[0], frames[1])   # running 1st maximum
+    second = np.minimum(frames[0], frames[1])  # running 2nd maximum
+    scratch = np.empty_like(first)
+    for frame in frames[2:]:
+        np.minimum(first, frame, out=scratch)
+        np.maximum(second, scratch, out=second)
+        np.maximum(first, frame, out=first)
+    return clip_image(second)
 
 
 def _fuse_ibp(
