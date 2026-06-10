@@ -175,12 +175,16 @@ def test_executor_declines_out_of_vocabulary_methods() -> None:
     ex = ResidentChainExecutor()
     frame = np.random.default_rng(1).random((48, 64, 3), dtype=np.float32)
     # R-L → Phase 6e; fft_enhance → 6f; non-bicubic → zone opt-out (PL_PO_DEC_03)
+    # An inapplicable stage forces a gap (it WILL run on the caller's per-stage
+    # path) — every later stage drops; with nothing applicable ahead of it the
+    # segment degenerates to a full decline (None). [PL_PO Phase 6d review W3]
     assert ex.try_process(frame, _config(method=DeblurMethod.RICHARDSON_LUCY),
                           run_deblur=True, run_upscale=True) is None
     assert ex.try_process(frame, _config(fft=FFTEnhanceMethod.HIGH_BOOST),
                           run_deblur=True, run_upscale=True) is None
-    assert ex.try_process(frame, _config(upscale_method=UpscaleMethod.FSR_COMPAT),
-                          run_deblur=True, run_upscale=True) is None
+    # FSR = conscious zone opt-out; alone (no applicable head stage) → None.
+    assert ex.try_process(frame, _config(deblur=False, upscale_method=UpscaleMethod.FSR_COMPAT),
+                          run_deblur=False, run_upscale=True) is None
     assert ex.try_process(frame, _config(deblur=False, upscale=False),
                           run_deblur=False, run_upscale=False) is None
 
@@ -421,7 +425,7 @@ def test_executor_declines_fft_auto_psf() -> None:
         )
     })
     assert ex.try_process(frame, cfg, run_deblur=True, run_upscale=True,
-                          enabled_stages=(False, True, True, False)) is None
+                          enabled_stages=(False, False, True, True, False)) is None
 
 
 @_needs_opencl
@@ -432,7 +436,7 @@ def test_prefix_invariant_blocks_resident_after_cpu_stage() -> None:
     frame = np.random.default_rng(31).random((48, 64, 3), dtype=np.float32)
     cfg = _config(deblur=True, upscale=True)
     seg = ex.try_process(frame, cfg, run_deblur=True, run_upscale=True, accum=None,
-                         enabled_stages=(True, True, True, False))
+                         enabled_stages=(False, True, True, True, False))
     assert seg is None  # accumulation gap drops every later stage → empty segment
 
 
@@ -444,7 +448,7 @@ def test_prefix_invariant_allows_trailing_cpu_stage() -> None:
     cfg = _config(deblur=True, upscale=True)
     seg = ex.try_process(frame, cfg, run_deblur=True, run_upscale=True,
                          readback_uint8=True,
-                         enabled_stages=(False, True, True, True))  # fft enabled, CPU
+                         enabled_stages=(False, False, True, True, True))  # fft enabled, CPU
     assert seg is not None and seg.did_deblur and seg.did_upscale
     assert seg.image.dtype == np.float32  # uint8 suppressed: fft still consumes float
 
@@ -456,7 +460,7 @@ def test_uint8_readback_when_segment_covers_all_enabled() -> None:
     cfg = _config(deblur=True, upscale=True)
     seg = ex.try_process(frame, cfg, run_deblur=True, run_upscale=True,
                          readback_uint8=True,
-                         enabled_stages=(False, True, True, False))
+                         enabled_stages=(False, False, True, True, False))
     assert seg is not None and seg.image.dtype == np.uint8
 
 

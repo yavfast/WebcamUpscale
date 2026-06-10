@@ -135,6 +135,30 @@ class StageOps:
         # scalars clip every channel — np.clip(x, 0, 1) parity on 1..4-channel images.
         return cv2.max(cv2.min(src, (1.0, 1.0, 1.0, 1.0)), (0.0, 0.0, 0.0, 0.0))  # type: ignore[arg-type, call-overload]
 
+    # [PL_PO Phase 6d] Pre-correction resident port vocabulary (probed on UMat
+    # 2026-06-10: pow/polarToCart/compare/copyTo-with-3ch-mask all have OpenCL paths;
+    # CPU≡UMat ≤6e-8 measured).
+
+    def pow(self, src: Any, power: float) -> Any:
+        # Non-integer power needs a non-negative src (caller clips first).
+        return cv2.pow(src, power)
+
+    def sin(self, src_angle: Any, ones: Any) -> Any:
+        # Elementwise sin via polarToCart with unit magnitude: y = 1·sin(angle).
+        # cv2 has no direct elementwise sin; `ones` is a cached same-shape array.
+        return cv2.polarToCart(ones, src_angle)[1]
+
+    def compare(self, src: Any, scalar: tuple[float, float, float, float], cmp_op: int) -> Any:
+        # Per-element compare against a full 4-tuple Scalar (see clip01 CAUTION);
+        # returns a uint8 0/255 mask with src's channel count — consumable by copy_to.
+        return cv2.compare(src, scalar, cmp_op)  # type: ignore[arg-type, call-overload]
+
+    def min_max(self, src: Any) -> tuple[float, float]:
+        # Global (min, max) of a SINGLE-channel array. On UMat this is a device
+        # reduction with a scalar readback — a sync point, but ~µs of transfer.
+        mn, mx, _, _ = cv2.minMaxLoc(src)
+        return float(mn), float(mx)
+
     def bilateral_filter(self, src: Any, d: int, sigma_color: float, sigma_space: float) -> Any:
         return cv2.bilateralFilter(src, d, sigma_color, sigma_space)
 

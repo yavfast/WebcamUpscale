@@ -10,6 +10,7 @@ from __future__ import annotations
 import hashlib
 import logging
 import time
+from dataclasses import dataclass
 from pathlib import Path
 from urllib.parse import urlsplit
 
@@ -254,6 +255,12 @@ class AdaptiveDefectState:
         # Per-channel (row_correction, col_correction) from the last banding pass.
         self.banding: list[tuple[np.ndarray, np.ndarray]] | None = None
         self.noise_sigma: float | None = None
+        # [PL_PO Phase 6d] Cached (H, W, C) additive form of `banding` (row+col vectors
+        # tiled once per refresh) for single-subtract application on a GPU/ops backend.
+        # `banding_generation` is increment-only (never reset) so a consumer caching the
+        # uploaded matrix by generation can never alias a stale copy after invalidate().
+        self.banding_matrix: np.ndarray | None = None
+        self.banding_generation: int = 0
 
     def invalidate(self) -> None:
         self.frame_index = 0
@@ -261,6 +268,21 @@ class AdaptiveDefectState:
         self.defect_coords = None
         self.banding = None
         self.noise_sigma = None
+        self.banding_matrix = None
+
+
+@dataclass(frozen=True)
+class DeferredNoiseOps:
+    """[PL_PO Phase 6d] Full-frame noise corrections handed to the caller's ops
+    backend instead of being applied here: divide by `flat_field` (clip), subtract
+    `banding_matrix`, then the noise stage's final clip. Produced only by
+    `detect_and_correct_noise(..., defer_full_frame=True)` on throttled frames —
+    `NoiseDetectionResult.image` is NOT fully corrected until these are applied.
+    """
+
+    flat_field: np.ndarray | None
+    banding_matrix: np.ndarray | None
+    banding_generation: int
 
 
 def detect_and_correct_noise(
@@ -271,12 +293,21 @@ def detect_and_correct_noise(
     flat_field: np.ndarray | None = None,
     *,
     state: AdaptiveDefectState | None = None,
-) -> tuple[NoiseDetectionResult, None]:
+    defer_full_frame: bool = False,
+) -> tuple[NoiseDetectionResult, DeferredNoiseOps | None]:
     """[SP_SND_02_02] Sensor noise compensation pipeline.
 
     Order per spec: dark_frame → known-defect replacement → adaptive MAD
     hot/dead detection → flat_field → row/col banding correction. Fully
     vectorized; ~12 ms for 640x480 with all stages.
+
+    [PL_PO Phase 6d] `defer_full_frame=True` (requires `state`): on throttled
+    frames, the full-frame flat-divide and cached-banding-subtract are NOT applied
+    here — they come back as `DeferredNoiseOps` for the caller's ops backend (GPU
+    resident zone), together with the stage's final clip. Refresh frames (banding
+    vectors recomputed) still run fully on CPU because the medians must measure
+    the flat-corrected frame. The applied/corrected flags in the result describe
+    the complete chain (CPU prelude + deferred ops).
     """
     start = time.perf_counter()
     h, w, c = image.shape
@@ -397,11 +428,30 @@ def detect_and_correct_noise(
                     any_defect[ys, xs] = True
             noise_sigma = state.noise_sigma
 
+    # [C_PO_03_01_10] Banding refresh schedule — needed before [d]: a refresh frame
+    # must measure its medians on the flat-corrected frame, so flat-field cannot be
+    # deferred to the caller's ops backend on that frame.
+    refresh = int(config.banding_refresh_interval)
+    cached_banding = state.banding if state is not None else None
+    banding_compute_now = config.banding_correction and (
+        state is None
+        or cached_banding is None
+        or refresh <= 1
+        or state.frame_index % refresh == 0
+    )
+    defer = defer_full_frame and state is not None and not banding_compute_now
+    deferred_flat: np.ndarray | None = None
+    deferred_banding: np.ndarray | None = None
+
     # [d] Flat-field normalization — removes per-pixel gain FPN + vignette
     if flat_field is not None and config.flat_field_correction:
         if flat_field.shape == result.shape:
-            safe_flat = np.maximum(flat_field.astype(np.float32), 1e-6)
-            result = np.clip(result / safe_flat, 0.0, 1.0)
+            if defer:
+                # [PL_PO Phase 6d] Caller divides (and clips) on its ops backend.
+                deferred_flat = flat_field
+            else:
+                safe_flat = np.maximum(flat_field.astype(np.float32), 1e-6)
+                result = np.clip(result / safe_flat, 0.0, 1.0)
             flat_field_applied = True
 
     # [e] Row/column banding correction — removes readout stripe noise.
@@ -412,14 +462,7 @@ def detect_and_correct_noise(
         # the four full-frame np.median reductions per channel run only every
         # `banding_refresh_interval` frames; in between the cached 1-D correction
         # vectors are re-applied (two broadcast subtractions per channel).
-        refresh = int(config.banding_refresh_interval)
-        cached_banding = state.banding if state is not None else None
-        compute_now = (
-            state is None
-            or cached_banding is None
-            or refresh <= 1
-            or state.frame_index % refresh == 0
-        )
+        compute_now = banding_compute_now
         row_mags: list[float] = []
         col_mags: list[float] = []
         if compute_now:
@@ -442,14 +485,31 @@ def detect_and_correct_noise(
                 col_mags.append(float(np.mean(np.abs(col_corr))))
             if state is not None:
                 state.banding = corrections
+                state.banding_matrix = None  # stale tiled form; rebuilt lazily
         else:
             assert cached_banding is not None
-            for ch, (row_corr, col_corr) in enumerate(cached_banding):
-                chan = result[:, :, ch]
-                chan -= row_corr[:, np.newaxis]
-                chan -= col_corr[np.newaxis, :]
-                row_mags.append(float(np.mean(np.abs(row_corr))))
-                col_mags.append(float(np.mean(np.abs(col_corr))))
+            if defer:
+                # [PL_PO Phase 6d] Tile the cached vectors into a single additive
+                # (H, W, C) matrix once per refresh; the caller applies it as ONE
+                # subtract on its ops backend instead of 2·C broadcast ops here.
+                assert state is not None
+                if state.banding_matrix is None:
+                    state.banding_matrix = np.stack(
+                        [rc[:, np.newaxis] + cc[np.newaxis, :] for rc, cc in cached_banding],
+                        axis=-1,
+                    ).astype(np.float32)
+                    state.banding_generation += 1
+                deferred_banding = state.banding_matrix
+                for row_corr, col_corr in cached_banding:
+                    row_mags.append(float(np.mean(np.abs(row_corr))))
+                    col_mags.append(float(np.mean(np.abs(col_corr))))
+            else:
+                for ch, (row_corr, col_corr) in enumerate(cached_banding):
+                    chan = result[:, :, ch]
+                    chan -= row_corr[:, np.newaxis]
+                    chan -= col_corr[np.newaxis, :]
+                    row_mags.append(float(np.mean(np.abs(row_corr))))
+                    col_mags.append(float(np.mean(np.abs(col_corr))))
         banding_corrected = True  # final in-place clip below covers the banding deltas
         row_mag_total = float(np.mean(row_mags)) if row_mags else 0.0
         col_mag_total = float(np.mean(col_mags)) if col_mags else 0.0
@@ -459,9 +519,20 @@ def detect_and_correct_noise(
         state.frame_index += 1
     elapsed = time.perf_counter() - start
 
-    # [C_PO_03_01_09] Clip in place — `result` is the function's own working buffer;
-    # the model validator no longer pays the astype copy for float32 input.
-    np.clip(result, 0.0, 1.0, out=result)
+    deferred: DeferredNoiseOps | None = None
+    if deferred_flat is not None or deferred_banding is not None:
+        deferred = DeferredNoiseOps(
+            flat_field=deferred_flat,
+            banding_matrix=deferred_banding,
+            banding_generation=state.banding_generation if state is not None else 0,
+        )
+        # The stage's final clip moves to the caller, AFTER the deferred ops —
+        # everything CPU-side is already in [0,1] (dark-subtract clips itself;
+        # replacements write medians of clipped windows).
+    else:
+        # [C_PO_03_01_09] Clip in place — `result` is the function's own working
+        # buffer; the model validator no longer pays the astype copy for float32 input.
+        np.clip(result, 0.0, 1.0, out=result)
     noise_result = NoiseDetectionResult(
         image=result,
         defects_found=defects_found,
@@ -476,7 +547,7 @@ def detect_and_correct_noise(
         processing_time_sec=elapsed,
     )
 
-    return noise_result, None
+    return noise_result, deferred
 
 
 # ---------------------------------------------------------------------------

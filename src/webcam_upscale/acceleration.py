@@ -35,6 +35,7 @@ logger = logging.getLogger(__name__)
 
 # Stages addressable by the acceleration plan (SP_PO_01_15).
 _PLAN_STAGES: tuple[PipelineStage, ...] = (
+    PipelineStage.PRE_CORRECTION,
     PipelineStage.MOTION,
     PipelineStage.ACCUMULATION,
     PipelineStage.RESTORATION,
@@ -204,9 +205,10 @@ def clamp_plan_to_implemented(
     return plan
 
 
-# [PL_PO Phase 6b/6c/6f] Resident coverage of the stream executor.
+# [PL_PO Phase 6b/6c/6d/6f] Resident coverage of the stream executor.
 STREAM_RESIDENT_STAGES: frozenset[PipelineStage] = frozenset(
     {
+        PipelineStage.PRE_CORRECTION,
         PipelineStage.ACCUMULATION,
         PipelineStage.RESTORATION,
         PipelineStage.UPSCALE,

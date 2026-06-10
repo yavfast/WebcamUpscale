@@ -388,13 +388,15 @@ Input:
 | image | ndarray[H, W, C] | yes | float32; значення ∈ [0.0, 1.0]; C ∈ {1, 3} |
 | config | NoiseDetectionConfig | yes | enabled == true |
 | profile | CalibrationProfile or null | no | Завантажений профіль для поточної камери |
-| state | AdaptiveDefectState or null | no | null | Стрім-кеш детекції ([C_PO_03_01_10]): лічильник кадрів + кешовані координати дефектів + banding-вектори + noise_sigma. null (batch/one-shot) = повна детекція щовиклику |
+| state | AdaptiveDefectState or null | no | null | Стрім-кеш детекції ([C_PO_03_01_10]): лічильник кадрів + кешовані координати дефектів + banding-вектори (+ тайлована banding-матриця з increment-only generation, [PL_PO Phase 6d]) + noise_sigma. null (batch/one-shot) = повна детекція щовиклику |
+| defer_full_frame | bool | no | false; вимагає `state`. [PL_PO Phase 6d]: на throttle-кадрах full-frame flat-divide та banding-subtract НЕ застосовуються — повертаються як DeferredNoiseOps (разом із фінальним clip стадії) для ops-бекенда викликача (GPU-резидентна зона). Refresh-кадри завжди повністю на CPU (медіани мають міряти flat-скоригований кадр) |
 
 Output:
 | Field | Type | Description |
 |-------|------|-------------|
-| result | NoiseDetectionResult | Скориговане зображення та статистика |
+| result | NoiseDetectionResult | Скориговане зображення та статистика. При defer: `image` частково скоригований (без flat/banding); applied/corrected-прапорці описують ПОВНИЙ ланцюг (CPU-прелюдія + deferred) |
 | updated_adaptive_map | DefectMap or null | Оновлена adaptive map (null якщо adaptive_detection вимкнено або не оновлювалась) |
+| deferred | DeferredNoiseOps or null | [PL_PO Phase 6d] flat_field / banding_matrix / banding_generation до застосування викликачем; null коли нічого не відкладено |
 
 Errors:
 | Code | Condition | Guidance |
@@ -1099,6 +1101,7 @@ State diagram:
 
 | Date | Change |
 |------|--------|
+| 2026-06-10 | [PL_PO Phase 6d] SP_SND_02_02 розширено: параметр `defer_full_frame` + вихід `DeferredNoiseOps` (flat_field, тайлована banding_matrix, increment-only banding_generation) — на throttle-кадрах full-frame flat/banding застосовує ops-бекенд викликача (GPU-резидентна зона); refresh-кадри незмінно повністю на CPU. AdaptiveDefectState + `banding_matrix`/`banding_generation` (generation не скидається invalidate() — захист від stale-аліасингу кешованого UMat). Дефолтна поведінка (defer_full_frame=false) біт-незмінна |
 | 2026-05-22 | Initial version — 12 data structures, 11 contracts, per-camera calibration, 5 noise correction methods, .badpixels export |
 | 2026-05-22 | v1.1 — Review fixes: CameraIdSource promoted to standalone enum (SP_SND_01_03a). NoiseDetectionResult counting semantics clarified (defects_found = unique positions, per_channel_defects counts per channel independently). Extension of SP_WUS PreCorrectionConfig/Result formally documented |
 | 2026-05-23 | Implementation alignment — code restored to SP_SND_02_02 (MAD-relative adaptive detection via cv2.medianBlur on |x − med|; vectorized hot+dead per channel). Row/column banding correction and flat-field normalization wired into `detect_and_correct_noise` and `pre_correct_image(flat_field=...)`. Helper `get_calibration_arrays()` returns `(dark, mask, flat)` for pipeline/streaming. No spec changes — clarification only |

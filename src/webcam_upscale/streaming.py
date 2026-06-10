@@ -38,7 +38,7 @@ from .models import (
     resolve_mode_to_stages,
 )
 from .noise_detection import AdaptiveDefectState
-from .pre_correction import pre_correct_image
+from .pre_correction import apply_correction_plan, estimate_pre_correction, pre_correct_image
 from .resident import ResidentAccumParams, ResidentChainExecutor
 from .restoration import estimate_psf, restore_image
 from .scene_state import StreamSceneState
@@ -53,6 +53,12 @@ from .upscale import upscale_image
 from .utils import to_float32
 
 logger = logging.getLogger(__name__)
+
+# [PL_PO Phase 6d] Frame-area floor for putting stage [2] into the resident GPU
+# segment. Below it the chain's fixed costs (kernel dispatch ×~20, upload,
+# minMaxLoc sync) exceed the CPU LUT path (measured live + offline on RTX 2080 Ti:
+# 0.81× @0.31 MP, 0.95× @0.52 MP, 1.30× @0.92 MP, 1.19× @2.07 MP).
+_PRECORR_RESIDENT_MIN_PIXELS = 600_000
 
 
 @dataclass
@@ -764,6 +770,9 @@ class _StreamContext:
             if getattr(self, '_dark_frame_dirty', False):
                 dark_frame, defect_mask, flat_field = self._load_calibration()
                 self._dark_frame_dirty = False
+                # New calibration arrays → drop the device-side "calib:" slots
+                # (flat field / banding) so the resident zone re-uploads them.
+                resident_executor.on_config_change()
             try:
                 frame = self.input_queue.get(timeout=0.5)
             except queue.Empty:
@@ -822,23 +831,61 @@ class _StreamContext:
                     precorr_params.clear()
                     resident_executor.on_scene_change()
 
-                # Pre-correction (defect removal + WB/gamma/levels)
+                # Pre-correction (defect removal + WB/gamma/levels).
+                # [PL_PO Phase 6d] When the plan places PRE_CORRECTION on RESIDENT,
+                # only the CPU prelude runs here (noise CPU steps + parameter
+                # estimation on the subsample); the full-frame corrections join the
+                # resident segment below. The prelude steps the throttle/smoothing
+                # state, so a declined segment must apply the SAME plan on CPU —
+                # never re-run pre_correct_image for the frame.
+                # Size gate (measured 2026-06-10, RTX 2080 Ti): the ~20-kernel
+                # resident chain + upload/minMaxLoc sync loses to the CPU LUT path
+                # below ~0.6 MP (640×480: 0.81×; 960×540: 0.95×) and wins above
+                # (1280×720: 1.30×, 1080p: 1.19×) — small frames stay on CPU.
+                _precorr_plan = None
+                _precorr_prelude_ms = 0.0
                 if (stages.pre_correction and config.pre_correction is not None
                         and config.pre_correction.enabled):
                     _t0 = time.perf_counter()
-                    pc = pre_correct_image(
-                        current, config.pre_correction,
-                        dark_frame, defect_mask, flat_field,
-                        detection_state=defect_state,
-                        param_state=precorr_params,
+                    _res_precorr = (
+                        _plan is not None
+                        and _plan.per_stage_backend.get(PipelineStage.PRE_CORRECTION)
+                        is StageBackend.RESIDENT
+                        and current.ndim == 3 and current.shape[2] == 3
+                        and current.shape[0] * current.shape[1]
+                        >= _PRECORR_RESIDENT_MIN_PIXELS
                     )
-                    current = pc.image
-                    if pc.noise_result:
-                        self.stats.noise_defects_found = pc.noise_result.defects_found
-                        self.stats.noise_defects_corrected = pc.noise_result.defects_corrected
-                        self.stats.dark_frame_applied = pc.noise_result.dark_frame_applied
-                        scene.report_noise_sigma(pc.noise_result.noise_sigma)
-                    self._record_stage_timing("pre_correction", (time.perf_counter() - _t0) * 1000.0, "CPU")
+                    if _res_precorr:
+                        _precorr_plan = estimate_pre_correction(
+                            current, config.pre_correction,
+                            dark_frame, defect_mask, flat_field,
+                            detection_state=defect_state,
+                            param_state=precorr_params,
+                        )
+                        current = _precorr_plan.frame
+                        nr = _precorr_plan.noise_result
+                        if nr:
+                            self.stats.noise_defects_found = nr.defects_found
+                            self.stats.noise_defects_corrected = nr.defects_corrected
+                            self.stats.dark_frame_applied = nr.dark_frame_applied
+                            scene.report_noise_sigma(nr.noise_sigma)
+                        _precorr_prelude_ms = (time.perf_counter() - _t0) * 1000.0
+                        # Stage timing is recorded after the resident segment resolves
+                        # (RESIDENT when the executor takes it, CPU on decline).
+                    else:
+                        pc = pre_correct_image(
+                            current, config.pre_correction,
+                            dark_frame, defect_mask, flat_field,
+                            detection_state=defect_state,
+                            param_state=precorr_params,
+                        )
+                        current = pc.image
+                        if pc.noise_result:
+                            self.stats.noise_defects_found = pc.noise_result.defects_found
+                            self.stats.noise_defects_corrected = pc.noise_result.defects_corrected
+                            self.stats.dark_frame_applied = pc.noise_result.dark_frame_applied
+                            scene.report_noise_sigma(pc.noise_result.noise_sigma)
+                        self._record_stage_timing("pre_correction", (time.perf_counter() - _t0) * 1000.0, "CPU")
 
                 # [PL_PO Phase 6b/6c] [SP_PO_02_08] Resident segment: [4] EMA + [5]
                 # Wiener + [6] bicubic on UMat — one upload, one full readback. The
@@ -874,13 +921,17 @@ class _StreamContext:
                         and _plan.per_stage_backend.get(PipelineStage.FFT_FILTER)
                         is StageBackend.RESIDENT
                     )
-                    if _res_accum or _res_deblur or _res_upscale or _res_fft:
+                    if _res_accum or _res_deblur or _res_upscale or _res_fft or _precorr_plan is not None:
                         _accum_params = None
                         if _res_accum:
                             # CPU prelude: block-motion gate stays on CPU (cheap,
                             # block-level); mask + ratio shared with the CPU path.
                             # The detector is stateful — the mask is computed ONCE here
                             # and reused by update() if the executor declines (review #3).
+                            # [PL_PO Phase 6d] With resident pre-correction, `current`
+                            # is the PRELUDE frame (pre-WB/tone) — the detector then
+                            # sees that domain consistently across frames; a gpuMode
+                            # hot-switch causes a one-frame domain transient only.
                             accumulator.apply_block_motion(_sc.block_motion)
                             _zone = accumulator.compute_zone_mask(current)
                             _zone_computed = True
@@ -892,10 +943,13 @@ class _StreamContext:
                                     if _zone is not None else None
                                 ),
                             )
-                        # Which of [4]..[7] runs SOMEWHERE this frame — the executor
-                        # enforces the prefix invariant + the uint8 coverage rule
-                        # from these (review #2).
+                        # Which of [2],[4]..[7] still has to run SOMEWHERE this frame —
+                        # the executor enforces the prefix invariant + the uint8
+                        # coverage rule from these (review #2). Pre-correction counts
+                        # as pending only when its plan exists (the CPU path already
+                        # ran above and arrives pre-applied).
                         _enabled_stages = (
+                            _precorr_plan is not None,
                             stages.accumulation,
                             stages.deblur and config.restoration is not None
                             and config.restoration.enabled,
@@ -910,10 +964,19 @@ class _StreamContext:
                             accum=_accum_params,
                             readback_uint8=True,
                             run_fft=_res_fft,
+                            precorr=_precorr_plan,
                             enabled_stages=_enabled_stages,
                         )
                         if _res_seg is not None:
                             current = _res_seg.image
+                            _xfer_left = _res_seg.transfer_ms
+                            if _res_seg.did_precorr:
+                                self._record_stage_timing(
+                                    "pre_correction",
+                                    _precorr_prelude_ms + _res_seg.precorr_ms,
+                                    StageBackend.RESIDENT.value, _xfer_left,
+                                )
+                                _xfer_left = 0.0
                             if _res_seg.did_accum:
                                 scene.report_motion_ratio(accumulator.last_motion_ratio)
                                 # The CPU accumulator state is stale while the resident
@@ -922,11 +985,11 @@ class _StreamContext:
                                 accumulator.reset_state()
                                 self._record_stage_timing(
                                     "accumulation", _res_seg.accum_ms,
-                                    StageBackend.RESIDENT.value, _res_seg.transfer_ms,
+                                    StageBackend.RESIDENT.value, _xfer_left,
                                 )
+                                _xfer_left = 0.0
                             if _res_seg.focus_after is not None:
                                 scene.report_focus(_res_seg.focus_after)
-                            _xfer_left = 0.0 if _res_seg.did_accum else _res_seg.transfer_ms
                             if _res_seg.did_deblur:
                                 self._record_stage_timing(
                                     "deblur", _res_seg.deblur_ms,
@@ -944,6 +1007,23 @@ class _StreamContext:
                                     "fft_filter", _res_seg.fft_ms,
                                     StageBackend.RESIDENT.value, _xfer_left,
                                 )
+
+                # [PL_PO Phase 6d] Resident segment declined (or skipped) the
+                # pre-correction it was handed — apply the SAME estimated plan on
+                # CPU. The prelude already stepped the throttle/smoothing state, so
+                # re-running pre_correct_image would double-step it.
+                if _precorr_plan is not None and not (
+                    _res_seg is not None and _res_seg.did_precorr
+                ):
+                    _t0 = time.perf_counter()
+                    current = apply_correction_plan(StageOps(), current, _precorr_plan)
+                    # Honest stage cost = prelude + CPU apply only — the zone-mask
+                    # compute and the failed try_process attempt are not this stage.
+                    self._record_stage_timing(
+                        "pre_correction",
+                        _precorr_prelude_ms + (time.perf_counter() - _t0) * 1000.0,
+                        "CPU",
+                    )
 
                 # Rolling accumulation
                 if (not (_res_seg is not None and _res_seg.did_accum)

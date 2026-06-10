@@ -547,7 +547,7 @@ Invariants:
 Purpose: виконати стадії [2]–[8] кадру в резидентній OpenCL/UMat-зоні з одним
 upload та одним uint8-readback.
 
-Input: `plan: EffectivePlan` (стадії RESIDENT), `frame: ndarray` (після CPU-прелюдії), `prelude: PreludeParams` (LUT, WB-гейни, defect-координати — обчислені на CPU).
+Input: `plan: EffectivePlan` (стадії RESIDENT), `frame: ndarray` (після CPU-прелюдії), `prelude: PreCorrectionPlan` (WB-гейни, exposure factor/knee, tone p_eff/amplitude, levels-афінні коефіцієнти, flat-field, banding-матриця з increment-only generation — оцінені на CPU-субсемплі реплеєм ланцюга корекцій; PL_PO Phase 6d).
 Output: `output_frame: ndarray (uint8)`, `stage_timings`.
 
 Processing logic (pseudocode):
@@ -562,9 +562,11 @@ Processing logic (pseudocode):
             RETURN None                                       // кадр іде існуючим per-stage
                                                               // CPU/UMAT-шляхом, лог, без збою стріму
 
-Invariant (prefix): сегмент — **префікс** увімкненого порядку [4]→[5]→[6]→[7]: стадія
+Invariant (prefix): сегмент — **префікс** увімкненого порядку [2]→[4]→[5]→[6]→[7]: стадія
 приєднується лише якщо всі ввімкнені попередні стадії теж у сегменті (інакше пізня
-резидентна стадія обробила б кадр ДО ранньої CPU-стадії). uint8-readback — лише коли
+резидентна стадія обробила б кадр ДО ранньої CPU-стадії). [2] вважається «увімкненою
+очікуваною» лише коли подано PreCorrectionPlan — CPU-шлях pre_correct_image виконується
+ДО виклику й кадр приходить уже скоригованим. uint8-readback — лише коли
 сегмент покриває всі ввімкнені стадії.
 
 Invariants:
@@ -572,7 +574,19 @@ Invariants:
 - Розрив ланцюга (motion-readback 6g, shader opt-out PL_PO_DEC_03, CPU/UMAT-стадія
   посередині) додає по одному readback+upload на межі; фіксується в `stage_timings`.
 - Вихід RESIDENT-ланцюга еквівалентний CPU-шляху: ≤1e-3 (FFT-стадії, SP_PO_DEC_01),
-  ≤1e-4 (інші оп), ≤1/255 (tone via uint8-LUT, DEC: PL_PO_DEC_04).
+  ≤1e-4 (інші оп), ≤1/255 (стадія [2]: аналітичні per-pixel оп — pow/polarToCart-sin/exp
+  — замість 256-entry uint8-LUT; PL_PO_DEC_04 уточнено виміром 2026-06-10: tone =
+  luma-gain, який по-канальний LUT не виражає, а WB-вихід виходить за uint8-домен).
+  **Tone-gain обчислюється на лумі, КВАНТОВАНІЙ до референс-LUT-сітки** (1024·⌈vmax⌉
+  бакетів; vmax — точний max(1, lum.max()) через minMaxLoc на девайсі): сирий
+  аналітичний gain розходиться як L^(p_eff−1)→∞ при L→0, тоді як референс-LUT
+  занулює gain для L нижче пів-бакета (crush) — на темних сценах розбіжність сягала
+  0.23..0.61 (review 2026-06-10 #1). Квантована форма відтворює LUT-значення в
+  кожній точці сітки включно з crush; виміряно ≤1.2e-3 по матриці конфігурацій
+  включно з темними кадрами (CPU і UMat).
+- Прелюдія степить спільний throttle/smoothing-стан рівно раз на кадр: відхилений
+  сегмент застосовує ТОЙ САМИЙ план на CPU (apply_correction_plan(StageOps)), а не
+  повторний pre_correct_image.
 
 ### 02_09. QueryGpuCapabilities  {#SP_PO_02_09}
 
@@ -862,6 +876,7 @@ Rule: одночасний паралелізм лише на одному рі�
 
 | Date | Change |
 |------|--------|
+| 2026-06-10 | **Phase 6d (стадія [2] у резидентній зоні):** 02_08 Input — `PreludeParams` конкретизовано в `PreCorrectionPlan` (estimate/apply-спліт у pre_correction.py: прелюдія оцінює параметри реплеєм ланцюга на CPU-субсемплі, степить throttle/smoothing-стан рівно раз; apply — одне тіло оп для CPU/UMat). Prefix-інваріант розширено до [2]→[4]→[5]→[6]→[7]. Інваріант еквівалентності [2] уточнено: аналітичні оп (pow/polarToCart-sin/exp/compare+copyTo) замість 256-entry uint8-LUT з PL_PO_DEC_04 — tone є luma-gain (по-канальний LUT не виражає), WB-вихід поза uint8-доменом. Review-фікс: tone-gain рахується на лумі, квантованій до референс-LUT-сітки (інакше на темних сценах сирий аналітичний gain L^(p_eff−1) розходився до 0.61 проти LUT-crush біля нуля); виміряно ≤1.2e-3 по матриці включно з темними кадрами (гейт ≤1/255). Слоти `calib:flat`/`calib:banding` (increment-only generation)/`ones:HxW`; "calib:" інвалідується CONFIG_VERSION (перезавантаження калібрування) |
 | 2026-06-10 | **Level 2 rework (PL_PO Phase 6.0, DEC_03):** шейдерні сутності → OpenCL/UMat-зона. 01_06 TextureDescriptor → **PersistentGpuState** (іменовані персистентні UMat-слоти, інвалідація через StreamSceneState/config-version/shape), 01_07 TextureHandle → **SmoothCropGeometry** (центрований crop до `getOptimalDFTSize`-floor; crop, не pad), 01_08 ComputeProgram → **GpuSelfTestReport**, 01_09 ShaderCache → **ResidentChainExecutor**. Контракти: 02_05 → AcquireSlot/Invalidate, 02_06 → RunStartupSelfTest, 02_07 → ApplySmoothSizeCrop, 02_08 → ResidentChainExecutor.Process (1 upload → [2]–[8] → uint8-readback; cv2.error → CPU-кадр). 04_01 negotiation: RESIDENT ← opencl_available+self-test (не compute_shaders); 04_02 → slot lifecycle; 03_03/05_01/05_04/06_01 синхронізовано; GpuCapabilities.compute_shaders переозначено (лише shader opt-out) |
 | 2026-06-10 | DEC_05 resolved = B (OpenCV T-API `cv2.dft/mulSpectrums/idft` на UMat) per spike [gpu_fft.spike.md](./gpu_fft.spike.md): виміряно OpenCL dft на RTX 2080 Ti (0.48 мс @640×480 резидентно, похибка 1e-7), тихий CPU-відкат на не-smooth розмірах (~40×). Нові вимоги Level 2: smooth-size guard + startup dft self-test; pyvkfft = escalation path |
 | 2026-06-01 | Initial version — full SP_PO covering Levels 0–2: OptimizationConfig + CpuParallelism/Gpu/NumericalValidation configs, ParallelGrain/GpuMode enums, Texture Pool / Compute Dispatch / Shader Cache / Pipeline Executor entities (Level 2), timing report, GPU capabilities, Level-0 cached-spectra invariants (landed). 12 contracts, backend-negotiation + texture-lifecycle + oversubscription state machines, verification criteria, rollback per level. Design decisions DEC_01..06 (DEC_05 open — GPU FFT impl, resolves at PL_PO Level 2 phase) |

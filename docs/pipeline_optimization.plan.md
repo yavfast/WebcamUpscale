@@ -3,7 +3,7 @@
 > **Code:** PL_PO
 > **Status:** in-progress
 > **Created:** 2026-06-01
-> **Updated:** 2026-06-01
+> **Updated:** 2026-06-10
 >
 > **Concept:** [C_PO](./pipeline_optimization.concept.md)
 > **Specification:** [SP_PO](./pipeline_optimization.sp.md)
@@ -43,7 +43,7 @@
 - [x] Phase 4 — Level 0.5: timing report + integration tests
 - [x] Phase 5 — Level 1: UMat/OpenCL — 5a foundation + 5b UMat hot-path wrappers wired into `run_pipeline` (pending review + live verify)
 - [x] Phase 7 — Param-reuse + Scene-state axes, first increment (committed 6e0e983)
-- [ ] Phase 6 — Level 2: GPU-resident stream pipeline — **перший інкремент landed 2026-06-10**: 6.0+6a+6b+6c(EMA)+6f+6h ✅, 6e закрито гейтом (1.01×<2×, scipy лишається); відкрито 6d, 6g, rolling/SUBPIXEL state, [8] рішення
+- [ ] Phase 6 — Level 2: GPU-resident stream pipeline — **перший інкремент landed 2026-06-10**: 6.0+6a+6b+6c(EMA)+6f+6h ✅, 6e закрито гейтом (1.01×<2×, scipy лишається); **6d landed 2026-06-10** (pre-correction hybrid, аналітичні оп замість LUT); відкрито 6g (розблоковано 6d), rolling/SUBPIXEL state, [8] рішення
 - [x] Phase 8 — Fusion fix: MAX_OF_MIN O(N²)→O(N) на CPU (біт-точно `array_equal`, 213→77 мс @N=8 HR; 15 тестів)
 
 ## Phases
@@ -177,13 +177,23 @@ Note: AI_CORRECTION/PRE_CORRECTION not timed (outside the SP_PO_01_15 accelerate
 
 ### Phase 6 — Level 2: GPU-resident stream pipeline (OpenCL/UMat zone) [IN PROGRESS]
 
-> **Стан 2026-06-10 (перший інкремент):** 6.0 ✅, 6a ✅, 6b ✅, 6c ✅ (EMA; rolling/SUBPIXEL deferred),
+> **Стан 2026-06-10 (другий інкремент):** 6.0 ✅, 6a ✅, 6b ✅, 6c ✅ (EMA; rolling/SUBPIXEL deferred),
+> **6d ✅** (pre-correction hybrid: estimate/apply-спліт, аналітичні оп замість 256-LUT,
+> tone-gain на лумі квантованій до референс-сітки — див. changelog. **Live-вимір
+> (камера 640×480) спростував виграш на capture-роздільності**: RESIDENT 20-24 мс vs
+> CPU 15-17 (фіксовані витрати ~20 кернелів + upload + minMaxLoc-sync) → доданий
+> **size gate 0.6 MP** (`_PRECORR_RESIDENT_MIN_PIXELS`, streaming.py): виміряний
+> crossover 0.81×@0.31 MP / 0.95×@0.52 / **1.30×@0.92** / 1.19×@2.07 — стадія [2] йде
+> в резидентну зону лише від ~720p; нижче — CPU-шлях (чесний label, поведінка
+> pre-6d). Еквівалентність ≤1.2e-3 ≤ 1/255 по матриці конфігурацій ВКЛЮЧНО з темними
+> кадрами, CPU і UMat. Відома девіація: block-motion детектор у resident-режимі бачить
+> прелюдію-кадр (до WB/tone), не скоригований — домен консистентний між кадрами,
+> один перехідний кадр при hot-switch gpuMode),
 > **6e ЗАКРИТО гейтом** (виміряно 1.01× @640×480 < 2× — scipy лишається; деталі нижче), 6f ✅
-> (стадія [7] CPU+resident; [5] fft_enhance lишився CPU — follow-up), 6h ✅ (uint8-readback + JPEG-кеш),
-> 6g відкладено (потребує 6d — поки [2] на CPU, вхід [3] і так на CPU). Відкрито: **6d**, 6g,
-> rolling/SUBPIXEL resident state, [5] fft_enhance port. **[8] AI-корекція → backlog**
-> (рішення розробника 2026-06-10): матиме власну окрему концепцію; GPU-порт поза scope
-> Phase 6 (довідково: bilateral на OpenCL виміряно 2.7× повільніше за CPU).
+> (стадія [7] CPU+resident; [5] fft_enhance lишився CPU — follow-up), 6h ✅ (uint8-readback + JPEG-кеш).
+> Відкрито: **6g (розблоковано 6d)**, rolling/SUBPIXEL resident state, [5] fft_enhance port.
+> **[8] AI-корекція → backlog** (рішення розробника 2026-06-10): матиме власну окрему концепцію;
+> GPU-порт поза scope Phase 6 (довідково: bilateral на OpenCL виміряно 2.7× повільніше за CPU).
 >
 > **Live A/B (6i, перший прохід, 640×480→1280×960 @ камера ~21 fps, hot-switch OK):**
 > CPU 38.1 мс | UMAT per-stage 51.0 мс | RESIDENT 40.9 мс (з них transfer 4.9) —
@@ -241,7 +251,7 @@ JPEG-енкод і API.
 | 6a | **Ops vocabulary** (`umat_ops.py`) | Додати в `StageOps`/`UMatOps`: `add_weighted`, `multiply`, `divide`, `add`, `subtract`, `copy_to(mask)`, `lut`, `cvt_color`, `split`/`merge`, `convert_to`(dtype/scale), `log`, `exp`, `min`/`max`(clip), `bilateral_filter` — кожен із CPU-двійником | Unit-еквівалентність CPU≡UMat ≤1e-6 на кожен op; перевірка що LUT/copyTo(mask) реально мають OpenCL-шлях (бенчмарк, не припущення) |
 | 6b | **Resident chain executor** (`streaming.py`) | `_processing_loop`: один `to_device` після CPU-прелюдії, UMat наскрізь без проміжних `to_host`; readback uint8 перед енкодом; per-stage timing із чесною атрибуцією transfer; smooth-crop guard + startup self-test; `GpuMode.RESIDENT` стає implemented (`clamp_plan_to_implemented` оновити, UI dropdown +RESIDENT) | Ланцюг [5]+[6] (вже UMat-able) резидентно: сумарний transfer = 1 up + 1 down (assert у тесті); live FPS ≥ поточного UMAT-режиму |
 | 6c | **Accumulation resident state** | `_result_y/cr/cb` як персистентні UMat (життя = стрім, інвалідація на scene_change/shape); EMA через `add_weighted`; masked reset через `copy_to(mask-UMat)`; rolling mean/weighted через running-sum UMat (add/subtract краю вікна); вікно кадрів = кільцевий буфер попередньо виділених UMat. SUBPIXEL-фузії на GPU через min/max-мережі (**виміряно 2026-06-10, біт-точно**): MEDIAN — сортувальна мережа з `cv2.min`/`cv2.max` (Batcher для довільного N, кеш мережі по N; N=8 @HR 1280×960: 719→23.58 мс, 30×; N=5: 423→8.5 мс); MAX_OF_MIN ≡ по-піксельний **другий максимум** (доведено: max по парах min(fᵢ,fⱼ) = 2-га порядкова статистика) → O(N) два регістри замість O(N²) пар (CPU 195→59 мс, GPU resident 23.61 мс, 8×; збіг із MEDIAN-цифрою не копіпаст — обидві фузії bandwidth-bound із порівнянною кількістю проходів, виміряні окремо) | Біт-еквівалентність EMA ≤1e-4; MEDIAN/MAX_OF_MIN — `array_equal` vs np.median/поточної реалізації; пам'ять: window UMats ≤ `vram_budget_mb`; деградація на CPU при VRAM-тиску |
-| 6d | **Pre-correction hybrid port** (DEC_04) | Full-frame ops на UMat: dark/flat/banding із кешованими калібрувальними UMat (banding-вектори тайляться в матрицю раз на refresh), WB `multiply`, exposure+tone через 256-entry `cv2.LUT` (uint8-домен; точність = display step 1/255 — відповідає правилу `lut-perf-safety`), levels affine. CPU-прелюдія: selective defect replace + MAD на throttle-кадрах + param estimation на subsample | Поелементна різниця vs CPU-шлях ≤1/255; live pre_correction(GPU) ≤ поточних 16.5 мс; LUT-тести vs пряма математика (lut-perf-safety) |
+| 6d ✅ | **Pre-correction hybrid port** (DEC_04) | **Landed 2026-06-10.** Estimate/apply-спліт (pre_correction.py): прелюдія = CPU noise-кроки (dark, selective defect replace, MAD на throttle) + параметри реплеєм ланцюга на субсемплі (степить стан раз/кадр); apply = одне ops-тіло для CPU-фолбеку і резидентної зони. **Відхилення від літери плану (виміряне):** замість 256-entry uint8-LUT — аналітичні оп (`pow`/`polarToCart`-sin/`exp`/`compare`+`copyTo`): tone — luma-gain, який по-канальний LUT не виражає; WB-вихід >1 поза uint8-доменом; аналітика точніша (≤5e-4 vs LUT-шлях) і швидша. dark лишився в CPU-прелюдії (selective replace потребує dark-віднятих значень — порядок [a]→[b] спека). Слоти: `calib:flat`, `calib:banding` (increment-only generation), `ones:HxW`; flat/banding на refresh-кадрах — повністю CPU (медіани мають flat-скоригований вхід). Нові vocabulary-оп: pow/sin/compare | **Виконано:** еквівалентність ≤1.2e-3 (≤1/255) vs CPU-шлях — 8 конфігурацій + темні кадри (review-фікс: квантована лума для tone-gain), refresh+throttle, CPU і UMat; live-вимір → size gate 0.6 MP (резидентно лише ≥~720p: 1.30×@0.92 MP; @640×480 CPU швидший — лишається CPU); live verify: gate працює, чесні label, resident-акумуляція неушкоджена, hot-switch OK, логи чисті; 288 pytest |
 | 6e | **R-L resident port** (DEC_05) | `_richardson_lucy` → повний complex `cv2.dft`-ланцюг: kernel/mirror спектри як кешовані UMat (по shape), ітерації `mul_spectrums`/`divide`/`multiply` без CPU-дотиків; luma-only як зараз | **Бенчмарк-гейт: виміряний виграш ≥2× @640×480, інакше фаза закривається з фіксацією результату** (очікування ~3-5× — неміряне); якість ≤1e-3 vs scipy-еталон |
 | 6f | **FFT-фільтри на GPU** | `_apply_fft` (restoration) + `fft_filter.py`: np.fft → `cv2.dft`+`mul_spectrums`; радіальні маски/фільтри — кешовані UMat по (shape, params) (правило hotpath-shape-derived-cache); homomorphic через `cv2.log`/`cv2.exp`; high-boost через `gaussian_blur`+`add_weighted` | Еквівалентність ≤1e-3; стадія [7] @1080p швидша за CPU-шлях (бенчмарк) |
 | 6g | **Motion на резидентному вході** | `BlockMotionDetector`: cvtColor+resize(downscale) на GPU з резидентного кадру → readback малого кадру (~КБ) → CPU block-логіка (як є) → маска вгору як UMat для 6c | Виміряти: якщо малий readback per frame дорожчий за теперішній CPU-шлях — лишити CPU (фаза-перевірка, не зобов'язання) |
@@ -394,6 +404,7 @@ O(N²) повнокадрових проходів; двохрегістрова
 
 | Date | Change |
 |------|--------|
+| 2026-06-10 | **Phase 6d** — pre-correction hybrid port landed. Бенчмарк-гейт (виміряно до коду): CPU throttled-кадр ≈12 мс @640×480, із них ~8.3 мс full-frame ops (портабельні); GPU-прототип ланцюга 5.4 мс resident @640×480 / 8.7 мс @1080p (CPU 85). Реалізація: `estimate_pre_correction` (CPU-прелюдія: dark+selective replace+MAD throttle через `detect_and_correct_noise(defer_full_frame=True)`; параметри WB/exposure/tone/levels — реплей ланцюга на [::step]-субсемплі, ті самі _smooth-ключі) + `apply_correction_plan` (ops-вокабуляр; нові оп pow/sin(polarToCart)/compare) + `ResidentChainExecutor._pre_correct_stage` (слоти calib:flat/calib:banding-by-generation/ones) + streaming-розводка (RESIDENT → прелюдія+сегмент; decline → ТОЙ САМИЙ план через StageOps — стан не подвійностепиться). **Відхилення від DEC_04-літери:** аналітичні оп замість 256-entry uint8-LUT (tone = luma-gain; WB>1 поза uint8-доменом; виміряно точніше й швидше). PipelineStage.PRE_CORRECTION додано в план/негодаційні стадії + STREAM_RESIDENT_STAGES. **Review BLOCK→fixed:** сирий аналітичний tone-gain розходився на темних сценах до 0.61 (LUT занулює gain нижче пів-бакета, аналітика L^(p_eff−1) → ліфт ~60×) → gain рахується на лумі, квантованій до референс-LUT-сітки (vmax = точний minMaxLoc на девайсі; rint vs trunc(x+0.5) — лише ties) — повна парність включно з bucket-0 crush; + warnings: чесний decline-таймінг (prelude+apply, без zone-mask/try_process), inapplicable-стадія тепер трімиться з форс-gap (head-стадії лишаються резидентними замість CPU-аналітики щокадру), VRAM-облік calib:flat за cropped-формою, dark-frame тести (lut-perf-safety §4). Гейти: ≤1.2e-3 ≤ 1/255 (матриця + темні кадри, CPU+UMat), 288 pytest (+24). **Live-вимір на камері (640×480) спростував standalone-виграш** (RESIDENT 20-24 vs CPU 15-17 мс; композитний ланцюг precorr+EMA: 26.7 vs 23.9 — фіксовані витрати дрібних кернелів, ризик із Phase-6 списку підтвердився) → **size gate `_PRECORR_RESIDENT_MIN_PIXELS`=0.6 MP** за виміряним crossover (0.81×@0.31 / 0.95×@0.52 / 1.30×@0.92 / 1.19×@2.07 MP); нижче гейту [2] лишається на CPU (pre-6d поведінка, чесний label), вище — у зоні. Live verify @640×480: gate активний, precorr CPU 14.7 мс + accumulation RESIDENT 8.7, hot-switch AUTO↔OFF багаторазово OK, журнал чистий; high-res резидентний шлях верифіковано офлайн на тому ж GPU (камера підтримує лише 640×480). 6g розблоковано. Відома девіація: block-motion бачить прелюдію-кадр у resident-режимі |
 | 2026-06-10 | **Phase 6 перший інкремент** — 6.0 docs rework (C_PO §2.1-2.2 + SP_PO_01_06..09/02_05..08 → UMat-зона); 6a ops vocabulary (15 оп; бенчмарк @1080p resident: copyTo 5.6×, log/exp ~10×, convert_to 9.6×, LUT 0.4×/cvtColor 0.7× — лишаються в ланцюгу бо CPU-детур коштує ~3.4 мс transfer; bilateral 2.7× ПОВІЛЬНІШЕ — [8] під питанням; **знайдено пастку**: cv2.min/max(UMat, bare-скаляр) заповнює лише 1-й канал Scalar — `clip01` із повними 4-кортежами + регресійний тест); 6b `resident.py` (SmoothCropGeometry/self-test/PersistentGpuState/ResidentChainExecutor; [5]Wiener+[6]bicubic, 1 upload+1 readback, RESIDENT у negotiation/UI); 6c EMA-акумуляція резидентно (persistent acc_y/cr/cb, addWeighted+copyTo-маска, scene_change скидає акумулятори; rolling/SUBPIXEL deferred); **6e ЗАКРИТО гейтом** (R-L GPU 1.01× < 2× @640×480 — виміряно, scipy лишається); 6f стадія [7] (np.fft → cv2.dft на CPU теж; shift-folded packed-фільтри кешовані; resident port; [5] fft_enhance — follow-up); 6h uint8-readback (÷4) + JPEG-кеш per frame_number у api. Live A/B: CPU 38.1 / UMAT 51.0 / RESIDENT 40.9 мс @640×480→2× (камера-paced 21 fps, hot-switch OK); 1080p→4K offline: 265/423/246 мс. 259 pytest (+33) |
 | 2026-06-10 | Phase 8 DONE — `_fuse_max_of_min` переписано у двохрегістрову O(N)-форму (2-й максимум, out=, без проміжних алокацій); 213→77 мс @N=8 HR 1280×960 на цій машині, `array_equal` vs еталон (збережений у tests/test_fusion_max_of_min.py); 15 тестів (+fuzz рев'юера 350 тріалів byte-exact); 212 pytest. Примітка: live-шлях SUBPIXEL зараз хардкодить MEAN (streaming.py) — MAX_OF_MIN досяжний лише через `_fuse_on_hr_grid` API/тести до Phase 6c |
 | 2026-06-10 | Phase 8 added — MAX_OF_MIN O(N²)→O(N) CPU-фікс як окрема фаза (біт-точно, 195→59 мс @N=8 HR; незалежний від Level 2; GPU-версія тієї ж форми — у 6c) |

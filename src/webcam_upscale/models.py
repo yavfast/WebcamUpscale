@@ -1279,6 +1279,7 @@ class BlockMotionConfig(ModelBase):
 
 # [SP_PO_01_15] PipelineStage — stages addressable by acceleration per-stage maps
 class PipelineStage(str, Enum):
+    PRE_CORRECTION = "PRE_CORRECTION"
     MOTION = "MOTION"
     ACCUMULATION = "ACCUMULATION"
     RESTORATION = "RESTORATION"
