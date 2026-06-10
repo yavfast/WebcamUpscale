@@ -9,7 +9,7 @@ only lists what is active and what has recently completed.
 | Task | Phase | Status | Contributors | Updated |
 |------|-------|--------|--------------|---------|
 | [task_C_SND](tasks/task_C_SND.md) — Sensor Noise Detection & Removal | implement | in-progress ⏸ | claude-session, claude-fix-noise | 2026-05-23 |
-| [task_C_PO](tasks/task_C_PO.md) — Pipeline Processing Optimization | implement/verify | in-progress | claude-session | 2026-06-10 |
+| [task_C_PO](tasks/task_C_PO.md) — Pipeline Processing Optimization | implement | in-progress | claude-session | 2026-06-10 |
 | [task_C_TAC](tasks/task_C_TAC.md) — EMA strategy doc + adaptive-threshold gate | verify | in-progress | claude-session | 2026-05-30 |
 
 > ⏸ **C_SND** is paused: all subtasks done + committed (bc8f734), but `PL_SND`
@@ -27,9 +27,12 @@ only lists what is active and what has recently completed.
 > (2026-06-10; 6.0+6a+6b+6c-EMA+6f+6h; 6e gate-closed 1.01×<2×): резидентна
 > OpenCL/UMat-зона [4]EMA+[5]Wiener+[6]bicubic+[7]fft у стрімі, uint8-readback,
 > JPEG-кеш; live RESIDENT 31.7 мс vs UMAT 51 / CPU 38 @640×480→2×; review
-> BLOCK→fixed→PASS; 264 pytest; user-verified. Відкрито: 6d pre-correction hybrid,
-> 6g, rolling/SUBPIXEL resident, R-L warm-start + deblur full-skip (§3.1.10),
-> [8] → backlog (окрема концепція).
+> BLOCK→fixed→PASS; 264 pytest; user-verified. **6d pre-correction hybrid
+> committed 4d576a5** (2026-06-10): estimate/apply-спліт, аналітичні оп замість
+> 256-LUT, квантована лума після review BLOCK→PASS, парність ≤1.2e-3 вкл. темні
+> кадри; live-вимір → size gate 0.6 MP (@640×480 CPU швидший, ≥720p RESIDENT
+> 1.3×); 288 pytest. Відкрито: 6g (розблоковано), rolling/SUBPIXEL resident,
+> R-L warm-start + deblur full-skip (§3.1.10), [8] → backlog (окрема концепція).
 
 ## Recently Completed
 
