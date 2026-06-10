@@ -3,12 +3,12 @@
 > **Code:** SP_PO
 > **Status:** draft
 > **Created:** 2026-06-01
-> **Updated:** 2026-06-01
+> **Updated:** 2026-06-10
 >
 > **Concept:** [C_PO](./pipeline_optimization.concept.md)
 > **Depends on specs:** [SP_WUS](./webcam_upscale.sp.md) (shared types: `Frame`, `PipelineConfig`, `StreamConfig`, `UpscaleConfig`, `ShaderRuntimeType`), [SP_DBL](./deblur.sp.md) (Wiener/Richardson-Lucy contracts that Level 0 optimizes)
 > **Used by specs:** —
-> **Plan:** — (PL_PO not yet created)
+> **Plan:** [PL_PO](./pipeline_optimization.plan.md) (in-progress)
 >
 > Специфікація структур даних та контрактів для оптимізації обчислювального
 > піпелайну [C_WUS]. Покриває чотири рівні: **Level 0** (CPU-side алгоритмічна
@@ -99,7 +99,7 @@ Fields:
 | mode | GpuMode | yes | OFF | — | Глобальний режим GPU-прискорення (SP_PO_01_05) |
 | per_stage | map<PipelineStage, GpuStageBackend> | no | {} | ключі ∈ SP_PO_01_15 | Per-stage перевизначення бекенду |
 | runtime_preference | ShaderRuntimeType | no | AUTO | reuse SP_WUS | Бажаний shader runtime для RESIDENT (OPENGL_GLSL/VULKAN_WGPU/AUTO) |
-| vram_budget_mb | int or null | no | null | null → auto-detect; ≥ 64 | Верхня межа VRAM під Texture Pool |
+| vram_budget_mb | int or null | no | null | null → auto-detect; ≥ 64 | Верхня межа VRAM під PersistentGpuState (SP_PO_01_06) |
 | allow_fallback | bool | no | true | — | Дозволити деградацію до нижчого рівня/CPU при недоступності |
 
 Invariants:
@@ -121,71 +121,94 @@ Invariants:
 **GpuStageBackend** (per-stage override): `AUTO | CPU | UMAT | RESIDENT` — та сама семантика
 для окремої стадії; `AUTO` успадковує рішення від глобального `mode`.
 
-### 01_06. TextureDescriptor  {#SP_PO_01_06}
+### 01_06. PersistentGpuState  {#SP_PO_01_06}
 
-> Implements: [C_PO_02_01](./pipeline_optimization.concept.md#C_PO_02_01) (Texture Pool)
+> Implements: [C_PO_02_01](./pipeline_optimization.concept.md#C_PO_02_01) (Persistent GPU State)
+> Reworked 2026-06-10 (PL_PO Phase 6.0): TextureDescriptor → UMat-зона.
 
-Ключ ідентифікації GPU-текстури в пулі.
+Реєстр іменованих персистентних UMat-буферів резидентної зони. Життя = стрім;
+консюмер — `ResidentChainExecutor` (SP_PO_01_09) та стадійні порти 6c–6f.
 
 Fields:
 | Field | Type | Required | Constraints | Description |
 |-------|------|----------|-------------|-------------|
-| stage | PipelineStage | yes | ∈ SP_PO_01_15 | Стадія-власник проміжного результату |
-| width | int | yes | ≥ 1 | Ширина в пікселях |
-| height | int | yes | ≥ 1 | Висота в пікселях |
-| channels | int | yes | ∈ {1, 2, 4} | 1=luma/real, 2=complex (FFT), 4=RGBA |
-| dtype | enum(F32, F16) | yes | — | Формат компонента |
+| slots | map<str, UMat> | yes | — | Ім'я слота → UMat. Класи слотів: калібрування (`dark`, `flat`, `banding_matrix`), акумулятори (`acc_y`, `acc_cr`, `acc_cb`, `running_sum`), спектри/маски (`wiener_h:{shape}`, `radial_mask:{shape,params}`, `rl_kernel:{shape}`), вікно кадрів (`window:{i}`) |
+| shape_key | tuple(int, int) | yes | — | (H, W) кадру, під який виділено стан; зміна → повна інвалідація |
+| config_version | int | yes | ≥ 0 | Монотонний лічильник конфігурації (Phase 7); розбіжність із поточним → інвалідація залежних слотів |
+| allocated_mb | float | yes | ≥ 0 | Оцінка зайнятого VRAM (Σ slots) |
 
 Invariants:
-- `TextureDescriptor` є **value-ключем** (рівність за всіма полями); два дескриптори з
-  однаковими полями адресують один клас текстур у пулі.
+- Доступ до `slots` — лише з processing-потоку стріму (один власник, без блокувань).
+- Слоти спектрів/масок підпорядковані правилу `hotpath-shape-derived-cache`:
+  ключ містить shape+params, перевиділення лише при зміні ключа.
+- `allocated_mb` ≤ `GpuAccelerationConfig.vram_budget_mb`; перевищення при виділенні
+  → деградація стадії на UMAT/CPU (не виключення в hot path).
 
-### 01_07. TextureHandle  {#SP_PO_01_07}
+### 01_07. SmoothCropGeometry  {#SP_PO_01_07}
 
-Посилання на конкретну GPU-текстуру, видане пулом.
+> Reworked 2026-06-10 (PL_PO Phase 6.0): TextureHandle → smooth-crop контракт.
 
-Fields:
-| Field | Type | Description |
-|-------|------|-------------|
-| id | int | Унікальний ідентифікатор у межах пулу |
-| descriptor | TextureDescriptor | Опис текстури |
-| state | enum(FREE, BUSY) | Поточний стан (SP_PO_04_02) |
-
-Invariants:
-- `id` незмінний від виділення до інвалідації.
-- Текстура в стані `BUSY` не може бути видана повторно (`Acquire`).
-
-### 01_08. ComputeProgram  {#SP_PO_01_08}
-
-> Implements: [C_PO_02_01](./pipeline_optimization.concept.md#C_PO_02_01) (Shader Cache, Compute Dispatch)
-
-Скомпільована шейдерна програма.
-
-Fields:
-| Field | Type | Description |
-|-------|------|-------------|
-| program_hash | string | Хеш конфігурації: H(shader_source, texture_formats, uniform_layout) |
-| backend | ShaderRuntimeType | Runtime, для якого скомпільовано (OPENGL_GLSL / VULKAN_WGPU) |
-| handle | opaque | Непрозоре посилання на GPU-програму (FBO program / SPIR-V pipeline) |
-
-Invariants:
-- `program_hash` детермінований і не залежить від розміру кадру **поза** тими полями, що
-  входять у хеш (формати/uniform layout) — зміна лише вмісту текстури не інвалідує програму.
-
-### 01_09. ShaderCache  {#SP_PO_01_09}
-
-Кеш скомпільованих програм за `program_hash`.
+Геометрія обрізання кадру до 2/3/5-smooth розмірів на вході FFT-стадій
+(консюмер — SP_PO_02_07 ApplySmoothSizeCrop).
 
 Fields:
 | Field | Type | Constraints | Description |
 |-------|------|-------------|-------------|
-| entries | map<string, ComputeProgram> | — | hash → program |
-| max_entries | int | ≥ 1; default 64 | Межа кешу; при переповненні — LRU-витіснення |
+| in_size | tuple(int, int) | ≥ 1 | (W, H) вхідного кадру |
+| out_size | tuple(int, int) | out ≤ in; обидва 2/3/5-smooth | Найбільші smooth-розміри ≤ вхідних (`getOptimalDFTSize`-floor) |
+| offset | tuple(int, int) | ≥ 0 | (x, y) верхнього лівого кута: центрований crop, `(in − out) // 2` |
 
 Invariants:
-- Промах кешу → компіляція + вставка; влучення → повернення без перекомпіляції.
-- Інваліднення за зміни розміру кадру **не потрібне** (розмір не входить у hash напряму,
-  лише формати) — пор. [C_PO_03_02](./pipeline_optimization.concept.md#C_PO_03_02).
+- Якщо `in_size` уже smooth → `out_size == in_size`, `offset == (0, 0)` (no-op;
+  стандартні відео-розміри 640/480/1280/720/1920/1080 — smooth).
+- Crop детермінований для фіксованого `in_size` — обчислюється раз на shape (кеш).
+- Рішення розробника 2026-06-10: **crop, не pad** (pad змінює спектр країв і розмір буферів вікна).
+
+### 01_08. GpuSelfTestReport  {#SP_PO_01_08}
+
+> Implements: [C_PO_02_01](./pipeline_optimization.concept.md#C_PO_02_01) (Startup Self-Test)
+> Reworked 2026-06-10 (PL_PO Phase 6.0): ComputeProgram → self-test контракт.
+
+Результат одноразового OpenCL-самотесту резидентної зони (консюмер —
+SP_PO_02_06 RunStartupSelfTest; запускається на старт стріму та зміну роздільності).
+
+Fields:
+| Field | Type | Constraints | Description |
+|-------|------|-------------|-------------|
+| resolution | tuple(int, int) | ≥ 1 | (W, H), для якої виконано тест |
+| passed | bool | — | dft-roundtrip пройшов і точність у допуску |
+| max_abs_diff | float | ≥ 0 | Максимальна розбіжність GPU vs CPU еталона |
+| warmup_ms | float | ≥ 0 | Час прогріву (включно з компіляцією OpenCL-кернелів) |
+| failure_reason | str \| None | — | Текст помилки (cv2.error / точність / OpenCL недоступний) |
+
+Invariants:
+- `passed == false` → RESIDENT недоступний для цієї роздільності; план clamp-иться
+  до UMAT/CPU (`clamp_plan_to_implemented`), стрім продовжується.
+- Тест кешується по (resolution); повтор лише при зміні роздільності або рестарті стріму.
+
+### 01_09. ResidentChainExecutor  {#SP_PO_01_09}
+
+> Implements: [C_PO_02_01](./pipeline_optimization.concept.md#C_PO_02_01) (Resident Chain Executor)
+> Reworked 2026-06-10 (PL_PO Phase 6.0): ShaderCache → UMat-зона.
+
+Виконавець резидентного ланцюга стадій [2]–[8] (консюмер — `StreamManager._processing_loop`).
+
+Fields:
+| Field | Type | Constraints | Description |
+|-------|------|-------------|-------------|
+| state | PersistentGpuState | — | Персистентний GPU-стан (SP_PO_01_06) |
+| self_test | GpuSelfTestReport \| None | — | Останній self-test (SP_PO_01_08); перший тест нового виконавця (рестарт стріму) обходить process-кеш |
+
+Per-frame сутності (не поля виконавця): `UMatOps` створюється на кадр (носій
+transfer-лічильників), crop-геометрія кешується module-level по shape (SP_PO_01_07),
+per-stage таймінги повертаються в результаті сегмента.
+
+Invariants:
+- За суцільного резидентного ланцюга: `upload_count == 1`, `readback_count == 1`
+  на кадр (SP_PO_01_11); винятки (малий motion-readback 6g, shader opt-out) видимі
+  в timing-звіті як додаткові переходи.
+- Будь-який `cv2.error` усередині ланцюга → кадр перераховується на CPU
+  (`run_with_cpu_fallback`); виконавець не кидає виключень у processing-loop.
 
 ### 01_10. StageTiming  {#SP_PO_01_10}
 
@@ -283,7 +306,7 @@ Fields:
 | Field | Type | Description |
 |-------|------|-------------|
 | opencl_available | bool | Чи доступний OpenCL (для UMAT/Level 1) |
-| compute_shaders | bool | Чи підтримуються compute shaders (для RESIDENT/Level 2) |
+| compute_shaders | bool | Чи підтримуються compute shaders (shader_runtime; для opt-out-апскейлу FSR/FSRCNNX). RESIDENT/Level 2 від цього поля **не** залежить — резидентна зона вимагає `opencl_available` + self-test (SP_PO_02_06, reworked 6.0) |
 | best_runtime | ShaderRuntimeType | Найкращий доступний runtime (AUTO-резолв: OPENGL_GLSL → VULKAN_WGPU → COMPAT) |
 | vram_total_mb | int or null | Загальний VRAM (null якщо невизначено) |
 | vram_free_mb | int or null | Вільний VRAM |
@@ -432,81 +455,124 @@ Invariants:
 - Для глобальних частотних стадій (`MOTION` phase-corr, `RESTORATION` Wiener) ніколи не
   повертає `TILE`.
 
-### 02_05. TexturePool.Acquire / Release (Level 2)  {#SP_PO_02_05}
+### 02_05. PersistentGpuState.AcquireSlot / Invalidate (Level 2)  {#SP_PO_02_05}
 
-Purpose: видати/повернути GPU-текстуру для проміжного результату.
+> Reworked 2026-06-10 (PL_PO Phase 6.0): TexturePool → персистентні UMat-слоти.
 
-Input (Acquire): `descriptor: TextureDescriptor`. Output: `TextureHandle` (state=BUSY).
-Input (Release): `handle: TextureHandle`. Output: — (state→FREE).
+Purpose: видати персистентний UMat-слот (виділяючи лише при промаху) та інвалідувати
+стан за сигналами StreamSceneState.
 
-Errors:
-| Code | Condition | Guidance |
-|------|-----------|----------|
-| VRAM_EXHAUSTED | немає вільної текстури AND виділення нової перевищує `vram_budget_mb` | Зменшити budget або перейти на гібрид/CPU |
-
-Processing logic (pseudocode):
-    FUNCTION Acquire(desc):
-        free = pool[desc].find(state == FREE)
-        IF free: free.state = BUSY; RETURN free
-        IF allocated_mb + size(desc) > vram_budget_mb: RAISE VRAM_EXHAUSTED
-        tex = ALLOCATE(desc); pool[desc].append(tex); tex.state = BUSY; RETURN tex
-
-Invariants:
-- Власник пулу — лише `PipelineExecutor` thread; інші потоки не виділяють/не звільняють
-  ([C_PO_03_02](./pipeline_optimization.concept.md#C_PO_03_02)).
-- Між кадрами текстури перевикористовуються без re-allocate (free-list).
-
-### 02_06. ShaderCache.GetOrCompile (Level 2)  {#SP_PO_02_06}
-
-Purpose: повернути скомпільовану `ComputeProgram` за специфікацією, компілюючи лише при промаху.
-
-Input: `shader_source`, `texture_formats`, `uniform_layout`, `backend`.
-Output: `ComputeProgram`.
+Input (AcquireSlot): `name: str`, `shape: tuple`, `dtype`. Output: `UMat` (новий або кешований).
+Input (Invalidate): `trigger: enum(SCENE_CHANGE, SHAPE_CHANGE, CONFIG_VERSION)`. Output: —.
 
 Errors:
 | Code | Condition | Guidance |
 |------|-----------|----------|
-| SHADER_COMPILATION_FAILED | драйвер відхилив компіляцію | Retry зі спрощеним шейдером; інакше fallback CPU |
-
-Invariants:
-- Однаковий вхід → той самий `program_hash` → влучення кешу (без перекомпіляції).
-
-### 02_07. ComputeDispatch.Execute (Level 2)  {#SP_PO_02_07}
-
-Purpose: виконати шейдерну програму над вхідними текстурами, повернути текстуру-результат.
-
-Input: `program: ComputeProgram`, `inputs: list<TextureHandle>`, `params: map`, `output: TextureDescriptor`.
-Output: `TextureHandle` (результат, GPU-resident).
-
-Invariants:
-- Команди можуть **батчитися** без негайного flush; flush — лише перед readback або при
-  заповненні черги ([C_PO_03_01_04](./pipeline_optimization.concept.md#C_PO_03_01_04) Pattern 5).
-- Виходи лишаються на GPU; readback не виконується тут.
-
-### 02_08. PipelineExecutor.ExecuteResident (Level 2)  {#SP_PO_02_08}
-
-Purpose: виконати ланцюг стадій повністю на GPU з одним upload та одним readback.
-
-Input: `plan: EffectivePlan` (стадії з backend=RESIDENT), `input_frame: Frame`.
-Output: `output_frame: Frame`, `timing: PipelineTimingReport`.
+| VRAM_EXHAUSTED | `allocated_mb + size(shape, dtype)` > `vram_budget_mb` | Не виключення в hot path: стадія-запитувач деградує на UMAT/CPU, подія в лог |
 
 Processing logic (pseudocode):
-    FUNCTION ExecuteResident(plan, frame):
-        tex_in = UPLOAD(frame)                       // upload_count = 1
-        cur = tex_in
-        FOR stage IN plan WHERE backend == RESIDENT:
-            prog = ShaderCache.GetOrCompile(stage.shader_spec)
-            out  = TexturePool.Acquire(stage.output_desc)
-            cur  = ComputeDispatch.Execute(prog, [cur], stage.params, out)
-        FLUSH()
-        result = READBACK(cur)                        // readback_count = 1
-        RELEASE_ALL()
-        RETURN result, timing
+    FUNCTION AcquireSlot(name, shape, dtype):
+        IF name IN slots AND slots[name].shape == shape: RETURN slots[name]
+        IF allocated_mb + size(shape, dtype) > vram_budget_mb: SIGNAL VRAM_EXHAUSTED
+        slots[name] = ALLOCATE_UMAT(shape, dtype); RETURN slots[name]
+
+    FUNCTION Invalidate(trigger):
+        SWITCH trigger:
+            SHAPE_CHANGE:   slots.clear()                          // повна
+            SCENE_CHANGE:   DROP slots WHERE class IN {акумулятори, вікно}  // калібрування/спектри живуть
+            CONFIG_VERSION: DROP slots WHERE derived_from_config   // LUT, Wiener H, маски
 
 Invariants:
-- За суцільного RESIDENT-ланцюга: рівно 1 upload + 1 readback (SP_PO_01_11).
-- Розрив ланцюга (стадія CPU/UMAT посеред RESIDENT) додає по одному readback+upload на межі;
-  фіксується в `timing`.
+- Власник — processing-потік стріму; інші потоки не виділяють/не звільняють.
+- Між кадрами слоти перевикористовуються без re-allocate (зміна shape → інвалідація).
+- Тригери інвалідації — ті самі, що в Phase 7 (StreamSceneState `scene_change`,
+  монотонний config-version): нової механіки не вводиться.
+
+### 02_06. RunStartupSelfTest (Level 2)  {#SP_PO_02_06}
+
+> Reworked 2026-06-10 (PL_PO Phase 6.0): ShaderCache.GetOrCompile → OpenCL self-test.
+
+Purpose: одноразово перевірити придатність OpenCL-зони для роздільності кадру
+та прогріти кернели до першого живого кадру.
+
+Input: `resolution: tuple(int, int)`, `ops: UMatOps`. Output: `GpuSelfTestReport` (SP_PO_01_08).
+
+Processing logic (pseudocode):
+    FUNCTION RunStartupSelfTest(resolution, ops):
+        img = SYNTHETIC_FRAME(resolution)            // детермінований патерн
+        crop = SmoothCrop(resolution)                 // SP_PO_02_07
+        TRY:
+            d = ops.to_device(img[crop])
+            spec = ops.dft(d); spec = ops.mul_spectrums(spec, spec); out = ops.idft(spec)
+            diff = MAX_ABS(ops.to_host(out) − CPU_REFERENCE(img[crop]))
+            RETURN Report(passed = diff <= 1e-3, max_abs_diff = diff, warmup_ms)
+        CATCH cv2.error AS e:
+            RETURN Report(passed = false, failure_reason = str(e))
+
+Errors:
+| Code | Condition | Guidance |
+|------|-----------|----------|
+| (немає) | self-test не кидає | `passed=false` → clamp RESIDENT→UMAT/CPU, стрім працює |
+
+Invariants:
+- Перші OpenCL-виклики на новій роздільності компілюють кернели (кілька мс) —
+  прогрів відбувається тут, не на живому кадрі.
+- Результат кешується по resolution (повтор лише на зміну роздільності/рестарт).
+
+### 02_07. ApplySmoothSizeCrop (Level 2)  {#SP_PO_02_07}
+
+> Reworked 2026-06-10 (PL_PO Phase 6.0): ComputeDispatch → smooth-crop guard.
+
+Purpose: гарантувати 2/3/5-smooth розміри на вході FFT-стадій резидентної зони —
+інакше OpenCL dft мовчки виконується на CPU (виміряно ~40× деградації, spike gpu_fft).
+
+Input: `frame_size: tuple(int, int)`. Output: `SmoothCropGeometry` (SP_PO_01_07; кешовано по shape).
+
+Processing logic (pseudocode):
+    FUNCTION SmoothCrop(size):
+        out_w = FLOOR_SMOOTH(size.w)   // найбільший getOptimalDFTSize-результат ≤ w
+        out_h = FLOOR_SMOOTH(size.h)
+        RETURN Geometry(in=size, out=(out_w, out_h), offset=((w−out_w)//2, (h−out_h)//2))
+
+Invariants:
+- Smooth-вхід → no-op (out == in, offset == 0); стандартні відео-розміри smooth.
+- Crop застосовується **раз на вході зони** (не перед кожною FFT-стадією) —
+  розміри незмінні вздовж ланцюга до upscale.
+- Silent CPU fallback всередині OpenCL dft неприпустимий: guard відсікає його до виклику.
+
+### 02_08. ResidentChainExecutor.Process (Level 2)  {#SP_PO_02_08}
+
+> Reworked 2026-06-10 (PL_PO Phase 6.0): PipelineExecutor.ExecuteResident → UMat-ланцюг.
+
+Purpose: виконати стадії [2]–[8] кадру в резидентній OpenCL/UMat-зоні з одним
+upload та одним uint8-readback.
+
+Input: `plan: EffectivePlan` (стадії RESIDENT), `frame: ndarray` (після CPU-прелюдії), `prelude: PreludeParams` (LUT, WB-гейни, defect-координати — обчислені на CPU).
+Output: `output_frame: ndarray (uint8)`, `stage_timings`.
+
+Processing logic (pseudocode):
+    FUNCTION Process(plan, frame, prelude):
+        TRY:
+            d = ops.to_device(frame)                          // upload_count = 1
+            FOR stage IN [PRE_CORRECTION..AI_CORRECTION] WHERE plan[stage] == RESIDENT:
+                d = STAGE_PORT[stage](d, state, prelude)      // SP_PO_02_05 слоти; без to_host
+            d8 = ops.convert_to(d, uint8, scale=255)          // на GPU: readback ÷4
+            RETURN ops.to_host(d8), stage_timings             // readback_count = 1
+        CATCH cv2.error:
+            RETURN None                                       // кадр іде існуючим per-stage
+                                                              // CPU/UMAT-шляхом, лог, без збою стріму
+
+Invariant (prefix): сегмент — **префікс** увімкненого порядку [4]→[5]→[6]→[7]: стадія
+приєднується лише якщо всі ввімкнені попередні стадії теж у сегменті (інакше пізня
+резидентна стадія обробила б кадр ДО ранньої CPU-стадії). uint8-readback — лише коли
+сегмент покриває всі ввімкнені стадії.
+
+Invariants:
+- За суцільного резидентного ланцюга: рівно 1 upload + 1 readback (SP_PO_01_11).
+- Розрив ланцюга (motion-readback 6g, shader opt-out PL_PO_DEC_03, CPU/UMAT-стадія
+  посередині) додає по одному readback+upload на межі; фіксується в `stage_timings`.
+- Вихід RESIDENT-ланцюга еквівалентний CPU-шляху: ≤1e-3 (FFT-стадії, SP_PO_DEC_01),
+  ≤1e-4 (інші оп), ≤1/255 (tone via uint8-LUT, DEC: PL_PO_DEC_04).
 
 ### 02_09. QueryGpuCapabilities  {#SP_PO_02_09}
 
@@ -570,8 +636,9 @@ Invariants: див. SP_PO_01_12 (інваріантність до вмісту,
 
 - `backend == UMAT` за `opencl_available == false` → fallback CPU (або
   `GPU_BACKEND_UNAVAILABLE` якщо `allow_fallback == false`).
-- `backend == RESIDENT` за `compute_shaders == false` → спроба fragment-shader шляху;
-  якщо й він недоступний → fallback CPU/UMAT за політикою.
+- `backend == RESIDENT` за `opencl_available == false` АБО self-test failed →
+  fallback UMAT (якщо OpenCL є) / CPU за політикою (reworked 6.0: RESIDENT живе
+  в OpenCL/UMat-зоні, не у shader runtime).
 
 ## 04. State Transitions  {#SP_PO_04}
 
@@ -584,24 +651,26 @@ State diagram (на стадію):
 Transition rules:
 | From | To | Condition | Side effects |
 |------|----|-----------|-------------|
-| AUTO | RESIDENT | compute_shaders AND best_runtime ≠ COMPAT | — |
-| AUTO | UMAT | NOT compute_shaders AND opencl_available | — |
+| AUTO | RESIDENT | opencl_available AND startup self-test passed (SP_PO_02_06) | — |
+| AUTO | UMAT | opencl_available AND (self-test failed OR RESIDENT не реалізований для стадії) | — |
 | AUTO | CPU | ні GPU-можливостей | — |
-| RESIDENT | UMAT/CPU | shader compile fail AND allow_fallback | StageTiming.backend оновлюється, лог |
+| RESIDENT | UMAT/CPU | self-test fail / cv2.error у ланцюгу / VRAM_EXHAUSTED, AND allow_fallback | StageTiming.backend оновлюється, лог |
 | будь-який | (error) | бекенд недоступний AND NOT allow_fallback | RAISE GPU_BACKEND_UNAVAILABLE |
 
-### 04_02. Texture Lifecycle  {#SP_PO_04_02}
+### 04_02. Persistent UMat Slot Lifecycle  {#SP_PO_04_02}
+
+> Reworked 2026-06-10 (PL_PO Phase 6.0): Texture Lifecycle → персистентні слоти.
 
 State diagram:
-    [ALLOCATED] --> [FREE] <--Acquire/Release--> [BUSY]
-                      \--invalidate(size change)--> [DROPPED]
+    [ABSENT] --AcquireSlot(miss)--> [VALID] --AcquireSlot(hit)--> [VALID]
+                                       \--Invalidate(trigger)--> [DROPPED] --lazy re-alloc--> [VALID]
 
 Transition rules:
 | From | To | Condition | Side effects |
 |------|----|-----------|-------------|
-| FREE | BUSY | Acquire(descriptor match) | mark busy |
-| BUSY | FREE | Release(handle) | back to free-list |
-| FREE | DROPPED | invalidate: розмір кадру змінився | звільнення VRAM; lazy re-alloc нового розміру |
+| ABSENT | VALID | AcquireSlot: ім'я нове або shape змінився | ALLOCATE_UMAT; allocated_mb += size |
+| VALID | VALID | AcquireSlot: (name, shape) збігаються | перевикористання без алокації |
+| VALID | DROPPED | Invalidate: SHAPE_CHANGE (усі) / SCENE_CHANGE (акумулятори+вікно) / CONFIG_VERSION (config-derived) | звільнення VRAM; lazy re-alloc при наступному AcquireSlot |
 
 ### 04_03. Oversubscription Guard  {#SP_PO_04_03}
 
@@ -620,16 +689,17 @@ Rule: одночасний паралелізм лише на одному рі�
 
 | Contract | Scenario | Input | Expected outcome |
 |----------|----------|-------|------------------|
-| ResolveAccelerationPlan | GPU present, mode=AUTO | caps.compute_shaders=true | усі прискорювані стадії → RESIDENT |
+| ResolveAccelerationPlan | GPU present, mode=AUTO | caps.opencl_available=true + self-test passed | усі прискорювані стадії → RESIDENT |
 | ResolveAccelerationPlan | No GPU, mode=AUTO | caps усе false | усі стадії → CPU (або CPU_PARALLEL якщо enabled) |
 | ResolveAccelerationPlan | mode=UMAT, no OpenCL, fallback=false | — | GPU_BACKEND_UNAVAILABLE |
 | ExecuteAccelerated | Transparent equivalence | будь-який валідний plan | вихід = CPU-еталон у межах допуску |
-| ExecuteAccelerated | Shader fail + fallback | RESIDENT, compile fail | стадія → CPU, результат коректний, лог |
+| ExecuteAccelerated | cv2.error + fallback | RESIDENT, помилка в ланцюгу | кадр → CPU, результат коректний, лог |
 | ParallelMap | TILE seam-free | локальна op, halo=радіус | = нетайлений результат (допуск) |
 | SelectGrain | Global op | RESTORATION Wiener, AUTO | ніколи TILE (CHANNEL або OFF) |
-| TexturePool.Acquire | VRAM over budget | budget малий | VRAM_EXHAUSTED |
-| ShaderCache.GetOrCompile | Cache hit | той самий spec двічі | друга компіляція не виконується |
-| ExecuteResident | Single readback | усі стадії RESIDENT | upload_count=1, readback_count=1 |
+| PersistentGpuState.AcquireSlot | VRAM over budget | budget малий | VRAM_EXHAUSTED → стадія деградує UMAT/CPU |
+| RunStartupSelfTest | Несумісна роздільність / нема OpenCL | — | passed=false, RESIDENT clamp→UMAT/CPU, без виключень |
+| ApplySmoothSizeCrop | Не-smooth розмір | 1913×1087 | crop до smooth-floor, центрований; smooth-вхід → no-op |
+| ResidentChainExecutor.Process | Single readback | усі стадії RESIDENT | upload_count=1, readback_count=1 |
 | QueryGpuCapabilities | No GPU | — | не кидає; COMPAT, усе false |
 | ValidateNumericalEquivalence | Divergence + RAISE | штучна розбіжність | NUMERICAL_DIVERGENCE |
 
@@ -642,7 +712,7 @@ Rule: одночасний паралелізм лише на одному рі�
 | Прозорість результату | `ExecuteAccelerated` вихід = `run_pipeline` без `optimization` (допуск) |
 | TILE seam-free | різниця тайленого vs нетайленого = 0 у внутрішніх пікселях, ≤ допуск на межах |
 | Oversubscription | замір: пік активних потоків ≤ cpu_count при будь-якій конфігурації |
-| Cache hit (Wiener/RL/Shader) | лічильник компіляцій/обчислень фільтра не зростає за стабільних (kernel,shape,snr) |
+| Cache hit (Wiener/RL/слоти PersistentGpuState) | лічильник обчислень фільтра/алокацій UMat не зростає за стабільних (kernel,shape,snr) |
 | Single readback | `readback_count == 1` для суцільного RESIDENT-ланцюга |
 
 ### 05_03. Integration Scenarios  {#SP_PO_05_03}
@@ -658,12 +728,13 @@ Rule: одночасний паралелізм лише на одному рі�
 
 | Case | Input | Expected behavior |
 |------|-------|-------------------|
-| FFT не-степінь-2 | W,H не 2^n | padding до next-fast-len, crop після (як Level 0) |
-| Зміна розміру кадру в стрімі | resolution change | Texture Pool invalidate старого розміру; Shader Cache валідний |
+| FFT не-степінь-2 (CPU Level 0) | W,H не 2^n | padding до next-fast-len, crop після (як Level 0) |
+| FFT не-smooth (резидентна зона) | W,H не 2/3/5-smooth | crop до `getOptimalDFTSize`-floor на вході зони (SP_PO_02_07); ніколи silent CPU fallback |
+| Зміна розміру кадру в стрімі | resolution change | PersistentGpuState.Invalidate(SHAPE_CHANGE) + новий self-test нової роздільності |
 | `max_workers=1` | enabled, 1 worker | фактично OFF — однопотоково |
 | Дуже малий кадр | pixels < min_parallel_pixels | OFF незалежно від grain |
 | `mode=OFF` із заданим `per_stage` | суперечливий конфіг | per_stage ігнорується, warning |
-| Compute shaders відсутні (ES/WebGL) | RESIDENT requested | fragment-shader render-to-texture шлях |
+| OpenCL відсутній | RESIDENT requested | self-test недосяжний → clamp UMAT неможливий теж → CPU; allow_fallback=false → GPU_BACKEND_UNAVAILABLE |
 
 ## 06. Reversibility  {#SP_PO_06}
 
@@ -675,7 +746,7 @@ Rule: одночасний паралелізм лише на одному рі�
 | Level 0 (landed) | Кеші (Wiener/RL) — суто прискорення; очищення кешів або повернення до numpy.fft не змінює результат (еталон). |
 | Level 0.5 | `enabled=false` → однопотоково; зняття коду пулу потоків не впливає на інші рівні. |
 | Level 1 (UMat) | `mode≠UMAT` → numpy-шлях; UMat-обгортки незалежні per-stage. |
-| Level 2 (resident) | Окремий `PipelineExecutor`; вимкнення (`mode≠RESIDENT`) повертає per-stage CPU/UMAT без впливу на решту. Texture Pool/Shader Cache звільняються при teardown. |
+| Level 2 (resident) | `ResidentChainExecutor` — окремий шлях у processing-loop; вимкнення (`mode≠RESIDENT`) повертає per-stage CPU/UMAT без впливу на решту. PersistentGpuState звільняється при teardown стріму. |
 | Dependent specs | SP_WUS (інтеграція через `PipelineConfig.optimization`), SP_DBL (Level 0 інваріанти). Видалення поля → дефолтна поведінка; SP_DBL контракти незмінні. |
 | External contracts | API `/api/pipeline/*`, `/api/stream/update` — `optimization` опціональний; відсутність = поточна поведінка. Timing report — адитивне розширення. |
 
@@ -791,5 +862,6 @@ Rule: одночасний паралелізм лише на одному рі�
 
 | Date | Change |
 |------|--------|
+| 2026-06-10 | **Level 2 rework (PL_PO Phase 6.0, DEC_03):** шейдерні сутності → OpenCL/UMat-зона. 01_06 TextureDescriptor → **PersistentGpuState** (іменовані персистентні UMat-слоти, інвалідація через StreamSceneState/config-version/shape), 01_07 TextureHandle → **SmoothCropGeometry** (центрований crop до `getOptimalDFTSize`-floor; crop, не pad), 01_08 ComputeProgram → **GpuSelfTestReport**, 01_09 ShaderCache → **ResidentChainExecutor**. Контракти: 02_05 → AcquireSlot/Invalidate, 02_06 → RunStartupSelfTest, 02_07 → ApplySmoothSizeCrop, 02_08 → ResidentChainExecutor.Process (1 upload → [2]–[8] → uint8-readback; cv2.error → CPU-кадр). 04_01 negotiation: RESIDENT ← opencl_available+self-test (не compute_shaders); 04_02 → slot lifecycle; 03_03/05_01/05_04/06_01 синхронізовано; GpuCapabilities.compute_shaders переозначено (лише shader opt-out) |
 | 2026-06-10 | DEC_05 resolved = B (OpenCV T-API `cv2.dft/mulSpectrums/idft` на UMat) per spike [gpu_fft.spike.md](./gpu_fft.spike.md): виміряно OpenCL dft на RTX 2080 Ti (0.48 мс @640×480 резидентно, похибка 1e-7), тихий CPU-відкат на не-smooth розмірах (~40×). Нові вимоги Level 2: smooth-size guard + startup dft self-test; pyvkfft = escalation path |
 | 2026-06-01 | Initial version — full SP_PO covering Levels 0–2: OptimizationConfig + CpuParallelism/Gpu/NumericalValidation configs, ParallelGrain/GpuMode enums, Texture Pool / Compute Dispatch / Shader Cache / Pipeline Executor entities (Level 2), timing report, GPU capabilities, Level-0 cached-spectra invariants (landed). 12 contracts, backend-negotiation + texture-lifecycle + oversubscription state machines, verification criteria, rollback per level. Design decisions DEC_01..06 (DEC_05 open — GPU FFT impl, resolves at PL_PO Level 2 phase) |

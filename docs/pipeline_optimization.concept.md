@@ -93,10 +93,19 @@ oversubscription, коли верхній пул потоків і внутрі�
 `phaseCorrelate`, `GaussianBlur`, `bilateralFilter`, `dft`) мають
 OpenCL-прискорені реалізації. Виграш ~70% при ~10% зусиль.
 
-**Рівень 2 — GPU-resident pipeline (shader_runtime):** розширення
-існуючого OpenGL/Vulkan runtime compute shaders для FFT, accumulation,
-motion. Дані залишаються на GPU між стадіями (Texture Pool). Один readback
-на виході піпелайну. Виграш ~95% при ~80% зусиль.
+**Рівень 2 — GPU-resident pipeline (одна OpenCL/UMat-зона):** вся
+по-піксельна обробка стадій [2]–[8] live-стріму виконується в одній
+резидентній OpenCL/UMat-зоні ([PL_PO_DEC_03](./pipeline_optimization.plan.md#PL_PO_DEC_03)):
+**1 upload після CPU-прелюдії → весь ланцюг на UMat → 1 readback (uint8)**
+перед JPEG-енкодом. Підстава — spike [gpu_fft.spike.md](./gpu_fft.spike.md):
+з Python нема zero-copy інтеропу OpenCL↔GL/Vulkan, тож резидентність можлива
+лише в межах одного GPU API; cv2 T-API покриває весь словник операцій (dft,
+warp, resize, LUT, арифметика). Shader-методи апскейлу (FSR/FSRCNNX) лишаються
+як свідомий opt-out з резидентності (межа зон видима в timing-звіті).
+На CPU залишаються архітектурні межі, не борг: захоплення (V4L2), оцінка
+параметрів на субсемплах, вибіркова заміна дефектів за кешованими координатами,
+decision-логіка/StreamSceneState (скаляри), JPEG-енкод і API. Виграш ~95%
+при ~80% зусиль.
 
 **Поточний стан реалізації:**
 
@@ -105,7 +114,7 @@ motion. Дані залишаються на GPU між стадіями (Textur
 | **Level 0** | CPU FFT-бекенд + кеш спектрів (Wiener, Richardson-Lucy, `measure_focus`) у `restoration.py` | ✅ landed (9fd508a; продовження: to_uint8 single-pass, param subsample, MAD float fix — c627542) |
 | **Level 0.5** | CPU thread-паралелізм — channel/frame/tile, вибірково там, де приносить виграш | ✅ landed (PL_PO Phases 1–4, 75660bc/03b7451) — accumulation TILE + debanding channel-parallel; restoration/motion лишені серійними (виміряно low-benefit) |
 | **Level 1** | OpenCV UMat/OpenCL у hot path (resize, warpAffine, dft, фільтри) | 🔄 in verify (PL_PO Phase 5a/5b, 63c3767/c627542) — UMat у UPSCALE/ACCUMULATION/Wiener, batch+stream; UMAT≡CPU 1.3e-6; на малих кадрах transfer-bound (повільніше за CPU — виграш чекає residency L2) |
-| **Level 2** | GPU-resident pipeline (compute shaders, Texture Pool, single readback) | ⏳ not started (backlog за [SP_PO_DEC_05](./pipeline_optimization.sp.md#SP_PO_DEC_05)) |
+| **Level 2** | GPU-resident pipeline (одна OpenCL/UMat-зона, персистентний GPU-стан, single readback) | 🔄 in progress (PL_PO Phase 6, sub-phases 6.0–6i; [SP_PO_DEC_05](./pipeline_optimization.sp.md#SP_PO_DEC_05)=B + PL_PO_DEC_03/04/05 resolved 2026-06-10) |
 
 Рівні 0–0.5 впроваджені; Level 1 (UMat) впроваджено в batch і stream, але на
 кадрах ≤1080p він transfer-bound — підтверджує, що справжній GPU-виграш вимагає
@@ -134,8 +143,8 @@ motion. Дані залишаються на GPU між стадіями (Textur
 | Алгоритми з C_WUS незмінні | C_PO оптимізує реалізацію, не змінює алгоритмічну суть. Той самий вхід має давати еквівалентний результат |
 | CPU fallback обов'язковий | Кожна GPU-оптимізація має CPU-альтернативу. Система працює без GPU, лише повільніше |
 | Інкрементальне впровадження | Кожна оптимізація незалежна — можна впровадити одну стадію без решти |
-| Shader runtime з C_WUS розширюється, не замінюється | Існуючий OpenGL/Vulkan/WGPU runtime — основа для нових обчислювальних шейдерів |
-| libplacebo — джерело архітектурних рішень | Запозичуємо патерни управління ресурсами, не створюємо залежність від libplacebo як бібліотеки |
+| Одна GPU-API-зона на резидентний ланцюг | З Python нема zero-copy інтеропу OpenCL↔GL/Vulkan (spike gpu_fft) — резидентна зона живе на cv2 T-API/UMat (OpenCL). Shader runtime (OpenGL/Vulkan) лишається для FSR/FSRCNNX-апскейлу як свідомий opt-out з резидентності ([PL_PO_DEC_03](./pipeline_optimization.plan.md#PL_PO_DEC_03)) |
+| libplacebo — джерело архітектурних рішень | Запозичуємо патерни управління ресурсами (персистентні буфери, кеш по shape, мінімум синхронізацій), не створюємо залежність від libplacebo як бібліотеки |
 
 **Scope — що це IS:**
 - Алгоритмічна оптимізація CPU-реалізацій без зміни результату (Level 0)
@@ -143,8 +152,8 @@ motion. Дані залишаються на GPU між стадіями (Textur
 - Incremental (dirty-region) processing — перерахунок лише змінених блоків + result-cache для локальних стадій стрім-режиму (ортогональна вісь, reuse [C_MOT] block mask)
 - Темпоральне перевикористання обчислених параметрів (defect mask, banding offsets, tone-curve, PSF) з вибірковим застосуванням та політикою інвалідації (вісь Param-reuse, §3.1.10)
 - Спільний об'єкт характеристик потоку (StreamSceneState) як вхід для складних стадій (deblur SNR/PSF, FFT, AI-гейтинг) та сигнал інвалідації кешів (вісь Scene-state, §3.1.11)
-- Перенос обчислювально важких стадій піпелайну на GPU compute/fragment shaders
-- Оптимізація шляху даних: мінімізація CPU↔GPU трансферів
+- Перенос по-піксельної обробки стадій [2]–[8] в одну резидентну OpenCL/UMat-зону (Level 2)
+- Оптимізація шляху даних: мінімізація CPU↔GPU трансферів (ціль Level 2: 1 upload + 1 readback на кадр)
 - Архітектурні патерни з mpv/libplacebo для управління GPU-ресурсами
 - Кількісне порівняння продуктивності до/після кожної оптимізації
 
@@ -160,9 +169,12 @@ motion. Дані залишаються на GPU між стадіями (Textur
 GPU-оптимізації повертає стадію на CPU-реалізацію без впливу на інші.
 
 **Reuse Check:** C_WUS має shader_runtime з підтримкою OpenGL GLSL та
-Vulkan WGPU для стадії апскейлу (3 проходи: denoise → upscale → sharpen).
-C_PO розширює цей runtime для обчислювальних задач інших стадій (FFT,
-accumulation, motion), а також оптимізує шлях даних між стадіями.
+Vulkan WGPU для стадії апскейлу (3 проходи: denoise → upscale → sharpen) —
+він зберігається як opt-out-шлях для FSR/FSRCNNX. Резидентна зона Level 2
+**перевикористовує** UMat-машинерію Phase 5b (`umat_ops.StageOps`/`UMatOps`,
+`acceleration.resolve_acceleration_plan`) та StreamSceneState (Phase 7) як
+сигнал інвалідації персистентного GPU-стану — нових ресурс-менеджерів
+не створюється.
 
 ## 2. Domain Model  {#C_PO_02}
 
@@ -170,18 +182,20 @@ accumulation, motion), а також оптимізує шлях даних мі
 
 ```
 ┌────────────────────────────────────────────────────────────────────────┐
-│                      GPU-Accelerated Pipeline                          │
+│              GPU-Resident Zone (OpenCL/UMat, cv2 T-API)               │
 │                                                                        │
-│  ┌──────────┐   ┌──────────┐   ┌──────────┐   ┌──────────┐           │
-│  │ Texture  │   │ Compute  │   │ Shader   │   │ Pipeline │           │
-│  │ Pool     │   │ Dispatch │   │ Cache    │   │ Executor │           │
-│  └────┬─────┘   └────┬─────┘   └────┬─────┘   └────┬─────┘           │
-│       │              │              │              │                   │
-│       ▼              ▼              ▼              ▼                   │
-│  GPU-resident    Compile &     Reuse compiled  Orchestrate            │
-│  intermediate    execute       shaders across  stages, manage         │
-│  textures        compute       frames          data flow              │
-│                  kernels                                               │
+│  ┌────────────┐   ┌────────────┐   ┌────────────┐   ┌────────────┐   │
+│  │ Resident   │   │ Persistent │   │ Smooth-Crop│   │ Startup    │   │
+│  │ Chain      │   │ GPU State  │   │ Guard      │   │ Self-Test  │   │
+│  │ Executor   │   │            │   │            │   │            │   │
+│  └─────┬──────┘   └─────┬──────┘   └─────┬──────┘   └─────┬──────┘   │
+│        │                │                │                │           │
+│        ▼                ▼                ▼                ▼           │
+│  1 upload →        Калібрування,   2/3/5-smooth     Одноразовий      │
+│  ланцюг [2]–[8]    акумулятори,    crop на вході    OpenCL dft       │
+│  на UMat →         спектри, маски  FFT-стадій       roundtrip +      │
+│  1 readback        (життя=стрім)   (ніколи silent   прогрів кернелів │
+│  (uint8)                           CPU fallback)    per resolution    │
 └────────────────────────────────────────────────────────────────────────┘
 ```
 
@@ -189,10 +203,10 @@ accumulation, motion), а також оптимізує шлях даних мі
 
 | Entity | Responsibility |
 |--------|---------------|
-| **Texture Pool** | Управління пулом GPU-текстур для проміжних результатів між стадіями. Текстури виділяються при ініціалізації, перевикористовуються між кадрами. Ключ — (width, height, format, stage). Аналог FBO pool з libplacebo `pl_renderer` |
-| **Compute Dispatch** | Компіляція та виконання обчислювальних шейдерів (compute shaders для Vulkan, fragment shaders для OpenGL). Абстрагує різницю між API. Приймає шейдерний код + текстури-входи + параметри, повертає текстуру-результат. Аналог `pl_dispatch` |
-| **Shader Cache** | Кеш скомпільованих шейдерних програм за хешем конфігурації (розмір текстури, параметри, послідовність операцій). Уникає перекомпіляції при ідентичних конфігураціях між кадрами. Аналог pass cache з libplacebo |
-| **Pipeline Executor** | Оркестрація стадій обробки з мінімальними трансферами. Визначає, які стадії виконуються на GPU, передає дані між ними через Texture Pool без readback на CPU. Один readback — на фінальному виході |
+| **Resident Chain Executor** | Оркестрація стадій [2]–[8] на UMat без проміжних readback: один `to_device` після CPU-прелюдії, ланцюг через `umat_ops`, `convertTo` uint8 на GPU, один `to_host` перед JPEG. Будь-який `cv2.error` у ланцюгу → CPU-кадр через `run_with_cpu_fallback` (деградація, не збій). Чесна per-stage атрибуція compute/transfer у timing-звіті |
+| **Persistent GPU State** | Іменовані UMat-буфери з життям = стрім: калібрувальні масиви (dark/flat/banding-матриця), акумулятори (Y/Cr/Cb, running-sum), кешовані спектри ядер та радіальні маски (ключ — shape+params, правило `hotpath-shape-derived-cache`), кільцевий буфер вікна кадрів. Інвалідація — через StreamSceneState `scene_change` / зміну shape / config-version (Phase 7 hub); межа — `vram_budget_mb` з деградацією на UMAT/CPU. Аналог FBO pool з libplacebo, але без окремого менеджера — словник за іменем слота |
+| **Smooth-Crop Guard** | На вході FFT-стадій обидва розміри мають бути 2/3/5-smooth — інакше OpenCL dft мовчки падає на CPU (~40×, виміряно). Guard відрізає кадр до `getOptimalDFTSize`-floor (рішення розробника 2026-06-10: crop, не pad); ніколи не допускає silent fallback |
+| **Startup Self-Test** | Одноразовий на старт стріму + на зміну роздільності: upload → dft → mulSpectrums → idft → readback, порівняння з CPU-еталоном (≤1e-3) + прогрів OpenCL-кернелів (перша компіляція — кілька мс). Провал → RESIDENT недоступний, clamp до UMAT/CPU |
 
 ### 2.2. Data Flows  {#C_PO_02_02}
 
@@ -220,46 +234,32 @@ Camera ──▶ [CPU] BGR→RGB→float32
          [CPU] Quality metrics, save
 ```
 
-**Оптимізований потік (GPU-resident data path):**
+**Оптимізований потік (GPU-resident data path, одна OpenCL/UMat-зона):**
 
 ```
-Camera ──▶ [CPU→GPU] Upload raw frame to GPU texture (one transfer)
-                │
-                ▼
-           [GPU] Color conversion (YUV→RGB→float32 in shader)
-                │
-                ├──────────────────────────────┐
-                ▼                              ▼
-           [GPU] Motion Analysis          [Texture Pool]
-           (phase correlation via          stores frame
-            GPU FFT, difference            for accumulation
-            metrics in compute shader)     window
-                │
-                ▼
-           [GPU] Accumulation
-           (weighted sum / IBP via compute shader,
-            warp via texture sampling with hardware interpolation)
-                │
-                ▼
-           [GPU] Restoration (optional)
-           (Wiener: FFT→multiply→IFFT in compute shader,
-            R-L: iterative convolution loop on GPU)
-                │
-                ▼
-           [GPU] Spatial Upscale
-           (existing shader pipeline: denoise→upscale→sharpen)
-                │
-                ▼
-           [GPU→CPU] Single readback of final result
-                │
-                ▼
-           [CPU] Quality metrics, save
+CPU:  capture → bgr_to_rgb → to_float32
+      → noise: selective defect replace (cached coords) + MAD-детекція (лише на throttle-кадрах)
+      → param estimation на subsample (WB/tone/levels) → LUT-білд (256-entry)
+UPLOAD (1×, float32)
+GPU:  [2] dark-subtract → flat-divide → banding-subtract (кешовані UMat-калібрування)
+      → WB multiply → exposure+tone via cv2.LUT(uint8-домен) → levels affine
+      [3] motion: cvtColor+resize (downscale на GPU) → малий readback → CPU block-логіка → upload маски
+      [4] accumulation: YCrCb cvtColor → EMA addWeighted на персистентних UMat → masked copyTo
+      [5] deblur: Wiener dft→mulSpectrums→idft / R-L резидентні ітерації
+      [6] upscale: resize INTER_CUBIC/LANCZOS4 + GaussianBlur detail-blend
+      [7] fft_filter: dft → mulSpectrums(кешована радіальна маска-UMat) → idft; log/exp через cv2.log/cv2.exp
+      [8] ai_correction stubs: bilateralFilter / addWeighted
+      → convertTo uint8 (на GPU — readback у 4 рази менший)
+READBACK (1×, uint8) → JPEG encode → клієнти
 ```
 
 **Виграш:** замість N upload + N readback операцій на піпелайн (де N —
 кількість стадій з GPU-частиною) — один upload на вході, один readback
-на виході. Всі проміжні результати залишаються на GPU як текстури
-в Texture Pool.
+на виході. Всі проміжні результати залишаються на GPU як UMat;
+персистентний стан (калібрування, акумулятори, спектри) живе на GPU
+між кадрами. Винятки з резидентності — малий motion-readback ([3],
+фаза-перевірка PL_PO 6g) і свідомий opt-out на shader-апскейл
+([PL_PO_DEC_03](./pipeline_optimization.plan.md#PL_PO_DEC_03)).
 
 ## 3. Mechanisms  {#C_PO_03}
 
@@ -633,10 +633,14 @@ FFT_AUTO/BLIND); `restore_image` FFT-enhance вже luma-only (3× per-channel F
 | **Tone-curve params (p_eff, a), WB gains, auto-levels percentiles** | `pre_correction`, вже на subsample (`param_sample_step`) | Повільні функції сцени | EMA-згладжування параметрів (бонус — менше міжкадрового мерехтіння корекції; змінює поведінку → [DEC_06](#C_PO_DEC_06)) |
 | **Exposure/tone LUT** | Перебудова щокадру, бо `vmax = result.max()` | vmax стабільний у статичній сцені | Кеш LUT за квантованим (vmax-bucket, config) |
 | **PSF (FFT_AUTO / BLIND)** | `estimate_psf` щокадру в deblur-гілці | Блюр стабільний між кадрами статичної сцени | Throttle N кадрів + інвалідація on scene-change. GAUSSIAN/DISK не чіпати (0.07 мс) |
+| **R-L warm-start** (запропоновано 2026-06-10) | `_richardson_lucy` щокадру стартує з плаского наближення (0.5) і йде ~10 ітерацій до auto-stop | Деблюрений попередній кадр статичної сцени ≈ готовий розв'язок для поточного | Ініціалізувати estimate результатом попереднього кадру → auto-stop ([C_DBL] §3.1.5) сходиться за 1–3 ітерації замість ~10. Очікування ~3-5× на R-L — **неміряне, бенчмарк-гейт перед кодом**. Скидання на scene-change; дрейф контролюється існуючим критерієм помилки. Особливо цінне після закриття GPU-порту R-L гейтом (PL_PO 6e: 1.01×) — це CPU-шлях до тієї ж мети |
+| **Deblur full-skip на сконвергованому потоці** (запропоновано 2026-06-10) | Wiener/R-L щокадру, навіть коли вхід (вихід EMA-акумуляції) між кадрами майже не змінився | EMA на статичній сцені сходиться → сусідні входи деблюру ≈ ідентичні → і виходи теж | Якщо `mean|Δ|` входу деблюру < поріг → віддати кешований результат попереднього кадру (100% економії стадії на таких кадрах). Деблюр глобальний (FFT) — тайлити не можна, але скіпнути цілком можна; той самий патерн, що довів себе на defect-throttle. Поріг — config; скидання на scene-change |
 
 Спільна вимога всіх рядків — **сигнал інвалідації**: коли сцена змінилась
 (експозиція, освітлення, рух камери), кешовані параметри треба скинути.
-Джерело сигналу — §3.1.11; політика — [DEC_05](#C_PO_DEC_05).
+Джерело сигналу — §3.1.11; політика — [DEC_05](#C_PO_DEC_05). Обидва нові
+deblur-рядки **не bit-exact** (результат залежить від історії) → opt-in
+прапорці за конвенцією DEC_06, як `param_smoothing`.
 
 Відмінність від §3.1.7 (Incremental): та вісь потребує block-cache піксельних
 виходів і halo-обробку; ця — лише скалярні/розріджені параметри, тож дешевша
@@ -876,3 +880,5 @@ Level 0.5 досягається лише розподілом даних пов
 | 2026-06-03 | Added **Pre-correction (MAD hot/dead)** row to §1.1.1 hotspot table — the dual-`medianBlur` detector is the dominant pre-correction cost (~24ms @ 640×480), an *algorithmic* lever (not GPU). Benchmark [tests/benchmark_mad_alternatives.py] measured alternatives; the decision + measured table live in [C_SND_DEC_01](./sensor_noise_detection.concept.md#C_SND_DEC_01) (owner concept is C_SND). Cross-ref only — no scope change here |
 | 2026-06-10 | **Implementation increment** (developer approved DEC_04=A / DEC_05=B / DEC_06=B): (1) §3.1.9 sweep — clip_image/validators float32 fast-path (2 приховані копії/кадр), redundant to_float32 у restoration/shader-compat, dstack→cv2.merge ×3, radial-mask cache (restoration+fft_filter, спільний), rolling-mean/weighted luma через dot замість повного cvtColor, selective `_median_at` замість повнокадрового medianBlur у known-defect replacement (і batch), copyto в block-detector. (2) §3.1.10 — `AdaptiveDefectState`: detection throttle (нарешті споживає `adaptive_detection_interval`) + вибіркова заміна за кешованими координатами (біт-у-біт із повною детекцією на статичному кадрі), banding cache (`banding_refresh_interval`), opt-in `param_smoothing` (DEC_06). (3) §3.1.11 — `scene_state.StreamSceneState` (DEC_04 A): rolling noise σ/focus/motion ratio/mean luma + `scene_change` (luma-jump/motion-spike/config-update), wired як інвалідація кешів (DEC_05 B) + `/api/stream/stats.scene_state`. Виміряно: noise-стадія 32.7→8.0 мс @640×480 (4.1×), 272→72 мс @1080p. 197 pytest (+14). Deferred: JPEG-кеш на клієнта, ROLLING_SUBPIXEL інкрементальна фузія, SNR/PSF-споживачі scene-state |
 | 2026-06-10 | **Algorithm-review increment** (developer request: менше конвертацій/копій, вибіркові операції, перевикористання параметрів, спільні характеристики потоку). (1) Status sync: L0.5 → landed, L1 → in verify (концепт відставав від PL_PO Phases 1–5b). (2) New §3.1.9 — data-path audit: 8 verified findings (double YCrCb у rolling-mean, надлишкові to_float32 у deblur/shader-compat, copy у noise path, per-client JPEG re-encode, ROLLING_SUBPIXEL restack, некешовані радіальні маски) + спростовані гіпотези зафіксовано. (3) New axis **Param-reuse** §3.1.10 — темпоральні кеші параметрів (defect mask через невикористовуваний `adaptive_detection_interval` + вибіркова заміна за координатами, banding, tone/WB EMA, LUT-кеш, PSF throttle) + DEC_05 (інвалідація), DEC_06 (EMA, не bit-exact). (4) New axis **Scene-state** §3.1.11 — StreamSceneState: rolling-агрегати вже сплачених величин (noise σ, focus, motion ratio, luma) + `scene_change`; споживачі: інвалідація кешів, Wiener SNR з виміряного шуму, PSF throttle, FFT/AI-гейтинг + DEC_04 (scope). Axis-таблиця §1.1, Scope IS, edge cases, API contracts розширені. Оцінки §3.1.9–10 неміряні — gate перед кодом: benchmark per item |
+| 2026-06-10 | **Level 2 docs rework (PL_PO Phase 6.0, DEC_03):** Level 2 переозначено з «compute shaders поверх shader_runtime» на **одну резидентну OpenCL/UMat-зону** (cv2 T-API): §1.1 Level-2 опис + status row (in progress, 6.0–6i), §1.2 constraint «Shader runtime розширюється» → «Одна GPU-API-зона» (shader = opt-out для FSR/FSRCNNX), Scope IS, Reuse Check (перевикористання umat_ops/acceleration/StreamSceneState — нових менеджерів нема). §2.1 entities: Texture Pool / Compute Dispatch / Shader Cache / Pipeline Executor → **Resident Chain Executor / Persistent GPU State / Smooth-Crop Guard / Startup Self-Test**. §2.2 optimized flow → цільовий покадровий потік (CPU-прелюдія → 1 upload → [2]–[8] → uint8-readback). Підстава: spike gpu_fft (нема zero-copy інтеропу між GPU-API з Python) |
+| 2026-06-10 | **§3.1.10 +2 deblur-кандидати** (developer-приоритезовано після обговорення доцільності R-L): (1) **R-L warm-start** — ініціалізація ітерацій деблюреним попереднім кадром статичної сцени (~3-5× очікувано, неміряне; CPU-альтернатива GPU-порту, закритому гейтом у PL_PO 6e); (2) **deblur full-skip** — кешований результат, коли вхід деблюру (вихід EMA) між кадрами не змінився понад поріг. Обидва opt-in (не bit-exact, історія-залежні), скидання на scene_change, бенчмарк-гейт перед реалізацією |

@@ -289,3 +289,116 @@ def test_stream_records_stage_timings() -> None:
     assert "deblur" in timings and "upscale" in timings
     assert timings["upscale"]["backend"] == "CPU"  # no optimization → CPU
     assert timings["deblur"]["ms"] >= 0.0
+
+
+# --- [PL_PO Phase 6a] Resident-chain op vocabulary: CPU == UMat equivalence ---
+
+def _rng_frame(seed: int, shape: tuple = (48, 64, 3)) -> np.ndarray:
+    return np.random.default_rng(seed).random(shape, dtype=np.float32)
+
+
+def _run_both(op_name: str, *args_builders) -> tuple[np.ndarray, np.ndarray]:
+    """Run an op on StageOps and UMatOps with identical inputs; return both host results."""
+    results = []
+    for ops in (StageOps(), UMatOps()):
+        args = [b(ops) for b in args_builders]
+        out = getattr(ops, op_name)(*args)
+        if isinstance(out, (list, tuple)):
+            out = ops.merge([c for c in out])
+        results.append(ops.to_host(out))
+    return results[0], results[1]
+
+
+_VOCAB_CASES = [
+    ("add", lambda o: o.to_device(_rng_frame(10)), lambda o: o.to_device(_rng_frame(11))),
+    ("subtract", lambda o: o.to_device(_rng_frame(12)), lambda o: o.to_device(_rng_frame(13))),
+    ("multiply", lambda o: o.to_device(_rng_frame(14)), lambda o: o.to_device(_rng_frame(15))),
+    ("divide", lambda o: o.to_device(_rng_frame(16)), lambda o: o.to_device(_rng_frame(17) + 0.5)),
+    ("log", lambda o: o.to_device(_rng_frame(18) + 0.1),),
+    ("exp", lambda o: o.to_device(_rng_frame(19)),),
+    ("elem_min", lambda o: o.to_device(_rng_frame(20)), lambda o: o.to_device(_rng_frame(21))),
+    ("elem_max", lambda o: o.to_device(_rng_frame(22)), lambda o: o.to_device(_rng_frame(23))),
+]
+
+
+@_needs_opencl
+@pytest.mark.parametrize("case", _VOCAB_CASES, ids=lambda c: c[0])
+def test_vocab_op_cpu_umat_equivalence(case) -> None:
+    cpu, gpu = _run_both(case[0], *case[1:])
+    assert np.max(np.abs(cpu.astype(np.float64) - gpu.astype(np.float64))) <= 1e-6
+
+
+@_needs_opencl
+def test_vocab_add_weighted_equivalence() -> None:
+    a, b = _rng_frame(30), _rng_frame(31)
+    cpu = StageOps().add_weighted(a, 0.8, b, 0.2, 0.01)
+    ops = UMatOps()
+    gpu = ops.to_host(ops.add_weighted(ops.to_device(a), 0.8, ops.to_device(b), 0.2, 0.01))
+    assert np.max(np.abs(cpu - gpu)) <= 1e-6
+
+
+@_needs_opencl
+def test_vocab_copy_to_mask_equivalence() -> None:
+    src, dst = _rng_frame(32), _rng_frame(33)
+    mask = ((np.random.default_rng(34).random((48, 64)) > 0.5) * 255).astype(np.uint8)
+    cpu_dst = dst.copy()
+    StageOps().copy_to(src, mask, cpu_dst)
+    ops = UMatOps()
+    gpu_dst = ops.to_device(dst.copy())
+    ops.copy_to(ops.to_device(src), ops.to_device(mask), gpu_dst)
+    assert np.max(np.abs(cpu_dst - ops.to_host(gpu_dst))) <= 1e-6
+
+
+@_needs_opencl
+def test_vocab_lut_equivalence_bit_exact() -> None:
+    src = (np.random.default_rng(35).random((48, 64, 3)) * 255).astype(np.uint8)
+    table = np.clip(np.rint(np.linspace(0, 255, 256) ** 1.1 / 255 ** 0.1), 0, 255).astype(np.uint8)
+    cpu = StageOps().lut(src, table)
+    ops = UMatOps()
+    gpu = ops.to_host(ops.lut(ops.to_device(src), table))
+    assert np.array_equal(cpu, gpu)
+
+
+@_needs_opencl
+def test_vocab_cvt_color_split_merge_equivalence() -> None:
+    frame = _rng_frame(36)
+    cpu_ops = StageOps()
+    cpu = cpu_ops.merge(cpu_ops.split(cpu_ops.cvt_color(frame, cv2.COLOR_RGB2YCrCb)))
+    ops = UMatOps()
+    gpu = ops.to_host(ops.merge(ops.split(ops.cvt_color(ops.to_device(frame), cv2.COLOR_RGB2YCrCb))))
+    assert np.max(np.abs(cpu - gpu)) <= 1e-6
+
+
+@_needs_opencl
+def test_vocab_convert_to_uint8_bit_exact() -> None:
+    frame = _rng_frame(37)
+    cpu = StageOps().convert_to(frame, cv2.CV_8UC3, alpha=255.0)
+    ops = UMatOps()
+    gpu = ops.to_host(ops.convert_to(ops.to_device(frame), cv2.CV_8UC3, alpha=255.0))
+    ref = np.clip(np.rint(frame * 255.0), 0, 255).astype(np.uint8)
+    assert cpu.dtype == np.uint8
+    assert np.array_equal(cpu, ref)
+    assert np.array_equal(gpu, cpu)
+
+
+@_needs_opencl
+def test_vocab_bilateral_filter_equivalence() -> None:
+    plane = _rng_frame(38, (48, 64))
+    cpu = StageOps().bilateral_filter(plane, 5, 0.1, 5.0)
+    ops = UMatOps()
+    gpu = ops.to_host(ops.bilateral_filter(ops.to_device(plane), 5, 0.1, 5.0))
+    assert np.max(np.abs(cpu - gpu)) <= 1e-4  # filter accumulation order differs on GPU
+
+
+@_needs_opencl
+def test_vocab_clip01_multichannel_matches_np_clip() -> None:
+    # Regression: cv2.min(src, bare_scalar) on a 3-channel image fills only the FIRST
+    # channel of the implicit Scalar — channels 2-3 get min(x, 0) and are zeroed.
+    # clip01 uses full 4-tuple scalars; must equal np.clip on every channel.
+    frame = (_rng_frame(40) - 0.25) * 2.0  # values in [-0.5, 1.5] — both clip sides hit
+    ref = np.clip(frame, 0.0, 1.0)
+    cpu = StageOps().clip01(frame)
+    ops = UMatOps()
+    gpu = ops.to_host(ops.clip01(ops.to_device(frame)))
+    assert np.array_equal(cpu, ref)
+    assert np.array_equal(gpu, ref)

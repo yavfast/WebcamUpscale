@@ -23,7 +23,12 @@ only lists what is active and what has recently completed.
 > (OpenCV UMat dft) → PL_PO Phase 6 (Level 2) unblocked; full sub-phase plan 6.0–6i
 > authored 2026-06-10 (PL_PO_DEC_03/04/05 resolved) — next: Phase 6.0 docs rework.
 > Phase 8 (O(N) max-of-min) **committed 08b64e9** (2026-06-10): bit-exact, 213→77 мс
-> @N=8 HR, review PASS, 212 pytest.
+> @N=8 HR, review PASS, 212 pytest. **Phase 6 перший інкремент implemented 2026-06-10**
+> (6.0+6a+6b+6c-EMA+6f+6h; 6e gate-closed 1.01×<2×): резидентна OpenCL/UMat-зона
+> [4]EMA+[5]Wiener+[6]bicubic+[7]fft у стрімі, uint8-readback, JPEG-кеш; live RESIDENT
+> 31.7 мс total vs UMAT 51 / CPU 38 @640×480→2×; review BLOCK→fixed→PASS; 264 pytest.
+> Відкрито: 6d pre-correction hybrid, 6g, rolling/SUBPIXEL resident, [8] рішення.
+> **Очікує user visual verify → commit.**
 
 ## Recently Completed
 

@@ -634,6 +634,8 @@ def create_app(project_root: Path | None = None, output_root: Path | None = None
                 stream_stopped = True
             except WebcamUpscaleError:
                 pass
+            with _jpeg_cache_lock:  # evict the stopped stream's cached JPEG
+                _jpeg_cache.pop(active_stream_id, None)
 
         return {
             "cancelled_run_ids": [],
@@ -675,6 +677,8 @@ def create_app(project_root: Path | None = None, output_root: Path | None = None
     async def stream_stop(stream_id: str) -> dict[str, Any]:
         loop = asyncio.get_running_loop()
         stats = await loop.run_in_executor(None, stream_manager.stop, stream_id)
+        with _jpeg_cache_lock:  # evict the stopped stream's cached JPEG
+            _jpeg_cache.pop(stream_id, None)
         return {
             "status": "stopped",
             "stream_id": stream_id,
@@ -685,19 +689,39 @@ def create_app(project_root: Path | None = None, output_root: Path | None = None
             },
         }
 
+    # [C_PO_03_01_09 / PL_PO Phase 6h] Per-frame JPEG cache: encode once per
+    # frame_number, serve every client (multi-client MJPEG previously re-encoded
+    # the same frame per connection). Concurrent encodes of the same frame produce
+    # identical bytes — last write wins, no correctness issue.
+    _jpeg_cache: dict[str, tuple[int, bytes]] = {}
+    _jpeg_cache_lock = threading.Lock()
+
+    def _encode_jpeg_cached(stream_id: str, frame, frame_num: int) -> bytes:
+        with _jpeg_cache_lock:
+            hit = _jpeg_cache.get(stream_id)
+            if hit is not None and hit[0] == frame_num:
+                return hit[1]
+        frame_uint8 = to_uint8(frame)
+        if frame_uint8.ndim == 3 and frame_uint8.shape[2] == 3:
+            _, buf = cv2.imencode(".jpg", cv2.cvtColor(frame_uint8, cv2.COLOR_RGB2BGR))
+        else:
+            _, buf = cv2.imencode(".jpg", frame_uint8)
+        data = buf.tobytes()
+        with _jpeg_cache_lock:
+            _jpeg_cache[stream_id] = (frame_num, data)
+        return data
+
     @app.get("/api/stream/frame")
     async def stream_frame(stream_id: str) -> StreamingResponse:
         loop = asyncio.get_running_loop()
         frame, frame_num, fps = await loop.run_in_executor(
             None, stream_manager.get_frame, stream_id
         )
-        frame_uint8 = to_uint8(frame)
-        if frame_uint8.ndim == 3 and frame_uint8.shape[2] == 3:
-            _, jpeg_data = cv2.imencode(".jpg", cv2.cvtColor(frame_uint8, cv2.COLOR_RGB2BGR))
-        else:
-            _, jpeg_data = cv2.imencode(".jpg", frame_uint8)
+        jpeg_data = await loop.run_in_executor(
+            None, _encode_jpeg_cached, stream_id, frame, frame_num
+        )
         return StreamingResponse(
-            iter([jpeg_data.tobytes()]),
+            iter([jpeg_data]),
             media_type="image/jpeg",
             headers={
                 "X-Frame-Number": str(frame_num),
@@ -716,12 +740,7 @@ def create_app(project_root: Path | None = None, output_root: Path | None = None
                         time.sleep(0.03)
                         continue
                     last_num = frame_num
-                    frame_uint8 = to_uint8(frame)
-                    if frame_uint8.ndim == 3 and frame_uint8.shape[2] == 3:
-                        _, buf = cv2.imencode(".jpg", cv2.cvtColor(frame_uint8, cv2.COLOR_RGB2BGR))
-                    else:
-                        _, buf = cv2.imencode(".jpg", frame_uint8)
-                    data = buf.tobytes()
+                    data = _encode_jpeg_cached(stream_id, frame, frame_num)
                     yield (
                         b"--frame\r\n"
                         b"Content-Type: image/jpeg\r\n"

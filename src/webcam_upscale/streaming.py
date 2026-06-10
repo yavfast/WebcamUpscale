@@ -12,8 +12,10 @@ from dataclasses import dataclass, field
 
 import cv2
 import numpy as np
+from typing import Any
 
 from .acceleration import (
+    STREAM_RESIDENT_STAGES,
     clamp_plan_to_implemented,
     query_gpu_capabilities,
     resolve_acceleration_plan,
@@ -37,6 +39,7 @@ from .models import (
 )
 from .noise_detection import AdaptiveDefectState
 from .pre_correction import pre_correct_image
+from .resident import ResidentAccumParams, ResidentChainExecutor
 from .restoration import estimate_psf, restore_image
 from .scene_state import StreamSceneState
 from .umat_ops import StageOps, run_with_cpu_fallback
@@ -194,21 +197,44 @@ class RollingAccumulator:
         np.clip(rgb, 0.0, 1.0, out=rgb)
         return rgb
 
-    def update(self, frame: np.ndarray) -> np.ndarray:
+    # [SP_TAC_02_02] Streaming block-motion gate (single detector, optional). Shared by
+    # the CPU update() path and the resident-EMA prelude ([PL_PO Phase 6c]) — both need
+    # the same per-frame motion mask + last_motion_ratio bookkeeping.
+    def compute_zone_mask(self, f: np.ndarray) -> np.ndarray | None:
+        self.last_motion_ratio = None
+        if self._block_detector is None:
+            return None
+        # Detector expects uint8 RGB; reconstruct from the float32 input.
+        frame_uint8 = (np.clip(f, 0.0, 1.0) * 255.0).astype(np.uint8)
+        zone = self._block_detector.apply(frame_uint8)
+        # Skip the mask on the first frame (no reference yet — empty mask).
+        if not zone.is_warmup:
+            self.last_motion_ratio = zone.motion_ratio
+            if zone.mask.shape == f.shape[:2]:
+                return zone.mask
+        return None
+
+    # [PL_PO Phase 6c] Drop the blend state so a frame degraded from the resident EMA
+    # path restarts from the raw frame instead of blending into minutes-old state.
+    def reset_state(self) -> None:
+        self._result = None
+        self._result_y = None
+        self._result_cr = None
+        self._result_cb = None
+        self._window.clear()
+        self._window_masks.clear()
+        self._running_sum = None
+
+    _ZONE_UNSET: Any = object()
+
+    def update(self, frame: np.ndarray, zone_mask: Any = _ZONE_UNSET) -> np.ndarray:
         f = to_float32(frame)
 
-        # [SP_TAC_02_02] Streaming block-motion gate (single detector, optional)
-        zone_mask: np.ndarray | None = None
-        self.last_motion_ratio = None
-        if self._block_detector is not None:
-            # Detector expects uint8 RGB; reconstruct from the float32 input.
-            frame_uint8 = (np.clip(f, 0.0, 1.0) * 255.0).astype(np.uint8)
-            zone = self._block_detector.apply(frame_uint8)
-            # Skip the mask on the first frame (no reference yet — empty mask).
-            if not zone.is_warmup:
-                self.last_motion_ratio = zone.motion_ratio
-                if zone.mask.shape == f.shape[:2]:
-                    zone_mask = zone.mask
+        # [PL_PO Phase 6c review #3] The block detector is stateful (EMA reference
+        # advances per apply) — when the caller already computed this frame's mask for
+        # the resident prelude, reuse it instead of stepping the detector twice.
+        if zone_mask is RollingAccumulator._ZONE_UNSET:
+            zone_mask = self.compute_zone_mask(f)
 
         # Reset the dead-zone snapshot — only rolling strategies populate it.
         self._last_dead_zone = None
@@ -730,6 +756,9 @@ class _StreamContext:
         defect_state = AdaptiveDefectState()
         precorr_params: dict = {}
         seen_caches_version = getattr(self, "_param_caches_version", 0)
+        # [PL_PO Phase 6b] [SP_PO_01_09] Resident chain executor — per-stream persistent
+        # GPU state; invalidated by the same scene_change/config-version triggers below.
+        resident_executor = ResidentChainExecutor()
 
         while not self._stop_event.is_set() or not self.input_queue.empty():
             if getattr(self, '_dark_frame_dirty', False):
@@ -752,7 +781,13 @@ class _StreamContext:
             opt = config.optimization
             if opt is not None:
                 _caps = query_gpu_capabilities()
-                _plan = clamp_plan_to_implemented(resolve_acceleration_plan(opt, _caps), _caps)
+                # [PL_PO Phase 6b] RESIDENT is implemented for the stream's [5]+[6]
+                # segment; other stages still degrade to UMAT/CPU until 6c-6f.
+                _plan = clamp_plan_to_implemented(
+                    resolve_acceleration_plan(opt, _caps), _caps,
+                    implemented=STREAM_RESIDENT_STAGES,
+                )
+                resident_executor.state.vram_budget_mb = opt.gpu.vram_budget_mb
             else:
                 _plan = None
 
@@ -763,7 +798,9 @@ class _StreamContext:
                     _plan.per_stage_backend.get(stage, StageBackend.CPU)
                     if _plan is not None else StageBackend.CPU
                 )
-                if backend is StageBackend.UMAT:
+                # RESIDENT here means the executor declined this frame (method outside
+                # the resident vocabulary / self-test fail) → degrade to the UMat path.
+                if backend in (StageBackend.UMAT, StageBackend.RESIDENT):
                     res, ops = run_with_cpu_fallback(StageBackend.UMAT, run)
                     if ops.upload_count > 0:
                         return res, ops.effective_backend.value, ops.transfer_ms
@@ -779,9 +816,11 @@ class _StreamContext:
                 if cur_version != seen_caches_version:
                     seen_caches_version = cur_version
                     scene.force_change()
+                    resident_executor.on_config_change()
                 if scene.begin_frame(current):
                     defect_state.invalidate()
                     precorr_params.clear()
+                    resident_executor.on_scene_change()
 
                 # Pre-correction (defect removal + WB/gamma/levels)
                 if (stages.pre_correction and config.pre_correction is not None
@@ -801,8 +840,114 @@ class _StreamContext:
                         scene.report_noise_sigma(pc.noise_result.noise_sigma)
                     self._record_stage_timing("pre_correction", (time.perf_counter() - _t0) * 1000.0, "CPU")
 
+                # [PL_PO Phase 6b/6c] [SP_PO_02_08] Resident segment: [4] EMA + [5]
+                # Wiener + [6] bicubic on UMat — one upload, one full readback. The
+                # executor declines (None) when methods are outside the resident
+                # vocabulary → the per-stage blocks below run instead.
+                _res_seg = None
+                _zone = None
+                _zone_computed = False
+                if _plan is not None:
+                    _sc = config.stream or self.stream_config
+                    _res_accum = (
+                        stages.accumulation
+                        and _plan.per_stage_backend.get(PipelineStage.ACCUMULATION)
+                        is StageBackend.RESIDENT
+                        and _sc.accumulation_strategy is StreamAccumulationStrategy.EMA
+                        and not (
+                            _sc.ema_adaptive_threshold is not None
+                            and _sc.ema_adaptive_threshold.enabled
+                        )
+                    )
+                    _res_deblur = (
+                        stages.deblur
+                        and _plan.per_stage_backend.get(PipelineStage.RESTORATION)
+                        is StageBackend.RESIDENT
+                    )
+                    _res_upscale = (
+                        stages.upscale
+                        and _plan.per_stage_backend.get(PipelineStage.UPSCALE)
+                        is StageBackend.RESIDENT
+                    )
+                    _res_fft = (
+                        stages.fft_filter
+                        and _plan.per_stage_backend.get(PipelineStage.FFT_FILTER)
+                        is StageBackend.RESIDENT
+                    )
+                    if _res_accum or _res_deblur or _res_upscale or _res_fft:
+                        _accum_params = None
+                        if _res_accum:
+                            # CPU prelude: block-motion gate stays on CPU (cheap,
+                            # block-level); mask + ratio shared with the CPU path.
+                            # The detector is stateful — the mask is computed ONCE here
+                            # and reused by update() if the executor declines (review #3).
+                            accumulator.apply_block_motion(_sc.block_motion)
+                            _zone = accumulator.compute_zone_mask(current)
+                            _zone_computed = True
+                            _accum_params = ResidentAccumParams(
+                                alpha=_sc.ema_alpha,
+                                chroma_factor=RollingAccumulator.CHROMA_FACTOR,
+                                zone_mask=(
+                                    (_zone.astype(np.uint8) * 255)
+                                    if _zone is not None else None
+                                ),
+                            )
+                        # Which of [4]..[7] runs SOMEWHERE this frame — the executor
+                        # enforces the prefix invariant + the uint8 coverage rule
+                        # from these (review #2).
+                        _enabled_stages = (
+                            stages.accumulation,
+                            stages.deblur and config.restoration is not None
+                            and config.restoration.enabled,
+                            stages.upscale and config.upscale is not None,
+                            stages.fft_filter and config.fft_filter is not None
+                            and config.fft_filter.enabled,
+                        )
+                        _t0 = time.perf_counter()
+                        _res_seg = resident_executor.try_process(
+                            current, config,
+                            run_deblur=_res_deblur, run_upscale=_res_upscale,
+                            accum=_accum_params,
+                            readback_uint8=True,
+                            run_fft=_res_fft,
+                            enabled_stages=_enabled_stages,
+                        )
+                        if _res_seg is not None:
+                            current = _res_seg.image
+                            if _res_seg.did_accum:
+                                scene.report_motion_ratio(accumulator.last_motion_ratio)
+                                # The CPU accumulator state is stale while the resident
+                                # path owns the blend — drop it so a degraded frame
+                                # restarts from the raw frame, not a ghost (review #4).
+                                accumulator.reset_state()
+                                self._record_stage_timing(
+                                    "accumulation", _res_seg.accum_ms,
+                                    StageBackend.RESIDENT.value, _res_seg.transfer_ms,
+                                )
+                            if _res_seg.focus_after is not None:
+                                scene.report_focus(_res_seg.focus_after)
+                            _xfer_left = 0.0 if _res_seg.did_accum else _res_seg.transfer_ms
+                            if _res_seg.did_deblur:
+                                self._record_stage_timing(
+                                    "deblur", _res_seg.deblur_ms,
+                                    StageBackend.RESIDENT.value, _xfer_left,
+                                )
+                                _xfer_left = 0.0
+                            if _res_seg.did_upscale:
+                                self._record_stage_timing(
+                                    "upscale", _res_seg.upscale_ms,
+                                    StageBackend.RESIDENT.value, _xfer_left,
+                                )
+                                _xfer_left = 0.0
+                            if _res_seg.did_fft:
+                                self._record_stage_timing(
+                                    "fft_filter", _res_seg.fft_ms,
+                                    StageBackend.RESIDENT.value, _xfer_left,
+                                )
+
                 # Rolling accumulation
-                if stages.accumulation:
+                if (not (_res_seg is not None and _res_seg.did_accum)
+                        and stages.accumulation):
                     _t0 = time.perf_counter()
                     sc = config.stream or self.stream_config
                     accumulator._alpha = sc.ema_alpha
@@ -822,13 +967,19 @@ class _StreamContext:
                     # Hot-update block-motion gate on config change (rebuilds detector only
                     # if BlockMotionConfig differs from the previously applied one).
                     accumulator.apply_block_motion(sc.block_motion)
-                    current = accumulator.update(current)
+                    # Reuse the resident prelude's mask if it was computed this frame —
+                    # the detector is stateful and must step exactly once (review #3).
+                    if _zone_computed:
+                        current = accumulator.update(current, zone_mask=_zone)
+                    else:
+                        current = accumulator.update(current)
                     scene.report_motion_ratio(accumulator.last_motion_ratio)
                     self._record_stage_timing("accumulation", (time.perf_counter() - _t0) * 1000.0, "CPU")
 
                 # [5] DeBlur — applied per-frame so the stream honours the UI
                 # deblur toggle (was silently skipped before SP_WUS v2.2).
-                if (stages.deblur and config.restoration is not None
+                if (not (_res_seg is not None and _res_seg.did_deblur)
+                        and stages.deblur and config.restoration is not None
                         and config.restoration.enabled):
                     _t0 = time.perf_counter()
                     psf = None
@@ -861,7 +1012,8 @@ class _StreamContext:
                     self._record_stage_timing("deblur", (time.perf_counter() - _t0) * 1000.0, _bk, _xfer)
 
                 # Upscale
-                if stages.upscale and config.upscale is not None:
+                if (not (_res_seg is not None and _res_seg.did_upscale)
+                        and stages.upscale and config.upscale is not None):
                     _t0 = time.perf_counter()
                     upscale_config = config.upscale
                     current, _bk, _xfer = _dispatch(
@@ -871,7 +1023,8 @@ class _StreamContext:
                     self._record_stage_timing("upscale", (time.perf_counter() - _t0) * 1000.0, _bk, _xfer)
 
                 # FFT filter
-                if (stages.fft_filter and config.fft_filter is not None
+                if (not (_res_seg is not None and _res_seg.did_fft)
+                        and stages.fft_filter and config.fft_filter is not None
                         and config.fft_filter.enabled):
                     _t0 = time.perf_counter()
                     ff = apply_fft_filter(current, config.fft_filter)

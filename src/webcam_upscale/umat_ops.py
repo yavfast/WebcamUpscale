@@ -72,6 +72,72 @@ class StageOps:
     def mul_spectrums(self, a: Any, b: Any, flags: int) -> Any:
         return cv2.mulSpectrums(a, b, flags)
 
+    # [SP_PO_01_09] [PL_PO Phase 6a] Resident-chain op vocabulary. Every op below was
+    # probed on cv2.UMat and benchmarked 2026-06-10 @1080p resident (no transfers):
+    # copyTo 5.6x, addWeighted 3.1x, multiply 2.3x, log 12x, exp 10x, min 5.9x,
+    # convert_to 9.6x vs CPU. LUT (0.4x) and cvtColor (0.7x) have slower OpenCL kernels
+    # but stay in the chain: a CPU detour costs a readback+upload (~3.4 ms @1080p),
+    # more than the kernel deficit. bilateralFilter OpenCL is ~2.7x SLOWER than CPU —
+    # its stage port must re-measure before residency.
+
+    def add(self, a: Any, b: Any) -> Any:
+        return cv2.add(a, b)
+
+    def subtract(self, a: Any, b: Any) -> Any:
+        return cv2.subtract(a, b)
+
+    def multiply(self, a: Any, b: Any, scale: float = 1.0) -> Any:
+        return cv2.multiply(a, b, scale=scale)
+
+    def divide(self, a: Any, b: Any, scale: float = 1.0) -> Any:
+        return cv2.divide(a, b, scale=scale)
+
+    def add_weighted(self, a: Any, alpha: float, b: Any, beta: float, gamma: float) -> Any:
+        return cv2.addWeighted(a, alpha, b, beta, gamma)
+
+    def copy_to(self, src: Any, mask: Any, dst: Any) -> Any:
+        # Copies src pixels where mask != 0 into dst (in place on dst's buffer).
+        return cv2.copyTo(src, mask, dst)
+
+    def lut(self, src_u8: Any, table: np.ndarray) -> Any:
+        return cv2.LUT(src_u8, table)
+
+    def cvt_color(self, src: Any, code: int) -> Any:
+        return cv2.cvtColor(src, code)
+
+    def split(self, src: Any) -> Any:
+        return cv2.split(src)
+
+    def merge(self, channels: Any) -> Any:
+        return cv2.merge(channels)
+
+    def convert_to(self, src: Any, dtype: int, alpha: float = 1.0, beta: float = 0.0) -> Any:
+        # x*alpha + beta with saturate-cast to dtype (rint semantics, verified bit-exact
+        # GPU==CPU). cv2.UMat exposes no convertTo method in Python; addWeighted with a
+        # dtype is the single-kernel equivalent.
+        return cv2.addWeighted(src, alpha, src, 0.0, beta, dtype=dtype)
+
+    def log(self, src: Any) -> Any:
+        return cv2.log(src)
+
+    def exp(self, src: Any) -> Any:
+        return cv2.exp(src)
+
+    def elem_min(self, a: Any, b: Any) -> Any:
+        return cv2.min(a, b)
+
+    def elem_max(self, a: Any, b: Any) -> Any:
+        return cv2.max(a, b)
+
+    def clip01(self, src: Any) -> Any:
+        # CAUTION: cv2.min/max with a bare python scalar fill only the FIRST channel of
+        # the implicit cv2.Scalar (min(x, 1.0) on RGB zeroes channels 2-3). Full 4-tuple
+        # scalars clip every channel — np.clip(x, 0, 1) parity on 1..4-channel images.
+        return cv2.max(cv2.min(src, (1.0, 1.0, 1.0, 1.0)), (0.0, 0.0, 0.0, 0.0))  # type: ignore[arg-type, call-overload]
+
+    def bilateral_filter(self, src: Any, d: int, sigma_color: float, sigma_space: float) -> Any:
+        return cv2.bilateralFilter(src, d, sigma_color, sigma_space)
+
 
 # [SP_PO_02_02] UMat ops — upload at to_device, readback at to_host; cv2 wrappers inherited
 # (cv2 dispatches on cv2.UMat transparently). Transfer time + up/readback counts feed the
@@ -85,7 +151,11 @@ class UMatOps(StageOps):
 
     def to_device(self, array: np.ndarray) -> Any:
         start = time.perf_counter()
-        umat = cv2.UMat(np.ascontiguousarray(array, dtype=np.float32))  # type: ignore[call-overload]
+        # uint8 stays uint8 (LUT domain, masks — Phase 6a); everything non-float32
+        # normalizes to the project's float32 invariant.
+        if array.dtype != np.uint8 and array.dtype != np.float32:
+            array = array.astype(np.float32)
+        umat = cv2.UMat(np.ascontiguousarray(array))  # type: ignore[call-overload]
         self.transfer_ms += (time.perf_counter() - start) * 1000.0
         self.upload_count += 1
         return umat

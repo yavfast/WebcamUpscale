@@ -62,9 +62,10 @@
             <option value="OFF">Off (CPU only)</option>
             <option value="AUTO">Auto (best available)</option>
             <option value="UMAT">UMat (OpenCL)</option>
+            <option value="RESIDENT">Resident (GPU chain)</option>
           </select>
         </label>
-        <span class="muted" style="font-size:0.8em">Level&nbsp;1 GPU offload for batch runs (UPSCALE / ACCUMULATION / Wiener); CPU fallback always available.</span>
+        <span class="muted" style="font-size:0.8em">GPU offload: UMat = per-stage OpenCL; Resident = stream DeBlur+Upscale in one GPU chain (1 upload/readback); CPU fallback always available.</span>
       </details>
 
       <details class="panel stage-panel" data-stage="2" open>

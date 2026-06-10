@@ -105,7 +105,10 @@ class EffectivePlan:
 
 
 def _resident_available(caps: GpuCapabilities) -> bool:
-    return caps.compute_shaders and caps.best_runtime is not ShaderRuntimeType.COMPAT
+    # [SP_PO_04_01 reworked 6.0] The resident zone lives on OpenCL/UMat (PL_PO_DEC_03),
+    # not on shader_runtime — RESIDENT requires OpenCL; the per-resolution dft self-test
+    # (SP_PO_02_06) is applied later by the stream executor at shape granularity.
+    return caps.opencl_available
 
 
 # [SP_PO_04_01] Backend negotiation for one stage: requested → concrete GPU/CPU backend,
@@ -135,7 +138,7 @@ def _negotiate(
         if not gpu.allow_fallback:
             raise WebcamUpscaleError(
                 "GPU_BACKEND_UNAVAILABLE",
-                "RESIDENT backend requested but compute shaders are unavailable",
+                "RESIDENT backend requested but OpenCL is unavailable",
                 details={"best_runtime": caps.best_runtime.value},
             )
         return StageBackend.UMAT if caps.opencl_available else StageBackend.CPU
@@ -176,21 +179,40 @@ def resolve_acceleration_plan(
     return plan
 
 
-# [PL_PO Phase 5b] Level 2 (RESIDENT) is not yet built. Any stage the negotiation placed
-# on RESIDENT is degraded in place to the best *implemented* GPU backend (UMAT if OpenCL,
-# else CPU) so a compute-shader-capable box still exercises the UMat path. This is an
-# allow_fallback-style degradation, logged once per resolve, not an error.
-def clamp_plan_to_implemented(plan: EffectivePlan, caps: GpuCapabilities) -> EffectivePlan:
-    downgraded = [s for s, b in plan.per_stage_backend.items() if b is StageBackend.RESIDENT]
+# [PL_PO Phase 6b] Stages outside `implemented` that the negotiation placed on RESIDENT
+# are degraded in place to the best implemented GPU backend (UMAT if OpenCL, else CPU).
+# The stream executor implements RESIDENT for RESTORATION+UPSCALE (Phase 6b; more stages
+# land in 6c-6f); batch run_pipeline has no resident executor → implemented=None clamps
+# everything (pre-6b behavior). Allow_fallback-style degradation, logged, not an error.
+def clamp_plan_to_implemented(
+    plan: EffectivePlan,
+    caps: GpuCapabilities,
+    implemented: frozenset[PipelineStage] | None = None,
+) -> EffectivePlan:
+    downgraded = [
+        s for s, b in plan.per_stage_backend.items()
+        if b is StageBackend.RESIDENT and (implemented is None or s not in implemented)
+    ]
     if downgraded:
         target = StageBackend.UMAT if caps.opencl_available else StageBackend.CPU
         logger.info(
-            "RESIDENT (Level 2) not implemented; degrading %d stage(s) to %s",
+            "RESIDENT (Level 2) not implemented for %d stage(s); degrading to %s",
             len(downgraded), target.value,
         )
         for stage in downgraded:
             plan.per_stage_backend[stage] = target
     return plan
+
+
+# [PL_PO Phase 6b/6c/6f] Resident coverage of the stream executor.
+STREAM_RESIDENT_STAGES: frozenset[PipelineStage] = frozenset(
+    {
+        PipelineStage.ACCUMULATION,
+        PipelineStage.RESTORATION,
+        PipelineStage.UPSCALE,
+        PipelineStage.FFT_FILTER,
+    }
+)
 
 
 # [SP_PO_02_10] ValidateNumericalEquivalence — compare an accelerated stage output against

@@ -87,29 +87,38 @@ def test_mode_umat_no_opencl_no_fallback_raises():
     assert exc.value.code == "GPU_BACKEND_UNAVAILABLE"
 
 
-def test_mode_auto_prefers_resident_then_umat_then_cpu():
-    resident = _caps(opencl=True, compute=True, runtime=ShaderRuntimeType.OPENGL_GLSL)
-    assert resolve_acceleration_plan(_opt(GpuMode.AUTO), resident).per_stage_backend[
+# [SP_PO_04_01 reworked 6.0] RESIDENT lives in the OpenCL/UMat zone (PL_PO_DEC_03):
+# negotiation keys on opencl_available, NOT compute_shaders (those only gate the
+# shader-runtime upscale opt-out). The per-resolution dft self-test is applied later
+# by the stream executor.
+def test_mode_auto_prefers_resident_then_cpu():
+    with_opencl = _caps(opencl=True, compute=False)
+    assert resolve_acceleration_plan(_opt(GpuMode.AUTO), with_opencl).per_stage_backend[
         PipelineStage.UPSCALE
     ] is StageBackend.RESIDENT
-    umat_only = _caps(opencl=True, compute=False)
-    assert resolve_acceleration_plan(_opt(GpuMode.AUTO), umat_only).per_stage_backend[
-        PipelineStage.UPSCALE
-    ] is StageBackend.UMAT
     none = _caps(opencl=False, compute=False)
     assert resolve_acceleration_plan(_opt(GpuMode.AUTO), none).per_stage_backend[
         PipelineStage.UPSCALE
     ] is StageBackend.CPU
 
 
-def test_mode_resident_degrades_to_umat_when_no_compute():
-    plan = resolve_acceleration_plan(_opt(GpuMode.RESIDENT, allow_fallback=True), _caps(opencl=True, compute=False))
-    assert set(plan.per_stage_backend.values()) == {StageBackend.UMAT}
+def test_mode_resident_ignores_compute_shaders_requires_opencl():
+    plan = resolve_acceleration_plan(
+        _opt(GpuMode.RESIDENT, allow_fallback=True), _caps(opencl=True, compute=False)
+    )
+    assert set(plan.per_stage_backend.values()) == {StageBackend.RESIDENT}
+    degraded = resolve_acceleration_plan(
+        _opt(GpuMode.RESIDENT, allow_fallback=True),
+        _caps(opencl=False, compute=True, runtime=ShaderRuntimeType.OPENGL_GLSL),
+    )
+    assert set(degraded.per_stage_backend.values()) == {StageBackend.CPU}
 
 
-def test_mode_resident_no_fallback_raises_without_compute():
+def test_mode_resident_no_fallback_raises_without_opencl():
     with pytest.raises(WebcamUpscaleError) as exc:
-        resolve_acceleration_plan(_opt(GpuMode.RESIDENT, allow_fallback=False), _caps(opencl=True, compute=False))
+        resolve_acceleration_plan(
+            _opt(GpuMode.RESIDENT, allow_fallback=False), _caps(opencl=False, compute=True)
+        )
     assert exc.value.code == "GPU_BACKEND_UNAVAILABLE"
 
 

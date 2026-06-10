@@ -273,6 +273,30 @@
 - 2026-06-10: Phase 8 done. Gate met: bit-exact (`array_equal`) vs preserved reference. Verify note: live SUBPIXEL path hardcodes MEAN fusion (streaming.py:481) → MAX_OF_MIN has no live-reachable path until Phase 6c; verification = bit-exactness tests + 212-test regression suite (no behavior change possible by construction). Awaiting commit approval
 - 2026-06-10: Started Phase 8 implement (developer pre-approved scope; identity + 3.3× speedup measured 2026-06-10)
 
+### Subtask: PL_PO Phase 6 — GPU-resident pipeline (sub-phases 6.0–6i)
+
+- **Author:** claude-session
+- **Status:** in-progress
+- **Goal:** Execute the full Level 2 plan: docs rework (6.0) → ops vocabulary (6a) → resident executor (6b) → stage ports 6c–6f → motion/output 6g–6h → live A/B acceptance (6i). Developer prioritized 2026-06-10 ("повна підтримка GPU для всіх етапів")
+
+**Progress:**
+- [x] 6.0 Docs rework: C_PO §2.1/2.2 entities → Resident Chain Executor / Persistent GPU State / Smooth-Crop Guard / Startup Self-Test; SP_PO_01_06..09 + 02_05..08 + 04_01/04_02/03_03/05_xx/06_01 → UMat-зона
+- [x] 6a Ops vocabulary (15 оп) + CPU≡UMat tests + benchmark (copyTo 5.6×, log/exp 10×; LUT/cvtColor повільніші але residency win; bilateral 2.7× SLOWER; знайдено Scalar-пастку cv2.min(UMat, скаляр) → clip01)
+- [x] 6b resident.py: SmoothCropGeometry (crop 1913×1087→1875×1080 centered), self-test (kompile warm-up 623мс!), PersistentGpuState (slots+budget+triggers), executor [5]Wiener+[6]bicubic; RESIDENT negotiation (opencl, не compute_shaders) + clamp(implemented) + UI dropdown
+- [x] 6c EMA акумуляція резидентно (acc_y/cr/cb slots, addWeighted, copyTo mask reset, composite parity, scene_change reset); rolling/SUBPIXEL **deferred**
+- [x] 6e **closed by gate**: GPU R-L 1.01× < 2× @640×480 (прототип біт-вірний 2e-6; профіль записано в плані) — scipy лишається per PL_PO_DEC_05
+- [x] 6f стадія [7]: np.fft → ops vocabulary (CPU тепер cv2.dft; shift-folded packed-фільтри @lru_cache; resident port із slot-кешем); [5] fft_enhance — deferred
+- [x] 6h uint8 GPU convert_to перед readback (біт-точно vs to_uint8) + JPEG-кеш per frame_number (api, multi-client)
+- [x] 6i перший прохід: live A/B CPU 38.1 / UMAT 51.0 / RESIDENT 40.9 мс @640×480→2× камера-paced; hot-switch OFF↔UMAT↔RESIDENT mid-stream OK; після review-фіксів: 27.4 fps, total 31.7 мс, deblur 8.1 мс (чесний таймінг)
+- [x] Clean-context review: **BLOCK → 3 blocking зафіксовано** (FFT_AUTO stale slot maxdiff~1.0; stage-order inversion при CPU-стадії перед резидентною; подвійний крок block-детектора) → всі виправлено (FFT_AUTO unconditional decline; prefix invariant + enabled_stages + covers_all-гейт uint8; _ZONE_UNSET sentinel) + 6 warnings виправлено (reset_state, deblur_ms, JPEG eviction обидва stop-шляхи, mask crop, self-test retry, VRAM pre-check) + 5 регресійних тестів → **re-review PASS-with-warnings** (3 залишкові nits застосовано). 264 pytest (+38 до інкременту)
+- [ ] Наступний інкремент: 6d pre-correction hybrid (потім 6g motion probe), rolling/SUBPIXEL resident state, [5] fft_enhance
+- [ ] §3.1.10 нові кандидати (записано 2026-06-10, "Ок" розробника): **R-L warm-start** (старт з деблюреного попереднього кадру, очікувано ~3-5×, бенчмарк-гейт) + **deblur full-skip** (кешований вихід при незмінному вході EMA); обидва opt-in, reset on scene_change. [8] AI-корекція → backlog, окрема концепція
+- [ ] User visual verify на live UI → commit
+
+**Activity:**
+- 2026-06-10: Перший інкремент Phase 6 реалізовано (6.0/6a/6b/6c-EMA/6f/6h + 6e gate-closed + 6i перший A/B). Ключові знахідки: (1) cv2.min/max(UMat, bare-скаляр) на 3-канальному зображенні заповнює лише перший канал Scalar — chroma зануляється; vocabulary дає clip01 з 4-кортежами + регресійний тест; (2) перші OpenCL-виклики на роздільності компілюють кернели ~620 мс — startup self-test гріє їх до першого live-кадру; (3) R-L gate-closure: Python-диспатч + дрібні кернели з'їдають виграш на capture-роздільності. Очікує review → user verify
+- 2026-06-10: Started Phase 6 (developer prioritization). Order: 6.0 → 6a → 6b → 6c/6d/6e/6f → 6g/6h → 6i
+
 ## Coordination Notes
 
 - 2026-06-03 [claude-session] — **MAD fix-cycle done (C_SND_DEC_01 resolved → variant B).** `noise_detection.py` step [c]: `local_mad` now float box mean-AD (`cv2.blur`×0.845) instead of uint8 median-of-abs-dev; `local_med` unchanged. **Live verify:** defects 44316→3078 (~14%→~1%), pre_correction 41→35ms, fps 16.7 (capture-bound at this config). Synthetic recall 1.0 on realistic hot/dead. +2 regression tests; 162 pytest. Docs propagated: C_SND concept §3.1.1/§3.1.1a/DEC_01, SP_SND_02_02 pseudocode, PL_SND backlog→done, C_PO hotspot row. **Pre-commit review (clean-context subagent): PASS** — bit-identical to_uint8 confirmed, .copy() removal safe (no in-place mutation; noise path copies input), box mean-AD sound (0.845, min_mad floor, per-channel determinism preserved). 2 cosmetic warnings applied (to_uint8 aliasing docstring; benchmark dead const). **Open:** user manual live verify → commit. Next speed lever for stream: throttle detection every N frames (static defects).
@@ -305,6 +329,7 @@
 
 ## Shared Activity Log
 
+- 2026-06-10: **PL_PO Phase 6 перший інкремент implemented** — 6.0 docs rework + 6a vocabulary (15 оп, Scalar-пастка clip01) + 6b ResidentChainExecutor + 6c EMA resident + 6e gate-closed (R-L 1.01×<2×) + 6f стадія [7] + 6h uint8-readback/JPEG-кеш. Review BLOCK→3 blocking виправлено→re-review PASS-with-warnings (nits застосовано). Live: 27.4 fps, RESIDENT total 31.7 мс vs UMAT 51 мс. 264 pytest. Очікує user visual verify → commit — claude-session
 - 2026-06-10: **Committed 08b64e9** — PL_PO Phase 8: `_fuse_max_of_min` O(N²)→O(N) two-register second-maximum form, bit-exact (`array_equal`) vs preserved reference; 213→77 мс @N=8 HR; review PASS (350-trial fuzz); 212 pytest (+15) — claude-session
 - 2026-06-10: **Committed b0b897c** — GPU FFT spike + SP_PO_DEC_05=B + PL_PO Phase 6 sub-phases 6.0–6i + PL_PO_DEC_03/04/05 + Phase 8 (O(N) max-of-min) + skill gpu/. Review: BLOCK→fixed (pad-vs-crop уніфіковано до crop; 1080p ремір ~0.55 мс steady-state; typo/Progress) → PASS — claude-session
 - 2026-06-10: **Phase 6 full plan authored** — PL_PO Phase 6 розгорнуто в підфази 6.0–6i (вся по-піксельна обробка [2]–[8] в одну резидентну OpenCL/UMat-зону, 1 upload → 1 uint8-readback). Per-stage inventory (delegated), 3 нові DEC resolved (DEC_03 одна зона / DEC_04 pre-corr гібрид / DEC_05 R-L порт ≥2× гейт). Наступний крок: Phase 6.0 docs rework — claude-session
