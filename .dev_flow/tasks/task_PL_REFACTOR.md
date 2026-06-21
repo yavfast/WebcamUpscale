@@ -64,9 +64,23 @@ error-code + helper), **CF-07b** (monotonic dark-frame dirty flag).
 - **Activity:**
   - 2026-06-21 — authoring delegated (threaded run-fix loop); reviewed both files as genuine; applied 2 review nits; 301 pytest pass. Awaiting commit approval.
 
+### Subtask: CF-03 — accumulation shape-change guard + SP_TAC propagate
+
+- **Author:** claude-audit
+- **Status:** done
+- **Goal:** Close CF-03. Investigation showed the spec'd batch contract is doc-stale → reframed (user-approved) to a live guard + propagate.
+- **Progress:**
+  - [x] Investigated: SP_TAC §02_01 AccumulateFrames = removed batch API (no live entry point); live path is RollingAccumulator.update.
+  - [x] Code: `_frame_shape` guard in `RollingAccumulator.update` → `reset_state()` on mid-stream shape change (prevents np.stack/running-sum crash swallowed by CF-06 catch-all).
+  - [x] Test: test_rolling_accumulator_resets_on_frame_shape_change (reviewer-confirmed fails without guard).
+  - [x] Propagate: SP_TAC v1.8 — §02_01 flagged removed-batch; §03_01 documents rolling shape-reset.
+  - [x] Full suite 302 pass; clean-context review PASS; server restarted.
+- **Activity:**
+  - 2026-06-21 — Upstream Escalation: surfaced doc-staleness as a fork; user chose reframe (guard + propagate). Implemented both; 302 pytest; review PASS.
+
 ## Coordination Notes
 
-_(none yet)_
+- 2026-06-21 _(claude-audit)_: CF-03's audited contract was doc-stale (batch API removed). Handled via Upstream Escalation — guard (code) + SP_TAC v1.8 (propagate), per user decision. The broader CF-06 (narrow the swallowing except) is the proper home for surfacing this class of crash; CF-03 only prevents the specific shape-mismatch one.
 
 ## Relevant Context
 

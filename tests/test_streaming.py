@@ -20,9 +20,10 @@ from webcam_upscale.models import (
     FrameSourceType,
     PipelineConfig,
     PipelineStageFlags,
+    StreamAccumulationStrategy,
     StreamConfig,
 )
-from webcam_upscale.streaming import StreamManager, StreamStats
+from webcam_upscale.streaming import RollingAccumulator, StreamManager, StreamStats
 
 
 class FakeCameraService:
@@ -176,3 +177,29 @@ def test_update_config_hot_swap_keeps_stream_running(manager):
     assert manager.active_stream_id == stream_id
     # Still producing frames after the swap.
     _wait_for_frame(manager, stream_id)
+
+
+def test_rolling_accumulator_resets_on_frame_shape_change():
+    # [PL_REFACTOR CF-03] A mid-stream resolution change feeds the shape-bound
+    # rolling state a differently-shaped frame. Without the guard, np.stack /
+    # running-sum would raise; with it, the accumulator resets and keeps going.
+    acc = RollingAccumulator(
+        StreamConfig(
+            enabled=True,
+            accumulation_strategy=StreamAccumulationStrategy.ROLLING_MEAN,
+            accumulation_window=4,
+        )
+    )
+    small = (np.ones((8, 8, 3), dtype=np.float32) * 0.5)
+    out = small
+    for _ in range(3):
+        out = acc.update(small)
+    assert out.shape == (8, 8, 3)
+
+    # Resolution change → differently-shaped frame must not raise.
+    big = (np.ones((12, 16, 3), dtype=np.float32) * 0.5)
+    out2 = acc.update(big)
+    assert out2.shape == (12, 16, 3)
+    # State was reset to the new shape: the window restarted from this frame.
+    assert len(acc._window) == 1
+    assert acc._frame_shape == (12, 16, 3)

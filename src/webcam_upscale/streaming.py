@@ -96,6 +96,10 @@ class RollingAccumulator:
         # [SP_TAC_01_04] Adaptive-threshold EMA gate config (default off → bit-exact EMA)
         self._ema_adaptive: AdaptiveEmaThresholdConfig = config.ema_adaptive_threshold
         self._window_size = config.accumulation_window
+        # [PL_REFACTOR CF-03] Shape of the frames currently accumulated. All rolling
+        # state below (window / running-sum / EMA results) is shape-bound, so a
+        # mid-stream frame-shape change (e.g. a live resolution switch) must reset it.
+        self._frame_shape: tuple[int, ...] | None = None
         self._result: np.ndarray | None = None
         self._result_y: np.ndarray | None = None
         self._result_cr: np.ndarray | None = None
@@ -230,11 +234,20 @@ class RollingAccumulator:
         self._window.clear()
         self._window_masks.clear()
         self._running_sum = None
+        self._frame_shape = None
 
     _ZONE_UNSET: Any = object()
 
     def update(self, frame: np.ndarray, zone_mask: Any = _ZONE_UNSET) -> np.ndarray:
         f = to_float32(frame)
+
+        # [PL_REFACTOR CF-03] A frame whose shape differs from the accumulated state
+        # (live resolution change) would otherwise raise inside np.stack / running-sum /
+        # EMA blending — and that crash is swallowed by the processing loop's catch-all,
+        # silently stalling output. Drop stale state and restart accumulation cleanly.
+        if self._frame_shape is not None and self._frame_shape != f.shape:
+            self.reset_state()
+        self._frame_shape = f.shape
 
         # [PL_PO Phase 6c review #3] The block detector is stateful (EMA reference
         # advances per apply) — when the caller already computed this frame's mask for
