@@ -38,6 +38,19 @@ error-code + helper), **CF-07b** (monotonic dark-frame dirty flag).
   - 2026-06-21 — implemented all 3; 288 pytest pass; clean-context review PASS (no blocking). Server restart + manual live-verify pending before commit.
   - 2026-06-21 — verify: L1 regression 288 pass; L3 read-only live smoke all HTTP 200 (server serving patched code; camera at index 0 present). Manual live checks (CF-01 non-blocking configure, CF-07b hot calibration) handed to user; awaiting confirmation before commit.
 
+### Subtask: CF-07a — set_resolution thread-restart lock
+
+- **Author:** claude-audit
+- **Status:** done
+- **Goal:** Close the other half of CF-07 — the unsynchronized `set_resolution` restart race. Implement, test, review, verify, commit.
+- **Progress:**
+  - [x] CF-07a — restart via lock-guarded `stop()`/`start()` (camera_service.py)
+  - [x] Functional tests — full suite 288 passed, 0 fail
+  - [x] Clean-context review — PASS (1 out-of-scope residual-window note)
+  - [x] Verify (live smoke + restart) + commit approval — approved
+- **Activity:**
+  - 2026-06-21 — continued from `do continue`; implemented CF-07a by delegating to existing lock-guarded stop()/start() (non-reentrant lock can't wrap the sequence); 288 pytest pass; clean review PASS.
+
 ## Coordination Notes
 
 _(none yet)_

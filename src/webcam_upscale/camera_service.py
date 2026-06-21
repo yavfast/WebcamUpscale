@@ -346,13 +346,14 @@ class CameraService:
         """Restart capture loop with new resolution."""
         self._requested_width = width
         self._requested_height = height
-        self._running = False
-        if self._thread:
-            self._thread.join(timeout=5)
+        # [PL_REFACTOR CF-07a] Restart via the lock-guarded stop()/start() rather than an
+        # unsynchronized _running/_thread rewrite. The old form raced a concurrent
+        # start()/stop()/CameraPool call and could leave two capture loops on one
+        # cv2.VideoCapture (defeating the single-owner invariant this class exists to hold).
+        # start()'s under-lock `if self._running` guard makes a double-loop impossible.
+        self.stop()
         self._frame_bgr = None
-        self._running = True
-        self._thread = threading.Thread(target=self._capture_loop, daemon=True)
-        self._thread.start()
+        self.start()
         timeout = time.monotonic() + 3.0
         while self._frame_bgr is None and time.monotonic() < timeout:
             time.sleep(0.05)
