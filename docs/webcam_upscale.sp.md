@@ -3,7 +3,7 @@
 > **Code:** SP_WUS
 > **Status:** draft
 > **Created:** 2026-05-20
-> **Updated:** 2026-06-07 (v2.3 — Batch mode removed; StartStream is the sole processing contract)
+> **Updated:** 2026-06-21 (v2.4 — Retired dead batch-era error codes from RunPipeline/CompareModes tables)
 >
 > **Concept:** [C_WUS](./webcam_upscale.concept.md)
 > **Depends on specs:** none
@@ -451,7 +451,7 @@ Output:
 Errors:
 | Code | Condition | Guidance |
 |------|-----------|----------|
-| INSUFFICIENT_USABLE_FRAMES | Після аналізу руху недостатньо придатних кадрів (< 2) | Перевірити стабільність сцени, збільшити threshold або min_overlap_ratio |
+| ~~INSUFFICIENT_USABLE_FRAMES~~ | _(removed with batch mode 2026-06-07 — RunPipeline has no implementation; no src raises this code)_ | — |
 | (all errors from sub-contracts) | — | Помилки з ConfigureCamera, CaptureFrames, AnalyzeMotion, AccumulateFrames, RestoreImage, UpscaleImage, ApplyFFTFilter, AICorrectImage, EvaluateQuality пропагуються |
 
 Processing logic (pseudocode):
@@ -596,7 +596,7 @@ Errors:
 | Code | Condition | Guidance |
 |------|-----------|----------|
 | TOO_FEW_MODES | len(modes) < 2 | Додати режими для порівняння |
-| OUTPUT_DIR_ERROR | Не вдалося створити або записати в output_dir | Перевірити права доступу |
+| ~~OUTPUT_DIR_ERROR~~ | _(removed with batch mode 2026-06-07 — CompareModes has no implementation; no src raises this code)_ | — |
 | (all errors from RunPipeline) | — | Помилки окремих режимів не зупиняють порівняння — записуються як failed entry |
 
 Processing logic (pseudocode):
@@ -969,3 +969,4 @@ State diagram (video stream mode):
 | 2026-05-27 | v2.1 — StreamConfig [SP_WUS_01_28]: added `ema_adaptive_threshold` field (AdaptiveEmaThresholdConfig, default off) embedding the per-pixel adaptive EMA threshold defined in [SP_TAC_01_04](./temporal_accumulation.sp.md#SP_TAC_01_04). Additive, backward-compatible. Also corrected stale `ema_alpha` default 0.1→0.3 to match code (`models.py`) and C_TAC §3.3 |
 | 2026-06-01 | v2.2 — Documented ProcessingLoop per-frame stages in StartStream (SP_WUS_02_16): the stream applies [2]→[4]→[5] DeBlur→[6]→[7] with the same gating as batch RunPipeline. Closes the spec gap that had let the stream loop silently skip [5] DeBlur (code-spec drift, now fixed in `streaming.py`) |
 | 2026-06-07 | v2.3 — **Batch mode removed** (early proof-of-concept). The `RunPipeline` contract (SP_WUS_02_*) and `ComparisonReport`/`PrimaryMetric` data structures no longer have an implementation: `pipeline.py`, `metrics.py`, `accumulate_frames`, and `/api/pipeline/run|compare|status` were deleted. `StartStream` (SP_WUS_02_16) is the sole processing contract. `PipelineConfig`, `PipelineMode`, `PipelineStageFlags`, `StreamConfig`, `AccumulationConfig`, `SubpixelFusion` retained (stream uses them). Residual RunPipeline/comparison contract sections are historical — kept for traceability; see [C_WUS v2.1](./webcam_upscale.concept.md) |
+| 2026-06-21 | v2.4 — [PL_REFACTOR propagate] Marked dead batch-era error codes as removed: `INSUFFICIENT_USABLE_FRAMES` (RunPipeline 02_11 table) and `OUTPUT_DIR_ERROR` (CompareModes 02_12 table) — neither is raised anywhere in `src/` (batch contracts have no implementation since v2.3). `WRITE_FAILED`/`REGISTRATION_FAILED`/`SCENE_NOT_STATIC` had no live table rows (only historical changelog mentions) — left as-is. `REGISTRATION_FAILED` confirmed absent from src (no subpixel-fusion raise) |

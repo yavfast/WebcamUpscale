@@ -3,7 +3,7 @@
 > **Code:** SP_MOT
 > **Status:** active
 > **Created:** 2026-05-22
-> **Updated:** 2026-05-24 (v1.3 — detector uses self-maintained EMA reference instead of previous frame; dilate_blocks default 0 → 1)
+> **Updated:** 2026-06-21 (v1.4 — Added MOTION_DETECTOR_UNAVAILABLE to CreateBlockMotionDetector errors; fixed SHIFTED prose to >=)
 >
 > **Concept:** [C_MOT](./motion_analysis.concept.md)
 > **Depends on specs:** [SP_WUS](./webcam_upscale.sp.md) (shared types: Frame, PipelineConfig)
@@ -38,7 +38,7 @@ Invariants:
 - `motion_class == LOCAL_MOTION` → `static_mask ≠ null`, `static_ratio ≠ null`, `displacement == null`, `overlap_roi == null`, `overlap_ratio == null`
 - Для MAE: `STATIC` коли `score < threshold`; `SHIFTED`/`LOCAL_MOTION` коли `score ≥ threshold`
 - Для SSIM: `STATIC` коли `score > threshold`; `SHIFTED`/`LOCAL_MOTION` коли `score ≤ threshold`
-- `overlap_ratio > min_overlap_ratio` (інакше кадр відкидається, не класифікується як SHIFTED)
+- `overlap_ratio >= min_overlap_ratio` (інакше кадр відкидається, не класифікується як SHIFTED)
 
 ### 01_02. BlockMotionConfig  {#SP_MOT_01_02}
 
@@ -172,7 +172,10 @@ Output:
 |-------|------|-------------|
 | detector | BlockMotionDetector | Stateful об'єкт із method `apply(frame: ndarray) → BlockMaskResult` |
 
-Errors: (немає — детектор використовує лише OpenCV core та NumPy)
+Errors:
+| Code | Condition | Guidance |
+|------|-----------|----------|
+| MOTION_DETECTOR_UNAVAILABLE | `BlockMotionDetector` сконструйовано з `config.enabled == false` (guard у конструкторі) | Не створювати детектор при вимкненому гейті — фабрика повертає None для `enabled == false` |
 
 Processing logic (pseudocode):
 
@@ -310,3 +313,4 @@ BlockMotionDetector.apply(frame) pseudocode:
 | 2026-05-24 | v1.1 — Added Streaming Motion Gate: MotionGateConfig [SP_MOT_01_02], ZoneMaskResult [SP_MOT_01_03], GlobalMotionFlag [SP_MOT_01_04]; new contracts CreateZoneMotionDetector [SP_MOT_02_02] and CreateGlobalMotionDetector [SP_MOT_02_03]; validation rules and verification criteria for the new entities |
 | 2026-05-24 | v1.2 — **Replaced** streaming motion-gate entirely with a single block frame-diff detector. Old structures `MotionGateConfig`, `ZoneMaskResult`, `GlobalMotionFlag` and contracts `CreateZoneMotionDetector` / `CreateGlobalMotionDetector` removed. New structures `BlockMotionConfig` [SP_MOT_01_02], `BlockMaskResult` [SP_MOT_01_03]; new contract `CreateBlockMotionDetector` [SP_MOT_02_02]. SP_MOT_01_04 / SP_MOT_02_03 deleted (IDs not reused). Drops dependency on `opencv-contrib-python` and on `cv2.bgsegm`. Trade-off: rough block boundaries on block grid are acceptable per task framing |
 | 2026-05-24 | v1.3 — Reference switched from "previous frame" to a self-maintained EMA reference (`small_ref`): static blocks slowly track scene via α=`ref_alpha`, motion blocks hard-reset ref to current. Catches slow sub-threshold drift that previous-frame-only diff missed (root cause of residual ghosting in accumulator output). New config field `ref_alpha` (default 0.1). `dilate_blocks` default 0 → 1 to suppress edge-leakage of motion into static-side neighbour blocks. State field renamed `small_prev` → `small_ref` |
+| 2026-06-21 | v1.4 — [PL_REFACTOR propagate] Added `MOTION_DETECTOR_UNAVAILABLE` to the CreateBlockMotionDetector (SP_MOT_02_02) Errors table — raised by the `BlockMotionDetector` constructor guard when `config.enabled == false` (`motion.py:124-127`); table previously stated "no errors". Fixed SHIFTED-classification prose (SP_MOT_01_01 §rules) from strict `overlap_ratio > min_overlap_ratio` to `>=`, matching `motion.py:64` and the spec's own verification table |

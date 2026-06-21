@@ -9,3 +9,5 @@ rules:
     summary: Integer-indexed LUTs replacing per-pixel math must sanitize NaN/inf before astype(int), build over the reachable input domain (not assume [0,1]), keep resolution ≥ display step, and be tested vs the direct math
   - file: hotpath-shape-derived-cache.md
     summary: On per-frame hot paths, cache shape-only derived arrays (coordinate grids, radial/frequency masks, padded kernels) by shape instead of rebuilding each call; compute relative-only metrics on a bounded downscale (opt-in, default full-res); measure before optimizing
+  - file: cross-thread-monotonic-flag.md
+    summary: Cross-thread "dirty"/notify flags must be monotonic version counters (producer increments, consumer compares a seen-baseline), never a read-then-cleared bool — a bool has a lost-update window that silently drops a signal (CF-07b)
