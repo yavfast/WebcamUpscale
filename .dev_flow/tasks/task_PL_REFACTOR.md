@@ -8,7 +8,7 @@
 
 ## Current Work Item
 
-- **Document:** [refactoring.plan.md](../../docs/refactoring.plan.md) (PL_REFACTOR)
+- **Document:** [refactoring_20260621_092343.plan.md](../audit/refactoring_20260621_092343.plan.md) (PL_REFACTOR)
 - **Phase:** implement
 - **Traceable ID:** PL_REFACTOR
 

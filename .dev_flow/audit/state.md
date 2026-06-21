@@ -13,9 +13,9 @@
 - done: 9
 
 ## Outputs
-- docs/refactoring.plan.md (PL_REFACTOR, in-progress) — 15 active items (P1–P3) + 8 backlog
+- .dev_flow/audit/refactoring_20260621_092343.plan.md (PL_REFACTOR, in-progress) — 15 active items (P1–P3) + 8 backlog
 - docs/_framework.md — architectural map (created)
-- docs/_index.md — registered PL_REFACTOR + framework map
+- docs/_index.md — framework map + audit-artifacts pointer (plan lives under .dev_flow/audit/, not docs/)
 - 6 doc-faults routed to propagate; 4 rule/skill proposals harvested
 
 ## Resume
