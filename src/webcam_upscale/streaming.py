@@ -111,6 +111,18 @@ class RollingAccumulator:
         # full buffer lifetime — see _make_dead_zone().
         self._window_masks: deque["np.ndarray | None"] = deque(maxlen=self._window_size)
         self._running_sum: np.ndarray | None = None
+        # [PL_REFACTOR CF-02] Incremental ROLLING_WEIGHTED state. The live weighted
+        # strategy is a positional recency ramp (weight i for the i-th oldest frame),
+        # so the result is `Σ i·fᵢ / S` with `S = n(n+1)/2`. Both sums are maintained
+        # in float64 and advanced in O(1) full-frame ops per frame (was O(window)).
+        # `_wsum_deque`/`_wsum_last` detect when the running sums are still valid for
+        # a pure delta step (same deque object, this frame is the only append since)
+        # vs. must be rebuilt from the window (first call, reset, window resize, or a
+        # hot strategy excursion that advanced the window behind our back).
+        self._wsum: np.ndarray | None = None       # Σ i·fᵢ  (float64)
+        self._psum: np.ndarray | None = None       # Σ fᵢ    (float64)
+        self._wsum_deque: "deque[np.ndarray] | None" = None
+        self._wsum_last: np.ndarray | None = None
         # [SP_TAC_02_02 v1.5] Dead-zone snapshot from the most recent rolling
         # strategy call — used by `update()` for the final composite so
         # buffer-history motion pixels show the raw current frame (bypassing
@@ -234,6 +246,11 @@ class RollingAccumulator:
         self._window.clear()
         self._window_masks.clear()
         self._running_sum = None
+        # [PL_REFACTOR CF-02] Drop the incremental weighted running sums too.
+        self._wsum = None
+        self._psum = None
+        self._wsum_deque = None
+        self._wsum_last = None
         self._frame_shape = None
 
     _ZONE_UNSET: Any = object()
@@ -471,27 +488,72 @@ class RollingAccumulator:
         self, frame: np.ndarray, mask: np.ndarray | None = None,
     ) -> np.ndarray:
         # [PL_TAC perf, SP_TAC_02_02 v1.7] No buffer purge — the composite in update() owns the
-        # dead-zone (see _update_rolling_mean). The weighted sum below already recomputes over
-        # the window each frame; dropping the purge removes the redundant O(window) copyto.
+        # dead-zone (see _update_rolling_mean). [PL_REFACTOR CF-02] The weighted sum is now
+        # maintained incrementally (see below) instead of rescanning the window each frame.
         dead_zone = self._make_dead_zone(mask, frame.shape[:2])
         self._last_dead_zone = dead_zone
 
-        self._window.append(frame)
+        window = self._window
+        was_full = len(window) == window.maxlen
+        evicted = window[0] if was_full else None
+        window.append(frame)
         self._push_mask(mask)
-        n = len(self._window)
-        weights = np.arange(1, n + 1, dtype=np.float32)
-        weights /= weights.sum()
-        result = np.zeros_like(frame, dtype=np.float64)
-        for w, f in zip(weights, self._window):
-            result += w * f
-        rgb_w = result.astype(np.float32)
+        n = len(window)
+
+        # [PL_REFACTOR CF-02] Positional recency-ramp weighted mean — the i-th oldest
+        # buffered frame gets weight i, so the result is `Σ i·fᵢ / S`, S = n(n+1)/2.
+        # Maintain `_wsum = Σ i·fᵢ` and `_psum = Σ fᵢ` incrementally (O(1) full-frame
+        # ops/frame) instead of rescanning the whole window every frame (was O(window),
+        # the CF-02 hot-path cost). A pure delta step is valid only when the running
+        # sums are still the ones we left last frame: same deque object AND the prior
+        # newest frame is now the second-newest (no window resize / hot strategy
+        # excursion moved the window behind us) — otherwise rebuild exactly from the
+        # window. Like ROLLING_MEAN's running_sum this keeps float64 accumulators with
+        # FIFO subtraction; output matches the fresh scan within float tolerance.
+        can_delta = (
+            self._wsum is not None
+            and self._psum is not None
+            and self._wsum_deque is window
+            and n >= 2
+            and window[-2] is self._wsum_last
+        )
+        if can_delta:
+            assert self._wsum is not None and self._psum is not None
+            ff = frame.astype(np.float64)
+            if was_full:
+                assert evicted is not None
+                # Window slid: f_old leaves (its rank-1 term vanishes), every surviving
+                # frame drops one rank (−Σfᵢ over the pre-eviction window), and the new
+                # frame enters at the top rank n.
+                self._wsum += n * ff
+                self._wsum -= self._psum          # OLD Σfᵢ, before the eviction update
+                self._psum += ff
+                self._psum -= evicted.astype(np.float64)
+            else:
+                # Window grew: existing ranks unchanged, new frame enters at rank n.
+                self._wsum += n * ff
+                self._psum += ff
+        else:
+            self._psum = np.zeros(frame.shape, dtype=np.float64)
+            self._wsum = np.zeros(frame.shape, dtype=np.float64)
+            for rank, f in enumerate(window, start=1):
+                f64 = f.astype(np.float64)
+                self._psum += f64
+                self._wsum += rank * f64
+        self._wsum_deque = window
+        self._wsum_last = frame
+
+        # S = Σ rank = n(n+1)/2; weight of the newest (rank n) frame = n/S = 2/(n+1).
+        weight_sum = n * (n + 1) / 2.0
+        newest_weight = 2.0 / (n + 1)
+        rgb_w = (self._wsum / weight_sum).astype(np.float32)
 
         if rgb_w.ndim < 3 or rgb_w.shape[2] != 3:
             return rgb_w
 
         y_w = self._rgb_luma(rgb_w)
         _y_cur, cr_cur, cb_cur = self._rgb_to_ycrcb(frame)
-        chroma_alpha = weights[-1] * self.CHROMA_FACTOR
+        chroma_alpha = newest_weight * self.CHROMA_FACTOR
         prev_cr, prev_cb = self._result_cr, self._result_cb
         if prev_cr is None or prev_cb is None:
             cr_new, cb_new = cr_cur.copy(), cb_cur.copy()

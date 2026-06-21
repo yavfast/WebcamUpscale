@@ -203,3 +203,90 @@ def test_rolling_accumulator_resets_on_frame_shape_change():
     # State was reset to the new shape: the window restarted from this frame.
     assert len(acc._window) == 1
     assert acc._frame_shape == (12, 16, 3)
+
+
+# --- [PL_REFACTOR CF-02] Incremental rolling-weighted running sum ----------------
+
+def _fresh_weighted_rgb(window: list[np.ndarray]) -> np.ndarray:
+    """Reference: the pre-CF-02 fresh positional-ramp weighted RGB mean
+    (`Σ i·fᵢ / Σ i`), recomputed from scratch over the whole window."""
+    n = len(window)
+    weights = np.arange(1, n + 1, dtype=np.float32)
+    weights /= weights.sum()
+    result = np.zeros_like(window[-1], dtype=np.float64)
+    for w, f in zip(weights, window):
+        result += w * f
+    return result.astype(np.float32)
+
+
+def _incremental_weighted_rgb(acc: RollingAccumulator) -> np.ndarray:
+    """The weighted RGB the accumulator derives from its running sum `_wsum`."""
+    n = len(acc._window)
+    assert acc._wsum is not None
+    return (acc._wsum / (n * (n + 1) / 2.0)).astype(np.float32)
+
+
+def _weighted_acc(window: int = 16) -> RollingAccumulator:
+    return RollingAccumulator(
+        StreamConfig(
+            enabled=True,
+            accumulation_strategy=StreamAccumulationStrategy.ROLLING_WEIGHTED,
+            accumulation_window=window,
+        )
+    )
+
+
+def test_rolling_weighted_incremental_matches_fresh_scan():
+    # The incremental running sum must reproduce the fresh full-window scan
+    # within float tolerance, across both the fill phase and steady-state FIFO.
+    acc = _weighted_acc(window=16)
+    rng = np.random.default_rng(1)
+    worst = 0.0
+    for _ in range(120):  # > window → exercises eviction (was_full) deltas
+        frame = rng.random((24, 32, 3), dtype=np.float64).astype(np.float32)
+        acc.update(frame)
+        diff = np.max(np.abs(_incremental_weighted_rgb(acc) - _fresh_weighted_rgb(list(acc._window))))
+        worst = max(worst, float(diff))
+    assert worst < 1e-4, f"weighted parity drift {worst}"
+
+
+def test_rolling_weighted_rebuilds_after_window_resize():
+    # The loop resizes the window by replacing the deque object (and nulling
+    # running_sum). The weighted sum must detect the new deque and rebuild
+    # exactly rather than apply a stale delta.
+    from collections import deque
+
+    acc = _weighted_acc(window=16)
+    rng = np.random.default_rng(2)
+    for _ in range(20):
+        acc.update(rng.random((24, 32, 3), dtype=np.float64).astype(np.float32))
+    # Mirror StreamManager's hot window-shrink.
+    old = list(acc._window)
+    old_masks = list(acc._window_masks)
+    acc._window = deque(old[-8:], maxlen=8)
+    acc._window_masks = deque(old_masks[-8:], maxlen=8)
+    acc._running_sum = None
+    for _ in range(20):
+        acc.update(rng.random((24, 32, 3), dtype=np.float64).astype(np.float32))
+        diff = np.max(np.abs(_incremental_weighted_rgb(acc) - _fresh_weighted_rgb(list(acc._window))))
+        assert float(diff) < 1e-4
+
+
+def test_rolling_weighted_rebuilds_after_strategy_excursion():
+    # A hot switch to another strategy advances the shared window without
+    # touching the weighted sums; switching back must rebuild (not delta on
+    # stale state) and stay correct.
+    acc = _weighted_acc(window=16)
+    rng = np.random.default_rng(3)
+    for _ in range(20):
+        acc.update(rng.random((24, 32, 3), dtype=np.float64).astype(np.float32))
+    acc._strategy = StreamAccumulationStrategy.ROLLING_MEAN
+    for _ in range(5):
+        acc.update(rng.random((24, 32, 3), dtype=np.float64).astype(np.float32))
+    acc._strategy = StreamAccumulationStrategy.ROLLING_WEIGHTED
+    worst = 0.0
+    for _ in range(20):
+        acc.update(rng.random((24, 32, 3), dtype=np.float64).astype(np.float32))
+        diff = np.max(np.abs(_incremental_weighted_rgb(acc) - _fresh_weighted_rgb(list(acc._window))))
+        worst = max(worst, float(diff))
+    assert worst < 1e-4, f"excursion rebuild drift {worst}"

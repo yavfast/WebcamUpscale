@@ -3,7 +3,7 @@
 > **Code:** SP_TAC
 > **Status:** active
 > **Created:** 2026-05-22
-> **Updated:** 2026-06-21 (v1.8 — [PL_REFACTOR CF-03] flag §02_01 AccumulateFrames as removed batch API; document rolling shape-change reset)
+> **Updated:** 2026-06-21 (v1.9 — [PL_REFACTOR CF-02] document live positional-ramp WEIGHTED + incremental running sums; flag §03 `1/noise` pseudocode as removed batch API)
 >
 > **Concept:** [C_TAC](./temporal_accumulation.concept.md)
 > **Depends on specs:** [SP_WUS](./webcam_upscale.sp.md) (shared types: Frame, PipelineConfig), [SP_MOT](./motion_analysis.sp.md) (BlockMotionConfig, BlockMaskResult)
@@ -227,6 +227,21 @@ Invariants:
   not the large chroma ghost v1.5 addressed (still suppressed by the composite + the
   retained chroma reset). Measured ~83 → ~15 ms/frame (≈6×). SUBPIXEL keeps its purge
   (warp-smear, see pseudocode).
+- **Live WEIGHTED = positional recency ramp, maintained incrementally (v1.9, [PL_REFACTOR CF-02])**:
+  the streaming `RollingAccumulator` WEIGHTED strategy weights the *i*-th oldest buffered
+  frame by `i` (newest heaviest) — `result = Σ i·fᵢ / S`, `S = n(n+1)/2`, `n = len(window)`.
+  This is the live recency-weighted mean, **not** the `1/noise` weighting in the §03 batch
+  pseudocode (that described the removed batch `AccumulateFrames` API — gone with batch mode
+  2026-06-07 — and is doc-stale, like §02_01; see CF-03). The two running sums `Σ i·fᵢ` and
+  `Σ fᵢ` are kept in float64 and advanced in O(1) full-frame ops per frame (was an O(window)
+  rescan of the whole buffer each frame — the CF-02 hot-path cost): on a slide,
+  `Σi·fᵢ ← Σi·fᵢ − Σfᵢ + n·f_new`; on growth, `Σi·fᵢ ← Σi·fᵢ + n·f_new`. The sums rebuild
+  exactly from the window when they cannot be trusted for a delta (first frame, `reset_state`,
+  a window resize that replaces the deque, or a hot strategy excursion that advanced the window).
+  Like ROLLING_MEAN's `running_sum` this keeps a FIFO-subtracted float64 accumulator; output
+  matches the fresh per-frame scan within float tolerance (measured max abs diff ≈ 1.2e-7).
+  Measured weighted-sum cost is flat in `n` vs the old linear scan: ≈1.4× (n=8) / 2.6× (n=16) /
+  4.6× (n=30) faster. The chroma EMA (`αc = (2/(n+1))·CHROMA_FACTOR`) is unchanged.
 - EMA strategy has no multi-frame buffer; mask history does not apply. EMA
   relies on its exponential decay to forget pre-motion state.
 - **Adaptive-threshold EMA ([SP_TAC_01_04](#SP_TAC_01_04))**: коли EMA-стратегію
@@ -330,6 +345,12 @@ Processing logic (pseudocode):
             offsets = null
 
         ELSE IF config.strategy == WEIGHTED:
+            // ⚠️ REMOVED-BATCH-API (doc-stale, like §02_01): this `1/noise` weighting
+            // described the batch `AccumulateFrames` path, removed with batch mode
+            // (2026-06-07). The LIVE streaming WEIGHTED strategy is a positional recency
+            // ramp (weight i for the i-th oldest buffered frame) maintained incrementally —
+            // see the v1.9 invariant in §02_02 ([PL_REFACTOR CF-02]). `noise_estimation` is
+            // not consulted on the live path.
             weights = []
             FOR f IN float_frames:
                 noise = ESTIMATE_NOISE(f, config.noise_estimation)
@@ -462,5 +483,6 @@ Processing logic (pseudocode):
 | 2026-05-24 | v1.4 — Detector dependency upgraded to [SP_MOT v1.3](./motion_analysis.sp.md): `BlockMotionDetector` now tracks scene via self-maintained EMA reference (catches slow sub-threshold drift). No accumulator code change — contract surface stable, ghost-reduction is purely a detector-side fix |
 | 2026-05-24 | v1.5 — `UpdateRollingAccumulator` composite now uses the buffer-lifetime `dead_zone` (not just the current frame's mask) for **rolling** strategies (MEAN, WEIGHTED, SUBPIXEL). Fixes chroma-EMA ghost on MEAN/WEIGHTED (chroma had a ~24-frame time constant and was not mask-aware) and subpixel-fusion smearing on SUBPIXEL (warped past frames' purged pixels landed at fractional positions, blurring after MEAN fuse). Chroma EMA in MEAN/WEIGHTED is also mask-aware now (`np.copyto(result_cr, cr_cur, where=dead_zone)`). Latency-side optimizations included: buffer purge uses `np.copyto` in-place instead of `np.where`-with-alloc, and composite likewise — eliminates one (H,W,3) float32 allocation per past frame per call. EMA strategy unchanged. Contract surface unchanged |
 | 2026-05-27 | v1.6 — Added **AdaptiveEmaThresholdConfig** ([SP_TAC_01_04]) — per-pixel adaptive threshold for the EMA strategy: `thr = k·√(noise_floor + shot_slope·y)` (read-noise floor + shot), `HARD`\|`SOFT` apply modes via gain `g`, independent of the block-motion gate, default off (bit-exact EMA). Updated [SP_TAC_02_02] (EMA adaptive pseudocode + invariant), validation [SP_TAC_03_02], verification [SP_TAC_04_01/04_03]; added §05 Design Decisions ([SP_TAC_DEC_01]: nested config + k+(a,b) parametrization). Embedded into StreamConfig [SP_WUS_01_28] as `ema_adaptive_threshold`. Spec-only — implementation pending plan |
+| 2026-06-21 | v1.9 — [PL_REFACTOR CF-02] Perf: the live streaming WEIGHTED strategy (a positional recency ramp `Σ i·fᵢ / S`, **not** the §03 batch `1/noise` weighting — now flagged removed-batch like §02_01) maintains its two running sums `Σ i·fᵢ` and `Σ fᵢ` incrementally in float64 (O(1) full-frame ops/frame) instead of rescanning the whole window each frame; rebuilds exactly on first frame / `reset_state` / window resize / hot strategy excursion. Output matches the fresh scan within float tolerance (≈1.2e-7); weighted-sum cost flat in `n` (≈1.4×/2.6×/4.6× faster at n=8/16/30). New invariant in §02_02; tests in `test_streaming.py`. No contract surface change |
 | 2026-06-21 | v1.8 — [PL_REFACTOR CF-03] Doc reconciliation: §02_01 `AccumulateFrames` flagged as the **removed batch API** (batch mode removed 2026-06-07); its error contract does not apply to the live rolling path. Documented the rolling shape-change behavior in [SP_TAC_03_01]: `RollingAccumulator.update` resets state on a mid-stream frame-shape change (live resolution switch) instead of raising inside `np.stack`/running-sum. Code: shape-guard added to `RollingAccumulator.update`; test in `test_streaming.py`. No live-contract surface change |
 | 2026-06-07 | v1.7 — Perf ([PL_TAC perf]): MEAN/WEIGHTED rolling strategies no longer physically purge the buffer + rebuild `running_sum` each frame — the `update()` composite already overrides the dead-zone with the current frame, so the purge was redundant (O(window) ≈ 80 ms at window 16). `running_sum` kept incremental; chroma-EMA reset retained. Output differs only by a motion-edge transient ≤ ~0.023 (decays to 0 within window frames; not the v1.5 ghost). SUBPIXEL keeps its purge (warp-smear). Measured ~83 → ~15 ms/frame. Pseudocode comment + invariants updated. Contract surface unchanged |

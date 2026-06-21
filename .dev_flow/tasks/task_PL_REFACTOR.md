@@ -2,7 +2,7 @@
 
 - **Task ID:** PL_REFACTOR
 - **Created:** 2026-06-21
-- **Last updated:** 2026-06-21
+- **Last updated:** 2026-06-21 (CF-02 WEIGHTED done)
 - **Status:** in-progress
 - **Contributors:** claude-audit
 
@@ -78,8 +78,26 @@ error-code + helper), **CF-07b** (monotonic dark-frame dirty flag).
 - **Activity:**
   - 2026-06-21 — Upstream Escalation: surfaced doc-staleness as a fork; user chose reframe (guard + propagate). Implemented both; 302 pytest; review PASS.
 
+### Subtask: CF-02 — incremental rolling-weighted sum (+ SUBPIXEL fork)
+
+- **Author:** claude-audit
+- **Status:** done
+- **Goal:** Stop ROLLING_WEIGHTED rescanning the whole window each frame; implement an exact incremental positional-weighted running sum. Surface the SUBPIXEL half as a design decision (sliding-reference re-alignment can't be cached without changing output).
+- **Progress:**
+  - [x] WEIGHTED — two float64 running sums (`Σi·fᵢ`, `Σfᵢ`); O(1) full-frame ops/frame vs O(window). Staleness-safe via deque-identity + last-newest-frame check (handles hot strategy switch + window resize → rebuild).
+  - [x] Bench: parity max-abs-diff 1.2e-7; speedup 1.4×/2.6×/4.6× @ n=8/16/30 (cost flat in n).
+  - [x] Functional tests (parity + window-resize + strategy-excursion rebuild) — 3 added, 305 pytest pass.
+  - [x] Propagate SP_TAC v1.9 (live positional-weight algorithm + incremental invariant §02_02; flagged stale `1/noise` §03 batch pseudocode).
+  - [x] Clean-context review — PASS (no blocking; reviewer hand-verified algebra + all 4 rebuild-trigger edge cases incl. excursion+eviction & SUBPIXEL in-place purge; chroma equivalence; no output aliasing; tests genuine).
+  - [x] Verify — L1 regression 305 pytest pass; L2 live end-to-end: ROLLING_WEIGHTED stream (camera 0, window 16) ran 126 frames @ ~30 fps, 0 drops, err=None, clean stop — frames 17+ exercised the `was_full` eviction-delta path in production. L3 smoke (/, /api/sources, /api/ui/state → 200). Only the user's manual visual-quality check remains before commit.
+  - [x] SUBPIXEL: fork presented; user chose **defer to C_PO increment** (re-anchoring changes output; overlaps C_PO "SUBPIXEL incremental fusion"). Plan CF-02 annotated.
+- **Activity:**
+  - 2026-06-21 — continued from `do continue`; scope = CF-02 (P1). Derived exact incremental algebra (verified worked example a..e, window 3). SUBPIXEL: sliding-oldest-reference defeats identity caching → behavior decision required.
+  - 2026-06-21 — implemented WEIGHTED incremental + 3 tests; bench parity 1.2e-7, flat-cost speedup; SP_TAC v1.9. 305 pytest pass. Clean review PASS. Server restarted, L3 smoke 200. Awaiting user live-verify before commit.
+
 ## Coordination Notes
 
+- 2026-06-21 _(claude-audit)_: CF-02 SUBPIXEL half handed to C_PO. The audited "cache alignment offsets + warped HR frames" fix is infeasible without re-anchoring the sliding oldest-frame reference, which changes output → belongs with the existing C_PO "SUBPIXEL incremental fusion" backlog increment (needs a reference-anchoring design decision), not this refactoring pass. CF-02 in this task = WEIGHTED only.
 - 2026-06-21 _(claude-audit)_: CF-03's audited contract was doc-stale (batch API removed). Handled via Upstream Escalation — guard (code) + SP_TAC v1.8 (propagate), per user decision. The broader CF-06 (narrow the swallowing except) is the proper home for surfacing this class of crash; CF-03 only prevents the specific shape-mismatch one.
 
 ## Relevant Context
@@ -91,5 +109,6 @@ error-code + helper), **CF-07b** (monotonic dark-frame dirty flag).
 
 ## Shared Activity Log
 
+- 2026-06-21 — CF-02 (WEIGHTED incremental) done: review PASS, verify green (305 pytest + live 126-frame WEIGHTED run, 0 err), SP_TAC v1.9; SUBPIXEL deferred → C_PO (claude-audit).
 - 2026-06-21 — Task created; pass-1 batch CF-01/CF-10/CF-07b started (claude-audit).
 </content>
