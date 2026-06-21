@@ -51,6 +51,19 @@ error-code + helper), **CF-07b** (monotonic dark-frame dirty flag).
 - **Activity:**
   - 2026-06-21 — continued from `do continue`; implemented CF-07a by delegating to existing lock-guarded stop()/start() (non-reentrant lock can't wrap the sequence); 288 pytest pass; clean review PASS.
 
+### Subtask: CF-04 — StreamManager + noise_profiles test coverage
+
+- **Author:** claude-audit
+- **Status:** done
+- **Goal:** Close the zero-coverage `must` gap with new test files (test-only, no src change).
+- **Progress:**
+  - [x] tests/test_streaming.py — 7 tests: StreamManager start/get_frame/stop happy path, double-start (STREAM_ALREADY_RUNNING), stale-id ×3 (STREAM_NOT_FOUND), get-after-stop, hot update_config; fake duck-typed camera service, guaranteed teardown.
+  - [x] tests/test_noise_profiles.py — 6 tests: save/load round-trip + array equality, missing→None, list/delete (both branches), get_calibration_arrays (present+absent), PROFILE_CORRUPTED + graceful list.
+  - [x] Full suite 301 passed; clean-context review PASS (2 LOW nits applied).
+  - [x] Verify — regression suite (test-only change, no live needed).
+- **Activity:**
+  - 2026-06-21 — authoring delegated (threaded run-fix loop); reviewed both files as genuine; applied 2 review nits; 301 pytest pass. Awaiting commit approval.
+
 ## Coordination Notes
 
 _(none yet)_
