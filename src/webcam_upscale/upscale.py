@@ -6,10 +6,10 @@ import cv2
 import numpy as np
 
 from .exceptions import WebcamUpscaleError
-from .models import DeviceType, UpscaleConfig, UpscaleMethod, UpscaleResult, is_shader_upscale_method
+from .models import UpscaleConfig, UpscaleMethod, UpscaleResult, is_shader_upscale_method
 from .shader_runtime import upscale_with_shader_backend
 from .umat_ops import StageOps
-from .utils import available_gpu, clip_image, to_float32
+from .utils import clip_image, require_gpu_available, to_float32
 
 
 # [SP_PO_02_02] resize + GaussianBlur run on the stage's ops backend (UMat when planned);
@@ -35,8 +35,7 @@ def upscale_image(
     array = to_float32(image)
     ops = ops or StageOps()
 
-    if config.device == DeviceType.GPU and not available_gpu():
-        raise WebcamUpscaleError("GPU_UNAVAILABLE", "GPU inference is unavailable")
+    require_gpu_available(config.device)
 
     if config.method == UpscaleMethod.BICUBIC:
         height, width = array.shape[:2]

@@ -612,7 +612,10 @@ class _StreamContext:
     def update_config(self, config: PipelineConfig) -> None:
         self.config = config
         self.stages = config.stages if config.stages is not None else (resolve_mode_to_stages(config.mode) if config.mode else PipelineStageFlags())
-        self._dark_frame_dirty = True
+        # [PL_REFACTOR CF-07b] Monotonic counter (not a bool flag), same rationale as
+        # _param_caches_version below: a hot calibration toggle landing between the loop's
+        # read and clear of a bool would be silently swallowed. The loop compares last-seen.
+        self._calibration_version = getattr(self, "_calibration_version", 0) + 1
         # [C_PO_DEC_05] Hot config update may change correction semantics — treat as
         # a scene change so the parameter caches (defects/banding/smoothing) re-lock.
         # Monotonic counter (not a bool flag): an update landing between the loop's
@@ -755,7 +758,9 @@ class _StreamContext:
     def _processing_loop(self) -> None:
         accumulator = RollingAccumulator(self.stream_config)
         dark_frame, defect_mask, flat_field = self._load_calibration()
-        self._dark_frame_dirty = False
+        # [PL_REFACTOR CF-07b] Baseline the last-seen calibration version after the initial
+        # load; a hot update_config bumps _calibration_version and the loop reloads on change.
+        seen_calibration_version = getattr(self, "_calibration_version", 0)
         # [C_PO_03_01_11] Per-stream rolling scene statistics + [C_PO_03_01_10]
         # parameter caches (defect/banding throttle state, pre-correction smoothing).
         scene = StreamSceneState()
@@ -767,9 +772,10 @@ class _StreamContext:
         resident_executor = ResidentChainExecutor()
 
         while not self._stop_event.is_set() or not self.input_queue.empty():
-            if getattr(self, '_dark_frame_dirty', False):
+            cur_calibration_version = getattr(self, "_calibration_version", 0)
+            if cur_calibration_version != seen_calibration_version:
                 dark_frame, defect_mask, flat_field = self._load_calibration()
-                self._dark_frame_dirty = False
+                seen_calibration_version = cur_calibration_version
                 # New calibration arrays → drop the device-side "calib:" slots
                 # (flat field / banding) so the resident zone re-uploads them.
                 resident_executor.on_config_change()

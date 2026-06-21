@@ -8,6 +8,8 @@ from urllib.parse import urlsplit, urlunsplit
 import cv2
 import numpy as np
 
+from .exceptions import WebcamUpscaleError
+
 IMAGE_EXTENSIONS = {".png", ".jpg", ".jpeg", ".bmp", ".tif", ".tiff"}
 VIDEO_EXTENSIONS = {".avi", ".mp4", ".mov", ".mkv", ".webm", ".mjpg", ".mjpeg"}
 
@@ -146,6 +148,20 @@ def available_gpu() -> bool:
         return bool(torch.cuda.is_available())
     except Exception:
         return False
+
+
+def require_gpu_available(device: Any) -> None:
+    """Raise GPU_BACKEND_UNAVAILABLE when a GPU device is requested but no GPU backend exists.
+
+    [PL_REFACTOR CF-10] Unifies the neural-stub GPU guard duplicated across the upscale,
+    deblur, and AI-correction stages. `GPU_BACKEND_UNAVAILABLE` is the spec-sanctioned code
+    (acceleration.py already uses it); the prior per-stage `GPU_UNAVAILABLE` string was in no
+    spec error table. `device` is duck-typed via `.value` (a DeviceType enum) so this Layer-0
+    util stays free of a models import.
+    """
+    requested_gpu = getattr(device, "value", device) == "GPU"
+    if requested_gpu and not available_gpu():
+        raise WebcamUpscaleError("GPU_BACKEND_UNAVAILABLE", "GPU inference is unavailable")
 
 
 def describe_source(source: Any) -> str:

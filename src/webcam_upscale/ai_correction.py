@@ -10,7 +10,7 @@ import numpy as np
 
 from .exceptions import WebcamUpscaleError
 from .models import AICorrectionConfig, AICorrectionModelType, AICorrectionResult, DeviceType
-from .utils import available_gpu, clip_image, to_float32
+from .utils import clip_image, require_gpu_available, to_float32
 
 logger = logging.getLogger(__name__)
 
@@ -30,7 +30,9 @@ def _load_model(config: AICorrectionConfig) -> object:
 
         device_str = "cuda" if config.device == DeviceType.GPU else "cpu"
         if config.device == DeviceType.GPU and not torch.cuda.is_available():
-            raise WebcamUpscaleError("GPU_UNAVAILABLE", "GPU inference is unavailable")
+            # [PL_REFACTOR CF-10] spec code (see require_gpu_available); torch.cuda checked
+            # directly here since torch is already imported in this load path.
+            raise WebcamUpscaleError("GPU_BACKEND_UNAVAILABLE", "GPU inference is unavailable")
 
         state = torch.load(config.model_path, map_location=device_str, weights_only=True)
         _model_cache[cache_key] = state
@@ -67,8 +69,7 @@ def ai_correct_image(
     config: AICorrectionConfig,
 ) -> AICorrectionResult:
     """Apply neural post-correction with strength blending."""
-    if config.device == DeviceType.GPU and not available_gpu():
-        raise WebcamUpscaleError("GPU_UNAVAILABLE", "GPU inference is unavailable")
+    require_gpu_available(config.device)
 
     start = time.perf_counter()
     array = to_float32(image)

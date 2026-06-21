@@ -11,6 +11,7 @@ only lists what is active and what has recently completed.
 | [task_C_SND](tasks/task_C_SND.md) — Sensor Noise Detection & Removal | implement | in-progress ⏸ | claude-session, claude-fix-noise | 2026-05-23 |
 | [task_C_PO](tasks/task_C_PO.md) — Pipeline Processing Optimization | implement | in-progress | claude-session | 2026-06-10 |
 | [task_C_TAC](tasks/task_C_TAC.md) — EMA strategy doc + adaptive-threshold gate | verify | in-progress | claude-session | 2026-05-30 |
+| [task_PL_REFACTOR](tasks/task_PL_REFACTOR.md) — Code Audit Refactoring (pass 1: CF-01/CF-10/CF-07b) | commit | in-progress | claude-audit | 2026-06-21 |
 
 > ⏸ **C_SND** is paused: all subtasks done + committed (bc8f734), but `PL_SND`
 > plan is still `in-progress` (remaining phases incl. calibration UI wiring).

@@ -1,0 +1,55 @@
+# Task: PL_REFACTOR — Code Audit Refactoring
+
+- **Task ID:** PL_REFACTOR
+- **Created:** 2026-06-21
+- **Last updated:** 2026-06-21
+- **Status:** in-progress
+- **Contributors:** claude-audit
+
+## Current Work Item
+
+- **Document:** [refactoring.plan.md](../../docs/refactoring.plan.md) (PL_REFACTOR)
+- **Phase:** implement
+- **Traceable ID:** PL_REFACTOR
+
+## Description
+
+_(claude-audit)_ Plan produced by `/dev-flow audit code` (2026-06-21): 15 active items + 8 backlog.
+This task executes selected items through the standard implement → review → verify → commit pipeline.
+Pass 1 scope (user-selected "low-risk trivial batch"): **CF-01** (event-loop fix), **CF-10** (GPU
+error-code + helper), **CF-07b** (monotonic dark-frame dirty flag).
+
+## Subtasks
+
+### Subtask: low-risk trivial batch (CF-01 + CF-10 + CF-07b)
+
+- **Author:** claude-audit
+- **Status:** done
+- **Goal:** Implement the 3 contained fixes, run functional tests, clean-context review, verify, commit.
+- **Progress:**
+  - [x] CF-01 — `camera_configure` → `run_in_executor`
+  - [x] CF-10 — `require_gpu_available` helper + rename `GPU_UNAVAILABLE` → `GPU_BACKEND_UNAVAILABLE` (4 sites)
+  - [x] CF-07b — `_dark_frame_dirty` bool → `_calibration_version` monotonic counter
+  - [x] Functional tests — full suite 288 passed, 0 fail
+  - [x] Clean-context review — PASS (nits only)
+  - [x] Verify (live) + commit approval — L1+L3 pass, user live-verified, commit approved
+- **Activity:**
+  - 2026-06-21 — scope confirmed (low-risk batch); read all edit sites; verified no test references GPU_UNAVAILABLE / _dark_frame_dirty.
+  - 2026-06-21 — implemented all 3; 288 pytest pass; clean-context review PASS (no blocking). Server restart + manual live-verify pending before commit.
+  - 2026-06-21 — verify: L1 regression 288 pass; L3 read-only live smoke all HTTP 200 (server serving patched code; camera at index 0 present). Manual live checks (CF-01 non-blocking configure, CF-07b hot calibration) handed to user; awaiting confirmation before commit.
+
+## Coordination Notes
+
+_(none yet)_
+
+## Relevant Context
+
+| Item | Note | Added by |
+|------|------|----------|
+| utils layer | `require_gpu_available` placed in utils.py (L0); takes device duck-typed via `.value=="GPU"` to avoid importing models into a Layer-0 util; imports `WebcamUpscaleError` (exceptions.py is L0, no cycle) | claude-audit |
+| CF-07b pattern | mirror the existing `_param_caches_version` monotonic-counter idiom (streaming.py:620/764/824) | claude-audit |
+
+## Shared Activity Log
+
+- 2026-06-21 — Task created; pass-1 batch CF-01/CF-10/CF-07b started (claude-audit).
+</content>

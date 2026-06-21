@@ -348,22 +348,30 @@ def create_app(project_root: Path | None = None, output_root: Path | None = None
 
     @app.post("/api/camera/configure")
     async def camera_configure(request: CameraConfigureRequest) -> dict[str, Any]:
-        svc = cam_pool.get(request.camera_index)
-        applied: dict[str, Any] = {}
-        skipped: list[str] = []
-        res_w = request.settings.pop("resolution_width", None)
-        res_h = request.settings.pop("resolution_height", None)
-        if res_w is not None and res_h is not None:
-            svc.set_resolution(int(res_w), int(res_h))
-            applied["resolution"] = f"{res_w}x{res_h}"
-        # [C_CAM Phase 10] Set ANY control by name (v4l2-ctl) — menu/bool/unmapped included.
-        for name, value in request.settings.items():
-            if svc.set_control(name, int(value)):
-                applied[name] = int(value)
-            else:
-                skipped.append(name)
-        _logger.info("Camera %d configured: %s (skipped: %s)", request.camera_index, applied, skipped)
-        return {"applied": applied, "skipped": skipped, "clamped": {}}
+        # [PL_REFACTOR CF-01] set_resolution (thread join + busy-wait) and set_control
+        # (subprocess.run) block for up to ~8s — never on the event loop (would freeze
+        # MJPEG/SSE/UI-state polling for every client). Run in the default executor.
+        loop = asyncio.get_running_loop()
+
+        def _configure() -> dict[str, Any]:
+            svc = cam_pool.get(request.camera_index)
+            applied: dict[str, Any] = {}
+            skipped: list[str] = []
+            res_w = request.settings.pop("resolution_width", None)
+            res_h = request.settings.pop("resolution_height", None)
+            if res_w is not None and res_h is not None:
+                svc.set_resolution(int(res_w), int(res_h))
+                applied["resolution"] = f"{res_w}x{res_h}"
+            # [C_CAM Phase 10] Set ANY control by name (v4l2-ctl) — menu/bool/unmapped included.
+            for name, value in request.settings.items():
+                if svc.set_control(name, int(value)):
+                    applied[name] = int(value)
+                else:
+                    skipped.append(name)
+            _logger.info("Camera %d configured: %s (skipped: %s)", request.camera_index, applied, skipped)
+            return {"applied": applied, "skipped": skipped, "clamped": {}}
+
+        return await loop.run_in_executor(None, _configure)
 
     # --- Auto-tune: delegated to CameraService capture loop ---
 

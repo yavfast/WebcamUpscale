@@ -10,7 +10,7 @@ from scipy.fft import irfftn, next_fast_len, rfftn
 from .exceptions import WebcamUpscaleError
 from .models import BlurType, DeblurMethod, FFTEnhanceMethod, FocusMeasure, PSFEstimate, PSFEstimationMethod, RestorationConfig, RestorationResult
 from .umat_ops import StageOps
-from .utils import available_gpu, clip_image, to_float32, to_gray
+from .utils import clip_image, require_gpu_available, to_float32, to_gray
 
 _logger = logging.getLogger(__name__)
 
@@ -423,8 +423,7 @@ def restore_image(
     *,
     ops: StageOps | None = None,
 ) -> RestorationResult:
-    if config.device.value == "GPU" and not available_gpu():
-        raise WebcamUpscaleError("GPU_UNAVAILABLE", "GPU inference is unavailable")
+    require_gpu_available(config.device)
 
     start = time.perf_counter()
     # [C_PO_03_01_09] Stream input is already normalized float32 → skip the clip-copy.
