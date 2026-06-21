@@ -47,6 +47,13 @@
 | PL_AIC | AI Correction — Stage [8] | completed | [ai_correction.plan.md](./ai_correction.plan.md) |
 | PL_SND | Sensor Noise Detection & Removal | draft | [sensor_noise_detection.plan.md](./sensor_noise_detection.plan.md) |
 | PL_PO | Pipeline Processing Optimization (Levels 0–2) | in-progress | [pipeline_optimization.plan.md](./pipeline_optimization.plan.md) |
+| PL_REFACTOR | Code Audit Refactoring Plan (from `/dev-flow audit code`) | in-progress | [refactoring.plan.md](./refactoring.plan.md) |
+
+## Architecture Map
+
+| Doc | Purpose | File |
+|-----|---------|------|
+| _framework | Living architectural map (layers · abstractions · extension points) | [_framework.md](./_framework.md) |
 
 ## Spikes
 
