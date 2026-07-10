@@ -44,8 +44,14 @@ def _lut_map(values: np.ndarray, lut: np.ndarray, vmax: float = 1.0) -> np.ndarr
     idx = values * scale
     idx += 0.5  # round to nearest bucket
     np.nan_to_num(idx, copy=False, nan=0.0, posinf=float(n - 1), neginf=0.0)
-    np.clip(idx, 0.0, n - 1, out=idx)
-    return lut[idx.astype(np.int32)]
+    # [rule numpy-broadcast-vs-cv2-primitives / spike precorr_accum_30ms] np.take with
+    # mode="clip" folds the range clamp into the gather — one full-frame pass fewer than
+    # np.clip + fancy-index, index-identical for every sanitized value (trunc(x+0.5) of a
+    # negative fraction is 0, matching the old float clip; the sanitize above still runs
+    # BEFORE astype per rule lut-perf-safety). Requires values ≲ vmax (the docstring
+    # contract): a finite value whose scaled index exceeded int32 would wrap to lut[0],
+    # unreachable while callers build vmax from the data max.
+    return np.take(lut, idx.astype(np.int32), mode="clip")
 
 
 def pre_correct_image(
@@ -57,6 +63,7 @@ def pre_correct_image(
     *,
     detection_state: "AdaptiveDefectState | None" = None,
     param_state: dict | None = None,
+    consume_input: bool = False,
 ) -> PreCorrectionResult:
     """Apply software pre-correction: [defect removal] → WB → exposure → tone curve → auto-levels.
 
@@ -64,9 +71,17 @@ def pre_correct_image(
     (no forced extremes): WB is log-damped + clamped + luma-preserving; exposure uses an
     inverse-exp highlight shoulder; the tone curve is grounded gamma p=ln(t)/ln(m) (damped)
     plus a sine inverse-S; auto-levels uses headroom + a gain cap + a strength blend. [C_PCR_03_01b]
+
+    ``consume_input=True`` transfers ownership of ``image`` to this function: the caller
+    guarantees a fresh, normalized float32 frame in [0,1] that nobody else references, and
+    the corrections mutate it in place instead of paying a full-frame clip-copy (~1 ms
+    @640×480 — [C_PO_03_01_09], spike precorr_accum_30ms). Non-float32 inputs always copy.
     """
     start = time.perf_counter()
-    result = to_float32(image)  # fresh float32 already in [0,1] (uint8→/255 or clip-copy)
+    if consume_input and image.dtype == np.float32:
+        result = image  # caller-owned fresh float32 in [0,1] — mutate in place
+    else:
+        result = to_float32(image)  # fresh float32 already in [0,1] (uint8→/255 or clip-copy)
     wb_gains: tuple[float, float, float] | None = None
     applied_gamma: float | None = None
     noise_result = None
@@ -128,7 +143,11 @@ def pre_correct_image(
         # Smoothing after the clamp: a convex combination of in-bounds gains stays in bounds.
         gains = np.asarray(_smooth("wb_gains", gains), dtype=np.float32)
         wb_gains = (float(gains[0]), float(gains[1]), float(gains[2]))
-        result *= gains[np.newaxis, np.newaxis, :]  # in-place — result is ours
+        # [rule numpy-broadcast-vs-cv2-primitives] Per-channel gain via cv2.multiply
+        # (4-tuple Scalar), in place — bit-identical to the numpy channel broadcast
+        # (`result *= gains[None, None, :]`) and ~6× faster on 2-core CPUs
+        # (11.8→1.9 ms @640×480, spike precorr_accum_30ms).
+        cv2.multiply(result, (*wb_gains, 1.0), dst=result)
         mean_ch = mean_ch * gains  # propagate through the linear gain (mean is linear)
         modified = True
 
@@ -190,7 +209,10 @@ def pre_correct_image(
             tcurve = np.clip(t1 + (a / two_pi) * np.sin(two_pi * t1), 0.0, 1.0).astype(np.float32)
             gain_lut = (tcurve / np.maximum(x, 1e-6)).astype(np.float32)  # folds the divide
             gain = _lut_map(lum, gain_lut, vmax)
-            result *= gain[..., np.newaxis]  # in-place, chroma-preserving
+            # [rule numpy-broadcast-vs-cv2-primitives] Luma-gain via merge+multiply,
+            # in place — bit-identical to `result *= gain[..., None]` (elementwise
+            # float32 product), 7.5→~2.3 ms @640×480 (spike precorr_accum_30ms).
+            cv2.multiply(result, cv2.merge([gain, gain, gain]), dst=result)  # chroma-preserving
         else:
             ch = result[..., 0]
             vmax = max(1.0, float(ch.max()))

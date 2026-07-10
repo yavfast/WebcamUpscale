@@ -3,7 +3,7 @@
 > **Code:** SP_CAM
 > **Status:** active
 > **Created:** 2026-05-22
-> **Updated:** 2026-06-07 (v1.7 — auto-exposure: CameraConfig fields, SceneAnalysis.luma_entropy, ComputeExposure contract 02_05)
+> **Updated:** 2026-07-10 (v1.9 — TTL-кеш v4l2-ctl енумерації + інвалідація на set_control; v1.8 — CameraService idle-stop watchdog + client stopped-state transition)
 >
 > **Concept:** [C_CAM](./camera_configurator.concept.md)
 > **Depends on specs:** [SP_WUS](./webcam_upscale.sp.md) (shared types: Frame, PipelineConfig)
@@ -422,6 +422,8 @@ Implementation notes (per [C_PO]):
 
 | Date | Change |
 |------|--------|
+| 2026-07-10 | v1.9 — [TD_20260710_v4l2ctl-fork-storm] TTL-кеш (1.0 с) v4l2-ctl енумерації (`_query_v4l2_controls_full`, `_query_v4l2_framesizes`, шим `_query_v4l2_controls`): UI control-sync у running-стані полить capabilities 2/с, і кожен виклик форкав 3 субпроцеси — ~15-20% ядра на 2-ядерній машині, вкрадені у processing-петлі. Запис контролю (`CameraService.set_control`, шлях configure) інвалідує кеш (`invalidate_v4l2_cache(device)`), тож щойно виставлене значення видиме наступному читанню одразу; auto-tune-зміни видимі зі стейлом ≤ TTL. Тести: test_fps_cap_v4l2_cache.py (TTL hit/expiry/per-device/invalidate) |
+| 2026-07-10 | v1.8 — **Idle-stop watchdog** на `CameraService` [TD_20260710_camera-idle-stop]: capture-петля самозупиняється (release камери), якщо `IDLE_STOP_SEC=10` с ніхто не читав кадри/гістограми і auto-tune неактивний — раніше будь-який дотик (probe capabilities, один preview) розкручував камеру назавжди (~1 ядро CPU: cv2/V4L2 decode-потоки) без жодного споживача. Споживачі: `get_frame_bgr` (funnel для rgb/jpeg/grab/MJPEG/stream) і `histograms` штампують активність; property/capabilities-проби — свідомо ні. `CameraPool.get()` прозоро відроджує зупинений сервіс на наступну вимогу (~1 с cold-start, без помилок для споживача). Клієнт: `pollFps` при `active:false` (зовнішня зупинка стріму) переводить UI у stopped-стан (`_onStreamGone`) — нуль подальших запитів замість вічного control-sync/histograms поллінгу; app.js?v=11. Після review (W1–W3): read-only проби `/api/camera/capabilities` та `/api/camera/auto-tune/state` більше **не стартують камеру** (`auto_start=False`; дані з v4l2-ctl, live-властивості — лише коли справжній споживач уже тримає камеру) — інакше stale/чужі клієнти циклили open/release; `stopProcessingStream` теж зупиняє control-sync + гейт `isUiRunning` у самому синку; `CameraPool.get` join-ить stale-потік перед відкриттям (EBUSY-вікно) і переносить user-requested resolution на відроджений сервіс. Тести: test_camera_idle_stop.py (5, fake VideoCapture) |
 | 2026-06-07 | v1.7 — **Auto-exposure** [C_CAM_04_03]: SceneAnalysis += `luma_entropy` (∈[0,8], optional default 0.0); new contract **02_05 ComputeExposure** (pure: photometric law + entropy/Sobel max, FPS ceiling); AE is an autotune-only mode (`POST /api/camera/auto-tune` exposure/fps_target → CameraService), **not** a CameraConfig field — CameraConfig stays digital-only; AnalyzeScene pseudocode += luma_entropy; 3 validation rules + 6 verification scenarios |
 | 2026-05-23 | v1.6 — Saturation auto-tune: p50 proportional control (target≈100, deadband±8), gamma decoupled; histogram outlier filtering (5-bin median); adaptive mode spec updated |
 | 2026-05-23 | v1.5 — SceneAnalysis: replaced histogram_percentiles with hist_start/hist_end/clip_low/clip_high/median_brightness; removed p1/p5/p50/p95/p99; dynamic_range now based on hist_start/hist_end; AnalyzeScene pseudocode updated to direct histogram analysis |

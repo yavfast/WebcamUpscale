@@ -9,7 +9,7 @@ only lists what is active and what has recently completed.
 | Task | Phase | Status | Contributors | Updated |
 |------|-------|--------|--------------|---------|
 | [task_C_SND](tasks/task_C_SND.md) — Sensor Noise Detection & Removal | implement | in-progress ⏸ | claude-session, claude-fix-noise | 2026-05-23 |
-| [task_C_PO](tasks/task_C_PO.md) — Pipeline Processing Optimization | implement | in-progress | claude-session | 2026-06-10 |
+| [task_C_PO](tasks/task_C_PO.md) — Pipeline Processing Optimization | implement | in-progress | claude-session, claude-fable | 2026-07-10 |
 | [task_C_TAC](tasks/task_C_TAC.md) — EMA strategy doc + adaptive-threshold gate | verify | in-progress | claude-session | 2026-05-30 |
 | [task_PL_REFACTOR](tasks/task_PL_REFACTOR.md) — Code Audit Refactoring (CF-01/02/03/04/07/10 done) | commit | in-progress | claude-audit | 2026-06-21 |
 
@@ -33,7 +33,19 @@ only lists what is active and what has recently completed.
 > 256-LUT, квантована лума після review BLOCK→PASS, парність ≤1.2e-3 вкл. темні
 > кадри; live-вимір → size gate 0.6 MP (@640×480 CPU швидший, ≥720p RESIDENT
 > 1.3×); 288 pytest. Відкрито: 6g (розблоковано), rolling/SUBPIXEL resident,
-> R-L warm-start + deblur full-skip (§3.1.10), [8] → backlog (окрема концепція).
+> deblur full-skip (§3.1.10), [8] → backlog (окрема концепція).
+> **R-L warm-start закрито гейтом 2026-07-10** (нема робастного ≥2×: реалістичний
+> кейс 1.4×; на шумі 0.003–0.01 warm-start **регресує 0.12–0.32×** — кап 50 ітерацій,
+> дрейф до 0.92; харнес `tests/benchmark_rl_warmstart.py`). CPU-важіль деблюру
+> тепер — deblur full-skip.
+> **Env 2026-07-10:** відновлено `.venv` (system python→3.14 стер site-packages;
+> cv2 5.0/scipy 1.18; 260 pytest green); **NVIDIA-драйвер/OpenCL відсутні** →
+> RESIDENT/UMAT деградують у CPU, 45 GPU-тестів skipped (див. todos).
+
+## Deferred (todos)
+
+> 1 candidate: [TD_20260710_nvidia-opencl-missing](todos/_index.md) — відновити
+> NVIDIA-драйвер/OpenCL після апгрейду ОС (розблоковує GPU-трек C_PO Level 1–2).
 
 ## Recently Completed
 

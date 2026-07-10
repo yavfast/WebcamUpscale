@@ -256,7 +256,16 @@ class RollingAccumulator:
     _ZONE_UNSET: Any = object()
 
     def update(self, frame: np.ndarray, zone_mask: Any = _ZONE_UNSET) -> np.ndarray:
-        f = to_float32(frame)
+        # [C_PO_03_01_09] float32 fast-path (same convention as restoration._as_float01):
+        # the stream feeds already-normalized float32 in [0,1] (to_float32 at loop entry,
+        # clipped pre-correction output) — a second to_float32 here is a redundant
+        # full-frame clip-copy (~1.4 ms @640×480). update() itself never mutates `f`
+        # (blends allocate; copyto reads it). OWNERSHIP CONTRACT: a float32 frame is
+        # MOVED, not borrowed — rolling strategies keep it in `_window` across calls
+        # (SUBPIXEL's dead-zone purge may later write into it), so the caller must not
+        # mutate the frame after update() returns. The stream loop satisfies this by
+        # rebinding a fresh buffer every frame.
+        f = frame if frame.dtype == np.float32 else to_float32(frame)
 
         # [PL_REFACTOR CF-03] A frame whose shape differs from the accumulated state
         # (live resolution change) would otherwise raise inside np.stack / running-sum /
@@ -351,6 +360,26 @@ class RollingAccumulator:
             return (delta > thr).astype(np.float32)
         return np.clip(delta / thr - 1.0, 0.0, 1.0).astype(np.float32)
 
+    def _adaptive_hard_mask(self, y: np.ndarray, y_prev: np.ndarray) -> np.ndarray:
+        """[SP_TAC_01_04] HARD-mode gate as a cv2 uint8 mask (0/255), no sqrt.
+
+        ``Δ > thr`` with ``thr = max(k·√(nf + ss·y_prev), EPS)`` is compared in the
+        squared domain (both sides non-negative, max commutes with squaring):
+        ``Δ² > max(k²·(nf + ss·y_prev), EPS²)``. Same decision as
+        `_adaptive_ema_gain(HARD)` up to float rounding at exact-threshold ties
+        (~ulp-rare, verified mask-identical on fuzz — see tests). ~2.5 ms cheaper
+        per frame than the sqrt path (spike precorr_accum_30ms; rule
+        numpy-broadcast-vs-cv2-primitives).
+        """
+        cfg = self._ema_adaptive
+        k2 = float(cfg.sensitivity_k) ** 2
+        # thr² = k²·nf + k²·ss·y_prev  (affine in y_prev — one fused pass)
+        thr2 = cv2.addWeighted(y_prev, k2 * float(cfg.shot_slope), y_prev, 0.0, k2 * float(cfg.noise_floor))
+        np.maximum(thr2, float(self.ADAPTIVE_EPS) ** 2, out=thr2)
+        delta = cv2.absdiff(y, y_prev)
+        d2 = cv2.multiply(delta, delta)
+        return cv2.compare(d2, thr2, cv2.CMP_GT)
+
     def _update_ema(self, frame: np.ndarray, mask: np.ndarray | None = None) -> np.ndarray:
         """EMA blend with optional motion-mask state purge.
 
@@ -378,14 +407,39 @@ class RollingAccumulator:
                     self._result = np.where(mask, frame, self._result)
             return self._result
 
-        y, cr, cb = self._rgb_to_ycrcb(frame)
         chroma_alpha = self._alpha * self.CHROMA_FACTOR
+        cfg = self._ema_adaptive
+        use_hard = cfg is not None and cfg.enabled and cfg.mode == EmaThresholdMode.HARD
 
         if self._result_y is None:
+            y, cr, cb = self._rgb_to_ycrcb(frame)
             self._result_y = y.copy()
             self._result_cr = cr.copy()
             self._result_cb = cb.copy()
+        elif use_hard:
+            # [SP_TAC_01_04] HARD gate is binary → a_eff ∈ {α, 1}, so the per-pixel-alpha
+            # arithmetic collapses to a scalar blend + raw overwrite at gated pixels:
+            # bit-exact for gated pixels (1·cur + 0·prev == cur), ≤1e-7 for blended ones
+            # (cv2.addWeighted vs numpy fp ordering). ~9 ms cheaper @640×480 (spike
+            # precorr_accum_30ms; rule numpy-broadcast-vs-cv2-primitives). cv2.split gives
+            # contiguous channels (cv2 ops reject strided views).
+            y, cr, cb = cv2.split(cv2.cvtColor(frame, cv2.COLOR_RGB2YCrCb))
+            assert self._result_cr is not None and self._result_cb is not None
+            prev_y, prev_cr, prev_cb = self._result_y, self._result_cr, self._result_cb
+            gate = self._adaptive_hard_mask(y, prev_y)
+            new_y = cv2.addWeighted(y, self._alpha, prev_y, 1.0 - self._alpha, 0.0)
+            new_cr = cv2.addWeighted(cr, chroma_alpha, prev_cr, 1.0 - chroma_alpha, 0.0)
+            new_cb = cv2.addWeighted(cb, chroma_alpha, prev_cb, 1.0 - chroma_alpha, 0.0)
+            cv2.copyTo(y, gate, new_y)
+            cv2.copyTo(cr, gate, new_cr)
+            cv2.copyTo(cb, gate, new_cb)
+            if mask is not None and mask.shape == y.shape:
+                np.copyto(new_y, y, where=mask)
+                np.copyto(new_cr, cr, where=mask)
+                np.copyto(new_cb, cb, where=mask)
+            self._result_y, self._result_cr, self._result_cb = new_y, new_cr, new_cb
         else:
+            y, cr, cb = self._rgb_to_ycrcb(frame)
             # _result_{y,cr,cb} are set together — narrow all three for the blend.
             assert self._result_cr is not None and self._result_cb is not None
             prev_y, prev_cr, prev_cb = self._result_y, self._result_cr, self._result_cb
@@ -676,6 +730,8 @@ class _StreamContext:
         self._capture_thread: threading.Thread | None = None
         self._processing_thread: threading.Thread | None = None
         self._fps_times: deque[float] = deque(maxlen=30)
+        # [TD_20260710_dead-target-fps] Processing fps-ceiling pacing state.
+        self._last_processed_ts = 0.0
 
     def start(self) -> None:
         self.running = True
@@ -864,6 +920,25 @@ class _StreamContext:
             stages = self.stages
             config = self.config
 
+            # [TD_20260710_dead-target-fps] `StreamConfig.target_fps` is the PROCESSING
+            # fps ceiling: frames arriving faster than the target are dropped before the
+            # pipeline (display keeps the last output). Validated by the model (≥5) but
+            # previously consumed by nothing — the UI field was inert. Hot-updatable:
+            # read from the live config each frame. Camera capture pacing is separate
+            # (`source.fps_limit`, capture thread).
+            target_fps = config.stream.target_fps if config.stream is not None else 0.0
+            if target_fps and target_fps > 0.0:
+                now_ts = time.monotonic()
+                period = 1.0 / target_fps
+                if now_ts - self._last_processed_ts < period:
+                    self.stats.drop_count += 1
+                    continue
+                # Credit-based schedule (review W1): advance by the period, not to `now`
+                # — anchoring to `now` quantizes the rate to input-frame boundaries
+                # (a 20 fps camera at target 15 would drop to 10). The `now - period`
+                # clamp bounds the accumulated credit to one period.
+                self._last_processed_ts = max(self._last_processed_ts + period, now_ts - period)
+
             # [SP_PO_02_01] Resolve the GPU acceleration plan from the (hot-updatable)
             # config each frame — query is cached, resolve is a tiny dict build. None →
             # all-CPU (pre-C_PO stream behavior). Level 1 (UMat) covers DeBlur + Upscale;
@@ -954,11 +1029,15 @@ class _StreamContext:
                         # Stage timing is recorded after the resident segment resolves
                         # (RESIDENT when the executor takes it, CPU on decline).
                     else:
+                        # consume_input: `current` is this loop's fresh to_float32 output
+                        # (scene.begin_frame kept only scalars) and is rebound to pc.image
+                        # right below — ownership transfer saves a full-frame clip-copy.
                         pc = pre_correct_image(
                             current, config.pre_correction,
                             dark_frame, defect_mask, flat_field,
                             detection_state=defect_state,
                             param_state=precorr_params,
+                            consume_input=True,
                         )
                         current = pc.image
                         if pc.noise_result:

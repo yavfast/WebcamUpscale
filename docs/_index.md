@@ -67,3 +67,4 @@ Refactoring plans from `/dev-flow audit code` live under `.dev_flow/audit/` (tim
 | Topic | Status | Serves | File |
 |-------|--------|--------|------|
 | GPU 2D-FFT — OpenCV capability + alternatives | concluded | SP_PO_DEC_05 (Level 2 FFT) | [gpu_fft.spike.md](./gpu_fft.spike.md) |
+| Pre-correction + accumulation ≤30 мс/кадр на i5-6300U | concluded | C_PO §3.1.9 (наступний CPU-інкремент) | [precorr_accum_30ms.spike.md](./precorr_accum_30ms.spike.md) |

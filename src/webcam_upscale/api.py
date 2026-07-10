@@ -300,9 +300,14 @@ def create_app(project_root: Path | None = None, output_root: Path | None = None
         loop = asyncio.get_running_loop()
 
         def _query() -> dict[str, Any]:
-            svc = cam_pool.get(camera_index)
-            w = max(int(svc.get_property(cv2.CAP_PROP_FRAME_WIDTH) or 640), 1)
-            h = max(int(svc.get_property(cv2.CAP_PROP_FRAME_HEIGHT) or 480), 1)
+            # [TD_20260710_camera-idle-stop review W1] Read-only probe: must NOT start
+            # the camera. Stale/foreign clients polling capabilities were reviving the
+            # idle-stopped camera in an endless open/release cycle (~1 core). All data
+            # below comes from v4l2-ctl; live properties are used only opportunistically
+            # when a real consumer already keeps the camera running.
+            svc = cam_pool.get(camera_index, auto_start=False)
+            w = max(int((svc.get_property(cv2.CAP_PROP_FRAME_WIDTH) if svc else 0) or 640), 1)
+            h = max(int((svc.get_property(cv2.CAP_PROP_FRAME_HEIGHT) if svc else 0) or 480), 1)
             real_sizes = _query_v4l2_framesizes(f"/dev/video{camera_index}")
             resolutions = real_sizes if real_sizes else sorted({(w, h), (640, 480)})
             # [C_CAM Phase 10] Full typed enumeration of every V4L2 control the device reports.
@@ -330,7 +335,7 @@ def create_app(project_root: Path | None = None, output_root: Path | None = None
                         default = 0
                     else:
                         continue
-                    value = svc.get_property(prop_id)
+                    value = svc.get_property(prop_id) if svc else -1.0
                     current = int(round(value)) if value != -1 else default
                     controls.append(CameraControlInfo(
                         name=name, min_value=mn, max_value=mx, step=step,
@@ -388,7 +393,11 @@ def create_app(project_root: Path | None = None, output_root: Path | None = None
 
     @app.get("/api/camera/auto-tune/state")
     async def camera_auto_tune_state(camera_index: int = 0) -> dict[str, Any]:
-        svc = cam_pool.get(camera_index)
+        # Read-only state probe — must not start the camera (see capabilities note).
+        svc = cam_pool.get(camera_index, auto_start=False)
+        if svc is None:
+            return {"enabled": False, "scene": None, "brightness": False, "saturation": False,
+                    "exposure": False, "applied": {}, "adjusted": False}
         state = svc.autotune_state
         return {
             "enabled": svc.autotune_enabled,

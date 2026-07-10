@@ -3,7 +3,7 @@
 > **Code:** SP_WUS
 > **Status:** draft
 > **Created:** 2026-05-20
-> **Updated:** 2026-06-21 (v2.4 — Retired dead batch-era error codes from RunPipeline/CompareModes tables)
+> **Updated:** 2026-07-10 (v2.5 — StreamConfig.target_fps споживається як стеля fps обробки; попередня v2.4 — retired batch-era error codes)
 >
 > **Concept:** [C_WUS](./webcam_upscale.concept.md)
 > **Depends on specs:** none
@@ -297,7 +297,7 @@ Fields:
 | accumulation_strategy | enum(EMA, ROLLING_MEAN, ROLLING_WEIGHTED, ROLLING_SUBPIXEL) | no | EMA | — | Стратегія інкрементального накопичення |
 | ema_alpha | float | no | 0.3 | ∈ (0.0, 1.0) | Коефіцієнт EMA (більше = більша вага нового кадру) |
 | input_queue_capacity | int | no | 3 | 1..10 | Ємність черги між capture та processing threads |
-| target_fps | float | no | 15.0 | ≥ 5.0 | Цільова частота виведення (для діагностики) |
+| target_fps | float | no | 15.0 | 0.0 (без стелі) або ≥ 5.0 | [TD_20260710_dead-target-fps] Стеля fps ОБРОБКИ: кадри понад target дропаються до пайплайну (`_processing_loop` пейсинг, hot-updatable; економія CPU на слабких машинах). 0 = без обмеження. Пейсинг захоплення камери — окремо (`source.fps_limit`) 
 | motion_gate | MotionGateConfig | no | MotionGateConfig() (all NONE) | — | Опціональний motion-gate для RollingAccumulator. Детальна структура — [SP_MOT_01_02](./motion_analysis.sp.md#SP_MOT_01_02) |
 | ema_adaptive_threshold | AdaptiveEmaThresholdConfig | no | AdaptiveEmaThresholdConfig() (enabled=false) | — | Per-pixel адаптивний поріг для EMA-стратегії. Детальна структура — [SP_TAC_01_04](./temporal_accumulation.sp.md#SP_TAC_01_04) |
 
@@ -970,3 +970,4 @@ State diagram (video stream mode):
 | 2026-06-01 | v2.2 — Documented ProcessingLoop per-frame stages in StartStream (SP_WUS_02_16): the stream applies [2]→[4]→[5] DeBlur→[6]→[7] with the same gating as batch RunPipeline. Closes the spec gap that had let the stream loop silently skip [5] DeBlur (code-spec drift, now fixed in `streaming.py`) |
 | 2026-06-07 | v2.3 — **Batch mode removed** (early proof-of-concept). The `RunPipeline` contract (SP_WUS_02_*) and `ComparisonReport`/`PrimaryMetric` data structures no longer have an implementation: `pipeline.py`, `metrics.py`, `accumulate_frames`, and `/api/pipeline/run|compare|status` were deleted. `StartStream` (SP_WUS_02_16) is the sole processing contract. `PipelineConfig`, `PipelineMode`, `PipelineStageFlags`, `StreamConfig`, `AccumulationConfig`, `SubpixelFusion` retained (stream uses them). Residual RunPipeline/comparison contract sections are historical — kept for traceability; see [C_WUS v2.1](./webcam_upscale.concept.md) |
 | 2026-06-21 | v2.4 — [PL_REFACTOR propagate] Marked dead batch-era error codes as removed: `INSUFFICIENT_USABLE_FRAMES` (RunPipeline 02_11 table) and `OUTPUT_DIR_ERROR` (CompareModes 02_12 table) — neither is raised anywhere in `src/` (batch contracts have no implementation since v2.3). `WRITE_FAILED`/`REGISTRATION_FAILED`/`SCENE_NOT_STATIC` had no live table rows (only historical changelog mentions) — left as-is. `REGISTRATION_FAILED` confirmed absent from src (no subpixel-fusion raise) |
+| 2026-07-10 | v2.5 — [TD_20260710_dead-target-fps] `StreamConfig.target_fps` тепер СПОЖИВАЄТЬСЯ: стеля fps обробки у `_processing_loop` (кадри понад target дропаються до пайплайну, лічаться у drop_count; hot-updatable). Раніше поле валідувалось, але не мало ефекту («для діагностики»). Валідатор: 0.0 = без стелі (нове), інакше ≥ 5.0. Дефолт 15.0 незмінний — конфіги за замовчуванням тепер реально обмежені 15 fps обробки (UI завжди шле явне значення). Тести: test_fps_cap_v4l2_cache.py |

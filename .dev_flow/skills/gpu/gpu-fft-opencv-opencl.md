@@ -15,6 +15,14 @@ complex multiply on GPU for Wiener deconvolution ([5]) and FFT filters ([7]).
 Spike `docs/gpu_fft.spike.md` (2026-06-10) verified what exists and what to use.
 Dev GPU: RTX 2080 Ti, opencv-python 4.11 pip wheel (CPU-only build, OpenCL via T-API).
 
+> **Freshness / applicability (2026-07-10):** all absolute timings below are
+> **RTX 2080 Ti-specific**. The current dev box is a laptop with **Intel HD
+> Graphics 520** (Skylake GT2, 3 CUs) on Mesa **rusticl** (`opencl-mesa`;
+> device exposed only with env `RUSTICL_ENABLE=iris`; cv2 5.0). Measured there:
+> resident dft ≈ **1.06× @640×480 / 1.19× @1080p** vs CPU → GPU FFT gives no
+> practical win on this iGPU; CPU backend is the right default. Correctness
+> holds: full pytest 303/305 incl. all 43 OpenCL/UMat tests.
+
 ## Key Facts
 
 ### OpenCV HAS GPU FFT — via T-API/OpenCL, not cv2.cuda

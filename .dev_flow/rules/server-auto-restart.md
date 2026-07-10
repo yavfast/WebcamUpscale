@@ -61,12 +61,14 @@ Smoke-check: `curl -s -m 2 http://127.0.0.1:8000/api/sources` повертає J
 
 ### Встановлення юніта (одноразово)
 
-Файл `~/.config/systemd/user/webcam-upscale.service` уже створено в цьому
-проекті (2026-05-24). Якщо потрапили на свіжий хост:
+Файл `~/.config/systemd/user/webcam-upscale.service` створено на поточному
+хості 2026-07-10 (перший раз — 2026-05-24 на попередній машині; шляхи
+оновлено: проєкт у `~/Projects/WebcamUpscale`, python — локальний `.venv`,
+додано `Environment=RUSTICL_ENABLE=iris` — без нього Mesa rusticl не
+експонує OpenCL-пристрій на Intel iGPU цієї машини). Якщо потрапили на
+свіжий хост:
 
 ```bash
-# Скопіювати unit-файл (шаблон у docs/systemd/webcam-upscale.service.template
-# або зі змісту цього правила нижче).
 mkdir -p ~/.config/systemd/user
 cat > ~/.config/systemd/user/webcam-upscale.service <<'EOF'
 [Unit]
@@ -75,8 +77,9 @@ After=network.target
 
 [Service]
 Type=simple
-WorkingDirectory=/home/yavfast/Projects/My_projects/WebcamUpscale
-ExecStart=/home/yavfast/.pyenv/versions/3.12.9/bin/uvicorn webcam_upscale.api:app --host 127.0.0.1 --port 8000
+WorkingDirectory=/home/yavfast/Projects/WebcamUpscale
+Environment=RUSTICL_ENABLE=iris
+ExecStart=/home/yavfast/Projects/WebcamUpscale/.venv/bin/uvicorn webcam_upscale.api:app --host 127.0.0.1 --port 8000
 KillSignal=SIGINT
 TimeoutStopSec=10
 KillMode=mixed

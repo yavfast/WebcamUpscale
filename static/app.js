@@ -464,7 +464,9 @@ function _startControlSync(cameraIdx) {
   if (!isCameraReady()) return;  // don't even start the timer
   const SYNC_MS = 500;
   _syncInterval = setInterval(async () => {
-    if (_syncPaused || !isCameraReady()) { _stopControlSync(); return; }
+    // isUiRunning gate: a stopped session must emit ZERO camera requests — without
+    // it the 500ms capabilities poll kept reviving the idle-stopped camera forever.
+    if (_syncPaused || !isCameraReady() || !isUiRunning()) { _stopControlSync(); return; }
     try {
       const caps = await fetchJson(`/api/camera/capabilities?camera_index=${cameraIdx}`);
       if (caps.controls) _updateSlidersFromControls(caps.controls);
@@ -1161,6 +1163,7 @@ async function stopProcessingStream() {
     setStatus('Stop error', e.message);
   }
   _processingStreamId = null;
+  _stopControlSync();  // stopped session emits zero camera requests (mirrors _onStreamGone)
   _setRunningUI(false);
 }
 
@@ -1194,8 +1197,24 @@ async function pollFps() {
         if (s.dark_frame_applied) status += ' + dark frame';
         noiseInfo.textContent = status;
       }
+    } else {
+      // Stream is gone — stopped externally (API/another client) or died server-side.
+      // Transition to the stopped state so an idle client emits ZERO further requests
+      // (fps poll, 500ms control-sync capabilities, histograms, MJPEG reconnects):
+      // previously the client kept polling forever after an external stop.
+      _onStreamGone();
     }
   } catch {}
+}
+
+function _onStreamGone() {
+  clearInterval(_fpsPollTimer);
+  _processingStreamId = null;
+  freezeLastFrame(imageOriginal, 'Camera idle — press Start');
+  freezeLastFrame(imageCorrected, 'No correction — press Start');
+  _stopControlSync();
+  _setRunningUI(false);  // flips uiRunning → histogram/control gates go quiet
+  setStatus('Stopped', 'stream ended externally');
 }
 
 let _streamUpdateDebounce = null;

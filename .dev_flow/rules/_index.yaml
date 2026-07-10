@@ -11,3 +11,5 @@ rules:
     summary: On per-frame hot paths, cache shape-only derived arrays (coordinate grids, radial/frequency masks, padded kernels) by shape instead of rebuilding each call; compute relative-only metrics on a bounded downscale (opt-in, default full-res); measure before optimizing
   - file: cross-thread-monotonic-flag.md
     summary: Cross-thread "dirty"/notify flags must be monotonic version counters (producer increments, consumer compares a seen-baseline), never a read-then-cleared bool — a bool has a lost-update window that silently drops a signal (CF-07b)
+  - file: numpy-broadcast-vs-cv2-primitives.md
+    summary: On per-frame hot paths use cv2 primitives (multiply/merge/addWeighted+copyTo/compare) instead of numpy channel-broadcast or per-pixel-alpha arithmetic — 5-7x faster bit-identically on CPU (measured 11.8 vs 1.9 ms @640x480); bit-exactness test gates the swap

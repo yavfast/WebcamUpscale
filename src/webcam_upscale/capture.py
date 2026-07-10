@@ -35,6 +35,39 @@ COMMON_CONTROL_RANGES = {
 }
 
 
+# [TD_20260710_v4l2ctl-fork-storm] TTL cache for v4l2-ctl enumeration. The UI's
+# running-state control-sync polls capabilities every 500 ms and every call used to
+# fork 3 `v4l2-ctl` subprocesses — ~15-20% of a core on a 2-core box, stolen from
+# the processing loop. Enumeration data changes only when a control is set (cache is
+# invalidated from the configure endpoint) or slowly via auto-tune (bounded staleness
+# = TTL). Unlocked dict: GIL-atomic get/set; a lost race costs one extra subprocess.
+_V4L2_CACHE: dict[tuple[str, str], tuple[float, object]] = {}
+_V4L2_CACHE_TTL = 1.0
+
+
+def invalidate_v4l2_cache(device_path: str | None = None) -> None:
+    """Drop cached v4l2 enumeration — call after writing a control (configure)."""
+    if device_path is None:
+        _V4L2_CACHE.clear()
+        return
+    # list() snapshots the keys atomically (C-level) — a Python-level comprehension
+    # over the live dict can race a concurrent first-key insert in _v4l2_cached.
+    for key in list(_V4L2_CACHE):
+        if key[1] == device_path:
+            _V4L2_CACHE.pop(key, None)
+
+
+def _v4l2_cached(kind: str, device_path: str, fetch):
+    key = (kind, device_path)
+    hit = _V4L2_CACHE.get(key)
+    now = time.monotonic()
+    if hit is not None and now - hit[0] < _V4L2_CACHE_TTL:
+        return hit[1]
+    value = fetch()
+    _V4L2_CACHE[key] = (now, value)
+    return value
+
+
 def _query_v4l2_controls_full(device_path: str) -> dict[str, dict]:
     """[C_CAM Phase 10] Parse `v4l2-ctl --list-ctrls-menus` into ALL typed controls.
 
@@ -42,7 +75,12 @@ def _query_v4l2_controls_full(device_path: str) -> dict[str, dict]:
     type ∈ {int, menu, bool}, active=False if the control is reported `flags=inactive`,
     and menu = {value: label} for menu controls. button/string/int64 controls are skipped
     (no slider/menu UI). This is the full enumeration the UI renders from.
+    Results are TTL-cached (see _V4L2_CACHE) — `current_value` staleness ≤ 1 s.
     """
+    return _v4l2_cached("ctrls_full", device_path, lambda: _query_v4l2_controls_full_uncached(device_path))
+
+
+def _query_v4l2_controls_full_uncached(device_path: str) -> dict[str, dict]:
     import subprocess
     try:
         out = subprocess.run(
@@ -120,7 +158,11 @@ def _query_v4l2_controls(device_path: str) -> dict[str, tuple[int, int, int, int
 
 
 def _query_v4l2_framesizes(device_path: str) -> list[tuple[int, int]]:
-    """Query real frame sizes via v4l2-ctl."""
+    """Query real frame sizes via v4l2-ctl. TTL-cached (hardware-static data)."""
+    return _v4l2_cached("framesizes", device_path, lambda: _query_v4l2_framesizes_uncached(device_path))
+
+
+def _query_v4l2_framesizes_uncached(device_path: str) -> list[tuple[int, int]]:
     import subprocess
     sizes: set[tuple[int, int]] = set()
     for fmt in ("MJPG", "YUYV"):

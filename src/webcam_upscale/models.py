@@ -1441,6 +1441,8 @@ class StreamConfig(ModelBase):
     accumulation_strategy: StreamAccumulationStrategy = StreamAccumulationStrategy.EMA
     ema_alpha: float = 0.3
     input_queue_capacity: int = 3
+    # [TD_20260710_dead-target-fps] Processing fps ceiling: frames above the target are
+    # dropped before the pipeline (CPU saver). 0.0 = uncapped; otherwise >= 5.0.
     target_fps: float = 15.0
     block_motion: BlockMotionConfig = Field(default_factory=BlockMotionConfig)
     # [SP_TAC_01_04] Per-pixel adaptive threshold for the EMA strategy (default off)
@@ -1458,8 +1460,8 @@ class StreamConfig(ModelBase):
             raise ValueError("ema_alpha must be in (0.0, 1.0)")
         if not 1 <= self.input_queue_capacity <= 10:
             raise ValueError("input_queue_capacity must be between 1 and 10")
-        if self.target_fps < 5.0:
-            raise ValueError("target_fps must be >= 5.0")
+        if self.target_fps != 0.0 and self.target_fps < 5.0:
+            raise ValueError("target_fps must be 0 (uncapped) or >= 5.0")
         return self
 
 

@@ -4,9 +4,9 @@
 |-------|-------|
 | **Task ID** | C_PO |
 | **Created** | 2026-05-21 |
-| **Last updated** | 2026-06-10 |
+| **Last updated** | 2026-07-10 |
 | **Status** | in-progress |
-| **Contributors** | claude-session |
+| **Contributors** | claude-session, claude-fable |
 
 ## Current Work Item
 
@@ -300,8 +300,99 @@
 - 2026-06-10: Перший інкремент Phase 6 реалізовано (6.0/6a/6b/6c-EMA/6f/6h + 6e gate-closed + 6i перший A/B). Ключові знахідки: (1) cv2.min/max(UMat, bare-скаляр) на 3-канальному зображенні заповнює лише перший канал Scalar — chroma зануляється; vocabulary дає clip01 з 4-кортежами + регресійний тест; (2) перші OpenCL-виклики на роздільності компілюють кернели ~620 мс — startup self-test гріє їх до першого live-кадру; (3) R-L gate-closure: Python-диспатч + дрібні кернели з'їдають виграш на capture-роздільності. Очікує review → user verify
 - 2026-06-10: Started Phase 6 (developer prioritization). Order: 6.0 → 6a → 6b → 6c/6d/6e/6f → 6g/6h → 6i
 
+### Subtask: R-L warm-start з попереднього кадру (§3.1.10, бенчмарк-гейт)
+
+- **Author:** claude-fable
+- **Status:** done
+- **Goal:** Виконати беклог-пункт C_PO §3.1.10 «R-L warm-start»: бенчмарк-гейт (≥2×, прецедент PL_PO 6e/DEC_05) → якщо пройдено: opt-in прапорець (конвенція DEC_06), стан у stream-петлі, reset on scene_change, тести, docs. Референс: відкритий пункт у блоці «PL_PO Phase 6» (claude-session), запуск розробником 2026-07-10.
+
+**Intent:** прискорити R-L деблюр на статичній сцені (CPU-шлях після gate-closure GPU-порту 6e); очікуваний результат — виміряний виграш ≥2× на стрім-сценарії, off-режим біт-у-біт. **Вердикт: intent partially met** — виміряно чесно, але гейт FAIL (1.01×), тож прискорення цим шляхом не існує; результат = закриття пункту + спростована передумова, зафіксовані в C_PO.
+
+**Progress:**
+- [x] Бенчмарк-гейт: прототип warm-start vs flat-start на синтетичному статичному потоці (640×480 luma) — **FAIL 1.01× < 2×**; розгортка α×PSF×шум (24 конфігурації): flat-start auto-stop = 2–3 ітерації скрізь (передумова «~10» хибна), warm економить ≤1 ітерацію, дрейф ланцюга max|Δ| 0.75
+- [x] Docs: C_PO §3.1.10 рядок → закрито гейтом + changelog 2026-07-10 (SP/PL правки не потрібні — код не пишеться, у плані пункт фазою не був)
+- [x] Impl/тести/review — N/A за гейтом (код не пишеться; прецедент 6e)
+- [x] Побічно: відновлено dev-середовище (`.venv`, python 3.14, cv2 5.0/scipy 1.18 — системний апгрейд ОС стер старі site-packages) — 260 pytest passed, 0 failed; знахідка: NVIDIA-драйвер/OpenCL відсутні (45 skipped GPU-тестів) → spotted-defect todo
+
+**Activity:**
+- 2026-07-10 (2-й прохід): Домір на реальному кадрі (test/data/frame_00) + відтворюваний харнес `tests/benchmark_rl_warmstart.py` (прецедент benchmark_mad_alternatives; import-safe, pytest його не збирає). Вердикт посилено: при шумі 0.003–0.01 flat-start = 5–16 ітерацій у середньому (піки до 29), warm-start регресує у 3 з 4 конфігурацій до 0.12–0.34× (кап 50 ітерацій, дрейф max|Δ| 0.92); єдиний випадок на межі — ~2× з дрейфом 0.70 (не робастно). C_PO рядок §3.1.10 + changelog доповнено. Clean-context review: **PASS-with-warnings** — W1/W2 (завищені діапазони) виправлено, N1 (походження 1.01×) уточнено в changelog; незалежний прогін рев'ювера відтворив закриття (ітерації/дрейф точно, таймінги run-залежні)
+- 2026-07-10: Гейт FAIL → пункт закрито в C_PO (рядок §3.1.10 + changelog). Бенчмарк: scratchpad bench_rl_warmstart.py + sweep_rl.py; 30-кадровий синтетичний статичний потік, warm-up виключено, steady-state зріз
+- 2026-07-10: Відновлено середовище: `python3 -m venv .venv && pip install -e '.[dev]'` (система оновилась до python 3.14, залежності проєкту зникли). Повний pytest 260 pass / 45 skip (усі скіпи — OpenCL/UMat unavailable: NVIDIA-драйвер відсутній у системі, `cv2.ocl.haveOpenCL()==False`)
+- 2026-07-10: Subtask створено (запуск `/dev-flow do` розробником). Контекст зібрано: DEC_05=B/DEC_06=B реалізовані, deblur call-site streaming.py:1140-1173, _richardson_lucy стартує з 0.5 (restoration.py:314)
+
+### Subtask: CPU-примітиви precorr+accum (spike precorr_accum_30ms → COMBO A+)
+
+- **Author:** claude-fable
+- **Status:** done (committed f44a0f9)
+- **Goal:** Досягти цілі розробника «pre-correction + accumulation ≤30 мс/кадр @640×480 на i5-6300U, без втрати кадрів» імплементацією COMBO A зі спайку + два відкладені біт-безпечні важелі (np.take LUT, consume_input).
+
+**Intent:** 30 fps обробки без дропів на новій машині. **Вердикт: intent met** — live fps 29.8 = camera fps (нуль дропів), стадії 47+29→16+11 мс.
+
+**Progress:**
+- [x] Імплементація: WB/tone apply → cv2.multiply/merge (біт-у-біт); EMA HARD → squared-compare гейт + scalar addWeighted+copyTo (gated біт-у-біт, blended ≤1e-7; SOFT/disabled/gray незмінні); _lut_map → np.take(mode=clip) із збереженою санітизацією (lut-perf-safety); `consume_input=` kwarg + float32 fast-path у update()
+- [x] Тести: tests/test_cv2_primitive_swaps.py (10) — property-еквівалентність примітивів, HARD-EMA vs numpy-референс, fuzz гейта, ownership/no-mutate; повна свита 318 passed / 2 skipped (з RUSTICL_ENABLE=iris)
+- [x] Live-верифікація: systemd restart → стрім EMA HARD: precorr 16-20 мс, accum 11 мс, fps 29.8 @ cam 29.8
+- [x] Docs: SP_PCR (consume_input контракт + changelog), SP_TAC v1.9, C_PO/PL_PO/spike changelog-и
+- [x] Clean-context review: PASS-with-warnings (аліасинг/ownership/HARD-семантика верифіковані незалежно; 3 зауваження застосовано) → commit approval: **розробник утримав** (зміни лишаються в дереві, як і R-L-пакет)
+
+**Activity:**
+- 2026-07-10: Review PASS → 3 findings застосовано (ownership-контракт update(), int32-нотатка, SP_TAC v2.0). Commit withheld розробником — обидва пакети (R-L гейт-закриття + cv2-примітиви) готові до коміту з дерева, повторний review не потрібен без нових змін
+- 2026-07-10: Імплементовано + тести + live-вимір за одну сесію після спайку. Знахідка (deferred → todo): без RUSTICL_ENABLE=iris resident-тести ПАДАЮТЬ замість скіпу — rusticl-платформа без пристрою обманює haveOpenCL()-guard
+
+### Subtask: Camera idle-stop watchdog + client stopped-state (fix, C_CAM)
+
+- **Author:** claude-fable
+- **Status:** done (committed f44a0f9)
+- **Goal:** Закрити TD_20260710_camera-idle-stop за запитом розробника: (1) сервер — CameraService самозупиняється без споживачів; (2) клієнт — після зовнішньої зупинки стріму UI переходить у stopped і не шле зайвих запитів.
+
+**Intent:** фонове CPU-навантаження від застосунку ≈ 0, коли ніхто не працює з камерою/стрімом; зайві клієнтські запити після зупинки процесу відсутні. **Live-верифіковано: met** (85%→1% CPU після idle-release; камера відроджується на вимогу за ~1.1 с).
+
+**Progress:**
+- [x] Root-cause: (а) будь-який дотик cam_pool.get стартує камеру назавжди (capture-петля + 3 cv2/V4L2-потоки ≈ ядро CPU); (б) pollFps при active:false нічого не робив → клієнт назавжди лишався в running-режимі (500ms control-sync capabilities, гістограми, MJPEG)
+- [x] Server: IDLE_STOP_SEC=10 watchdog у _capture_loop (споживачі: get_frame_bgr funnel + histograms; property/capabilities-проби свідомо не рахуються; auto-tune пригнічує); CameraPool.get вже вмів відроджувати
+- [x] Client: `_onStreamGone()` у pollFps else-гілці (freeze кадрів, стоп таймерів, uiRunning=false); app.js?v=11
+- [x] Тести test_camera_idle_stop.py (4, fake VideoCapture: fire/keep-alive/autotune-suppress/pool-restart); повна свита 322 passed / 2 skipped
+- [x] Live: capabilities-дотик → камера piднялась → 10 с idle → «camera 0 idle >10s — releasing», CPU 1.0%; /api/camera/frame → відродження 1.1 с
+- [x] Docs: SP_CAM v1.8 (header + changelog); todo закрито
+- [x] Clean-context review: PASS-with-warnings → усі W1–W3 виправлено: (W1) гейт isUiRunning у control-sync + _stopControlSync у stopProcessingStream + **read-only проби capabilities/auto-tune-state більше не стартують камеру** (auto_start=False — захист від stale-вкладок з кешованим старим JS, які циклили open/release ~100% CPU); (W2) CameraPool.get переносить requested resolution на відроджений сервіс (+тест, разом 5); (W3) stale.stop() перед створенням заміни (EBUSY-вікно). 323 pytest; live: idle CPU 0–0.5% ЗІ stale-вкладкою, що полить щосекунди
+- [x] Delta re-review: **PASS** (усі W1–W3 верифіковано незалежно, cycling зник з live-логу); нове W (unguarded get_property у fallback-гілці capabilities при svc=None → 500 для відключеної камери) + NIT (shape parity auto-tune/state) — обидва застосовано; фінально 323 pytest green, smoke OK
+- [ ] Commit approval
+
+**Activity:**
+- 2026-07-10: Delta-review PASS → 2 останні знахідки застосовано; сервер перезапущено, smoke-check OK. Готово до коміту
+- 2026-07-10: W1–W3 застосовано + серверне посилення проти stale-клієнтів; live-верифіковано (0–0.5% idle). Дельта-рев'ю відправлено тому ж рев'юверу
+- 2026-07-10: Реалізовано і live-верифіковано за запитом розробника (продовження діагностики «потоки 18605-09»)
+
+### Subtask: v4l2 TTL-кеш + споживання target_fps (fix ×2, C_CAM/C_WUS)
+
+- **Author:** claude-fable
+- **Status:** done (committed f44a0f9)
+- **Goal:** Закрити TD_20260710_v4l2ctl-fork-storm і TD_20260710_dead-target-fps одним інкрементом (запит розробника після діагностики «CPU 100% @ 18 fps»).
+
+**Intent:** (1) прибрати fork-шторм v4l2-ctl (~15-20% ядра під стрімом); (2) щоб `streamTargetFps` в UI реально обмежував fps обробки (економія CPU).
+
+**Progress:**
+- [x] TTL-кеш 1.0 с v4l2-енумерації (capture.py: controls_full/framesizes/шим controls; unlocked dict, GIL-atomic) + `invalidate_v4l2_cache(device)` при `CameraService.set_control` (шлях configure покритий)
+- [x] `_processing_loop` споживає `stream.target_fps` як стелю fps обробки: кадри понад target дропаються до пайплайну (drop_count++), hot-updatable; валідатор: 0 = без стелі, інакше ≥5; дефолт 15 незмінний (тепер реально діє)
+- [x] Тести test_fps_cap_v4l2_cache.py (6: cap/uncapped/validator + TTL hit/expiry/per-device/invalidate); повна свита 329 passed / 2 skipped
+- [x] Docs: SP_CAM v1.9, SP_WUS v2.5 (target_fps row + changelog); todos закриті
+- [x] Live verify: cap працює (fps ≈ 12.4 @ target 15); capabilities 36 мс cold → 2.9 мс cached; знахідка → todo TD_20260710_camera-decode-cost (камерний стек ≈ 1 повне ядро на цій машині — тепер домінуюча вартість стріму)
+- [x] Review: PASS-with-warnings → W1 (квантування пейсингу → credit-based schedule) і W2 (гонка ітерації dict при інвалідації → list()-знімок) застосовано; NIT-лічильники виправлено; 329 pytest green
+- [ ] Commit approval
+
+**Activity:**
+- 2026-07-10: Review PASS → W1/W2 застосовано, 329 green, сервер перезапущено. Готово до коміту
+- 2026-07-10: Обидва фікси реалізовано; діагностична передумова — стрім 13-18 fps при 100% CPU: обробка 57% + камера 45% + fork-шторм capabilities 2/с
+
 ## Coordination Notes
 
+- 2026-07-10 [claude-fable] — **Spike «precorr+accum ≤30 мс» CONCLUDED** ([docs/precorr_accum_30ms.spike.md](../../docs/precorr_accum_30ms.spike.md)): ціль досяжна БЕЗ зміни семантики стадій. Корінь повільності на i5-6300U — numpy channel-broadcast множення (60% вартості pre-correction: 19.3 з 33 мс in-process) + per-pixel-alpha бленди бінарного HARD-гейта в EMA (~9 мс). COMBO A (cv2-примітиви, вихід біт-у-біт): 50.1→24.4 мс; COMBO B (+uint8-LUT фолд WB + param-reuse N=4): 19.3 мс ≈ live ~29 ≤ 30 ✅. Config-only недосяжно. Спростовано: threads tuning, float16, RGB-EMA, повний uint8-LUT (tone=luma-gain, Δ=0.55). Нове правило `numpy-broadcast-vs-cv2-primitives` (should). Block-motion у live-конфігу вимкнений (припущення 29 мс «через детектор» — хибне). Live-множник ×1.5 тред-конкуренції на 2C/4T. Наступний крок: `/dev-flow do` інкремент COMBO A (біт-точний, без конфіг-змін), потім B (opt-in per DEC_06).
+- 2026-07-10 [claude-fable] — **systemd --user юніт відтворено на новій машині** (запит розробника; спосіб A з rule server-auto-restart): `~/.config/systemd/user/webcam-upscale.service` — WorkingDirectory `~/Projects/WebcamUpscale`, ExecStart через `.venv/bin/uvicorn`, `Environment=RUSTICL_ENABLE=iris`, KillSignal=SIGINT + cgroup-kill (проти orphan-камер). Ручний background-сервер зупинено через `/api/shutdown`, юніт `active`, smoke-check `/api/sources` OK, камера видима. Шаблон у rule оновлено під нові шляхи (був pyenv + стара тека). Керування: `systemctl --user restart|stop|status webcam-upscale`; автозапуск при логіні — `enable` (не вмикав).
+- 2026-07-10 [claude-fable] — **Live verify на новій машині: PASS.** Сервер `:8000` (uvicorn без --reload, `RUSTICL_ENABLE=iris`), камера Venus USB2.0 640×480 @ ~30 fps camera-paced. Стрім (pre-corr+motion+accum+R-L) працює; браузерний UI під'єднався і гаряче оновив конфіг (hot-update OK). Backend-мітки чесні: accumulation/upscale на **RESIDENT (rusticl!)** — GPU-зона живе на iGPU; pre_correction CPU ~50 мс; upscale RESIDENT 118 мс (на HD 520, ймовірно, повільніше за CPU — узгоджено з dft-профілем 1.06×). `/api/stream/frame` віддає валідний JPEG. **Живе спостереження:** коли R-L деблюр працював, EMA-таймінг ≈ **921 мс/кадр** — узгоджено з бенчмарк-знахідкою «шумний вхід жене ітерації до капу» (350–1100 мс) → ще один живий аргумент за deblur full-skip і, можливо, за нижчий дефолт `rl_max_iterations` у стрімі. Сервер залишено запущеним для ручної перевірки розробником.
+- 2026-07-10 [claude-fable] — **Нове dev-середовище охарактеризовано (розробник: «це інша система, не апгрейд»):** ноутбук Intel HD Graphics 520 (Skylake GT2, 3 CU), NVIDIA немає. OpenCL встановлено (`opencl-mesa` → rusticl; пристрій видно лише з **`RUSTICL_ENABLE=iris`** — потрібен і для pytest, і для uvicorn; системно не персистовано). Повний pytest із GPU: **303 passed / 2 skipped** (усі 43 OpenCL/UMat-тести пройшли — числова еквівалентність тримається на rusticl). R-L warm-start харнес перезапущено: вердикт відтворився (ітерації/дрейф точно, гейт FAIL стоїть). GPU-профіль: resident dft **1.06× @640×480 / 1.19× @1080p** vs CPU (на RTX 2080 Ti було 3.75×/35×) → **на цій машині RESIDENT/UMAT виграшу не дають, CPU — правильний бекенд**; size gate/негодація працюють. Всі абсолютні GPU-цифри в PL_PO Phase 6 і skill gpu/ — RTX-специфічні (freshness-нотатку додано в skill; todo TD_20260710 закрито). GPU-роботу (6g, rolling resident) на цьому залізі мірятиме нема сенсу — виграшів не буде.
+- 2026-07-10 [claude-fable] — **Commit withheld розробником** (рішення 2026-07-10 після review PASS): гейт-закриття warm-start + харнес + контекст лишаються НЕЗАКОМІЧЕНИМИ в робочому дереві (docs/pipeline_optimization.concept.md, tests/benchmark_rl_warmstart.py, .dev_flow/*). Наступний контриб'ютор: зміни готові до коміту як `[C_PO]`, повторний review не потрібен, якщо дерево не змінилось.
+- 2026-07-10 [claude-fable] — **Домір (2-й прохід) підтвердив і посилив закриття warm-start:** на реальному кадрі при шумі 0.003–0.01 flat-start = 5–16 ітерацій у середньому, піки до 29 (не «2–3 скрізь» — то був артефакт синтетики), і warm-start **регресує у 3 з 4 шумних конфігурацій до 0.12–0.34×** (кап 50 ітерацій, дрейф 0.92; четверта дає 1.4× — < гейта). Тобто закриваємо не лише за «немає виграшу», а й за «є ризик ×3–8 регресії». Відтворюваний харнес: `tests/benchmark_rl_warmstart.py` (review PASS-with-warnings; W1 guard-note + W2/W3-діапазони виправлено). Для deblur full-skip додатковий аргумент: у шумних режимах flat-start R-L = ~120–400 мс/кадр (відкинутий warm-шлях на капі 50 — до ~1.2 с), скіп прибирає все.
+- 2026-07-10 [claude-fable] — **R-L warm-start (§3.1.10) закрито бенчмарк-гейтом: 1.01× < 2×.** Для блоку «PL_PO Phase 6» (claude-session): у відкритому пункті «§3.1.10 нові кандидати» половина *R-L warm-start* більше не актуальна — передумова «~10 ітерацій від плаского старту» спростована виміром (auto-stop = 2–3 ітерації скрізь по сітці α×PSF×шум). *Deblur full-skip* лишається відкритим і тепер є єдиним CPU-важелем деблюру (R-L @2 ітерації ≈ 60 мс/кадр @640×480 — скіп прибирає все). Env-нотатки: проєкт тепер має власний `.venv` (системний python → 3.14 стер старі пакети; cv2 5.0/scipy 1.18, 260 pytest green); **NVIDIA-драйвер/OpenCL відсутні в системі** — RESIDENT/UMAT-шляхи тихо деградують у CPU, 45 GPU-тестів skipped (зафіксовано в todos).
 - 2026-06-03 [claude-session] — **MAD fix-cycle done (C_SND_DEC_01 resolved → variant B).** `noise_detection.py` step [c]: `local_mad` now float box mean-AD (`cv2.blur`×0.845) instead of uint8 median-of-abs-dev; `local_med` unchanged. **Live verify:** defects 44316→3078 (~14%→~1%), pre_correction 41→35ms, fps 16.7 (capture-bound at this config). Synthetic recall 1.0 on realistic hot/dead. +2 regression tests; 162 pytest. Docs propagated: C_SND concept §3.1.1/§3.1.1a/DEC_01, SP_SND_02_02 pseudocode, PL_SND backlog→done, C_PO hotspot row. **Pre-commit review (clean-context subagent): PASS** — bit-identical to_uint8 confirmed, .copy() removal safe (no in-place mutation; noise path copies input), box mean-AD sound (0.845, min_mad floor, per-channel determinism preserved). 2 cosmetic warnings applied (to_uint8 aliasing docstring; benchmark dead const). **Open:** user manual live verify → commit. Next speed lever for stream: throttle detection every N frames (static defects).
 - 2026-06-03 [claude-session] — Phase 5b automated live verify PASS (see Phase 5b Activity). **Finding (minor, deferred):** when `numerical_validation.enabled=true`, the `NumericalValidationReport` is computed in `run_pipeline` and set on `PipelineExecutionResult.validation`, but `_pipeline_result_payload` does **not** serialize it → the report never reaches the API/UI (`/api/results` shows `validation: <none>`). Defaults off; equivalence is covered by 18 pytest. Candidate for a propagate/follow-up (surface validation in the batch payload + stream stats). Does not block commit.
 - 2026-06-01 [claude-session] — Phase 5b pre-commit review (clean-context subagent): **PASS** (no blocking). Confirmed UMAT results genuinely used, honest backend/transfer reporting (no-op UMAT stage → CPU), cv2.error CPU fallback, UMAT⊥CPU_PARALLEL, Wiener post-readback `[...,0]` slice correct, `compute_ms=max(total−transfer,0)`, `optimization=None`/`OFF` bit-identical. **Applied 3 of 5 warnings:** (1) reordered validation double-run to run UMAT first → CPU reference skipped entirely for no-op stages; (2) reuse `passed` from `validate_numerical_equivalence` instead of recomputing; (3) SP_PO_05_02 note that UMat FFT paths use relaxed ≤1e-3. **Deferred (recorded):** MOTION/FFT_FILTER inert plan entries (in `_PLAN_STAGES` but not dispatch-routed — out of Phase 5b scope, report CPU honestly); RESIDENT→CPU clamp drops CPU_PARALLEL for restoration/upscale (edge-only, those stages aren't parallelized). 142 pytest pass after fixes.
@@ -332,6 +423,9 @@
 
 ## Shared Activity Log
 
+- 2026-07-10: **Committed f44a0f9** — обʼєднаний інкремент (рішення розробника: один коміт): R-L warm-start гейт-закриття + cv2-примітиви ≤30 мс (fps 11→29.8) + camera idle-stop watchdog (idle 85%→0.5%) + v4l2 TTL-кеш + target_fps consumption. 4× clean-context review PASS, 329 pytest, live-верифіковано на i5-6300U — claude-fable
+
+- 2026-07-10: **R-L warm-start закрито гейтом** (1.01× < 2×, передумову «~10 ітерацій» спростовано: auto-stop = 2–3 ітерації від плаского старту). C_PO §3.1.10 + changelog оновлено, коду немає. Side: відновлено `.venv` (python 3.14), 260 pytest green; NVIDIA/OpenCL зникли з системи → todo — claude-fable
 - 2026-06-10: **Committed 4d576a5** — PL_PO Phase 6d: resident pre-correction hybrid (DEC_04). Estimate/apply-спліт + аналітичні оп (виміряне відхилення від 256-LUT-літери) + квантована лума (review BLOCK→PASS, парність ≤1.2e-3 вкл. темні кадри) + size gate 0.6 MP (live-вимір: @640×480 CPU швидший; ≥720p RESIDENT 1.3×). 288 pytest (+24). User-approved — claude-session
 - 2026-06-10: **Committed e9bf33a** — PL_PO Phase 6 перший інкремент: 6.0 docs rework + 6a vocabulary (15 оп, Scalar-пастка clip01) + 6b ResidentChainExecutor + 6c EMA resident + 6e gate-closed (R-L 1.01×<2×) + 6f стадія [7] + 6h uint8-readback/JPEG-кеш + §3.1.10 нові кандидати (R-L warm-start, deblur full-skip) + [8]→backlog. Review BLOCK→fixed→PASS. Live: 27 fps, RESIDENT 31.7 мс vs UMAT 51 / CPU 38. 264 pytest. User-verified — claude-session
 - 2026-06-10: **Committed 08b64e9** — PL_PO Phase 8: `_fuse_max_of_min` O(N²)→O(N) two-register second-maximum form, bit-exact (`array_equal`) vs preserved reference; 213→77 мс @N=8 HR; review PASS (350-trial fuzz); 212 pytest (+15) — claude-session
@@ -344,5 +438,4 @@
 - 2026-06-03: **Committed ad4672f** — [C_CAM] Phase 10 (full V4L2 control enumeration + auto-exposure). Review PASS, 173 pytest, live FPS 8.3→17.7 — claude-session
 - 2026-06-03: **C_CAM Phase 10 implemented** (the TODO filed earlier) — full typed V4L2 control enumeration (`_query_v4l2_controls_full`/`_parse_v4l2_ctrls_menus`, 12 vs 7 controls), `CameraControlInfo` +control_type/menu_items/active, `CameraService.set_control` (v4l2-ctl --set-ctrl), api capabilities/configure by-name, typed UI (app.js?v=6). **Live: auto_exposure=Manual → camera_fps 8.3→17.7** (solves the FPS finding). 173 pytest (+6), review PASS. Docs: PL_CAM Phase 10 DONE + C_CAM §2.1. Uncommitted — awaiting commit — claude-session
 - 2026-06-03: **Committed c627542** — Phase 5b UMat + C_SND MAD fix + C_PCR pre-correction perf + UI FPS badge + C_CAM TODO (one combined commit; tree entangled Phase 5b with session work in shared files). 167 pytest, all reviewed. Open: DEC_03 (pipeline granularity) → Increment 2 — claude-session
-- 2026-06-03: Camera FPS investigation (ask) → root cause = auto-exposure (Aperture-Priority, ~240ms integration in dim light caps capture ~12fps, not 30; v4l2-confirmed). Filed **TODO in C_CAM** (concept §2.1 callout + PL_CAM Phase 10): dynamic enumeration of ALL V4L2 controls (typed int/menu/bool) + auto-exposure off switch + exposure-time control, replacing hardcoded 7-control CAMERA_CONTROL_MAP. Docs-only — claude-session
-> Older entries (2026-05-21 … 2026-06-03) archived to `../session_history/session_2026-06-01.md` and `../session_history/session_2026-06-10.md`.
+> Older entries (2026-05-21 … 2026-06-03) archived to `../session_history/session_2026-06-01.md`, `../session_history/session_2026-06-10.md`, and `../session_history/session_2026-07-10.md`.

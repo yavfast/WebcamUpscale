@@ -29,9 +29,18 @@ class CameraService:
     is not thread-safe.
     """
 
+    # [TD_20260710_camera-idle-stop] Release the camera when nobody consumes frames.
+    # Any touch of the pool (capabilities probe, one preview request) starts the
+    # capture loop, and cv2/V4L2 decode threads then burn ~a full core forever even
+    # with zero consumers. The watchdog stops the loop after IDLE_STOP_SEC without a
+    # consumer read; CameraPool.get() transparently starts a fresh service on the
+    # next demand, so consumers only ever see a cold-start delay, never an error.
+    IDLE_STOP_SEC = 10.0
+
     def __init__(self, camera_index: int) -> None:
         self.camera_index = camera_index
         self._cap: cv2.VideoCapture | None = None
+        self._last_consumer_read = 0.0
         self._lock = threading.Lock()
         self._frame_lock = threading.RLock()
         self._running = False
@@ -65,6 +74,7 @@ class CameraService:
             if self._running:
                 return
             self._running = True
+            self._last_consumer_read = time.monotonic()  # idle-stop grace from start
             self._thread = threading.Thread(target=self._capture_loop, daemon=True)
             self._thread.start()
 
@@ -229,6 +239,19 @@ class CameraService:
         try:
             while self._running:
                 self._process_cmd_queue(cap)
+                # [TD_20260710_camera-idle-stop] No consumer read for IDLE_STOP_SEC and
+                # no active auto-tune (a commanded background task) → release the camera.
+                # get_frame_bgr (the funnel for rgb/jpeg/grab/MJPEG/stream reads) stamps
+                # _last_consumer_read; property/capabilities probes deliberately don't.
+                if (time.monotonic() - self._last_consumer_read > self.IDLE_STOP_SEC
+                        and not (self._autotune_brightness or self._autotune_saturation
+                                 or self._autotune_exposure)):
+                    logger.info(
+                        "CameraService: camera %d idle >%.0fs — releasing (restarts on next consumer)",
+                        self.camera_index, self.IDLE_STOP_SEC,
+                    )
+                    self._running = False
+                    break
                 ok, frame = cap.read()
                 if not ok or frame is None:
                     time.sleep(0.01)
@@ -268,6 +291,7 @@ class CameraService:
     def get_frame_bgr(self) -> tuple[np.ndarray, int] | None:
         """Return (BGR frame, frame_number) or None if no frame yet."""
         with self._frame_lock:
+            self._last_consumer_read = time.monotonic()  # keeps the idle-stop watchdog fed
             if self._frame_bgr is None:
                 return None
             return self._frame_bgr.copy(), self._frame_num
@@ -332,12 +356,17 @@ class CameraService:
         on the streaming device). Returns False if v4l2-ctl is unavailable or errors.
         """
         import subprocess
+
+        from .capture import invalidate_v4l2_cache
         try:
             r = subprocess.run(
                 ["v4l2-ctl", "-d", f"/dev/video{self.camera_index}",
                  "--set-ctrl", f"{name}={int(value)}"],
                 capture_output=True, text=True, timeout=3,
             )
+            # A written control must be visible to the next capabilities read —
+            # drop the TTL-cached enumeration for this device.
+            invalidate_v4l2_cache(f"/dev/video{self.camera_index}")
             return r.returncode == 0
         except (FileNotFoundError, subprocess.TimeoutExpired, OSError):
             return False
@@ -400,6 +429,9 @@ class CameraService:
 
     @property
     def histograms(self) -> dict[str, Any]:
+        # A histogram consumer (UI panel while running) counts as camera activity
+        # for the idle-stop watchdog, same as a frame read.
+        self._last_consumer_read = time.monotonic()
         return dict(self._histograms)
 
     def mjpeg_generator(self, fps: float = 15) -> Generator[bytes, None, None]:
@@ -434,12 +466,24 @@ class CameraPool:
 
     def get(self, index: int, auto_start: bool = True) -> CameraService | None:
         with self._lock:
-            svc = self._services.get(index)
-            if svc is not None and svc.is_running:
-                return svc
+            stale = self._services.get(index)
+            if stale is not None and stale.is_running:
+                return stale
             if not auto_start:
                 return None
+            if stale is not None:
+                # [TD_20260710_camera-idle-stop review W3] The idle-stopped loop may
+                # still be inside cap.release() — join it before reopening the device,
+                # or the fresh VideoCapture can hit a transient V4L2 EBUSY. Join on an
+                # exited thread is instant.
+                stale.stop()
             svc = CameraService(index)
+            if stale is not None:
+                # [review W2] Carry the user-requested capture geometry across the
+                # watchdog restart — it lives only on the service instance and would
+                # otherwise silently revert to the camera default.
+                svc._requested_width = stale._requested_width
+                svc._requested_height = stale._requested_height
             self._services[index] = svc
             svc.start()
             timeout = time.monotonic() + 3.0

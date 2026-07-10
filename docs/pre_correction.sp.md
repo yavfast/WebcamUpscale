@@ -81,6 +81,7 @@ Input:
 | dark_frame | ndarray[H, W, C] or null | no | float32; той самий shape; пробрасується у DetectAndCorrectNoise [SP_SND_02_02] |
 | defect_mask | ndarray[H, W, C] or null | no | bool; той самий shape; пробрасується у DetectAndCorrectNoise |
 | flat_field | ndarray[H, W, C] or null | no | float32 > 0; той самий shape; пробрасується у DetectAndCorrectNoise |
+| consume_input | bool (keyword) | no (default false) | [C_PO_03_01_09] Передача власності: true ⇒ caller гарантує свіжий нормалізований float32 ∈ [0,1] без інших референсів — корекції мутують його in-place (мінус повнокадрова clip-копія). Не-float32 вхід завжди копіюється. false ⇒ вхід недоторканий (поточний контракт) |
 
 Output:
 | Field | Type | Description |
@@ -262,6 +263,7 @@ Processing logic (pseudocode):
 
 | Date | Change |
 |------|--------|
+| 2026-07-10 | [C_PO_03_01_09 / spike precorr_accum_30ms] (1) Keyword-параметр `consume_input` (default false = поточний контракт): opt-in передача власності входу — стрім-петля передає свій свіжий float32 і уникає повнокадрової clip-копії. (2) Perf, без зміни контракту: WB-гейни та tone-luma-gain застосовуються через cv2.multiply/merge (біт-у-біт ≡ numpy channel-broadcast, тест-гейт `test_cv2_primitive_swaps.py`; правило `numpy-broadcast-vs-cv2-primitives`); `_lut_map` збирає через `np.take(mode="clip")` (індекс-ідентично, санітизація NaN/inf збережена ДО astype за `lut-perf-safety`). Виміряно live @640×480 i5-6300U: стадія 47→16 мс |
 | 2026-06-10 | [C_PO_DEC_06] Added `param_smoothing` (default 0.0 = off, bit-exact) + keyword-параметри `pre_correct_image(detection_state=, param_state=)`: detection_state прокидається в `detect_and_correct_noise` (стрім-кеш детекції, SP_SND), param_state — EMA-стан параметрів, очищується стрімом на scene_change. Тести: test_param_reuse.py (off ≡ біт-у-біт; blend між кадрами; relock після clear) |
 | 2026-05-22 | v1.0 — Extracted from [SP_WUS](./webcam_upscale.sp.md) as standalone stage specification |
 | 2026-06-03 | Perf optimization (no contract change to output): added `param_sample_step` (default 8) — correction PARAMETERS estimated on a strided subsample; WB per-channel mean computed once and reused for gamma brightness (analytic luma) instead of a separate cvtColor. Also: overcorrection warning made diagnostic-only/conditional, removed redundant final astype, all-off → passthrough. PreCorrectImage pseudocode updated. Measured ~1.8× (WB+gamma) / ~2.6× (with auto-levels) @640×480; output stays float32∈[0,1], within tol of full-res |
