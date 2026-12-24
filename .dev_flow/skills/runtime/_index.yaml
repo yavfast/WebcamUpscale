@@ -1,5 +1,5 @@
 domain: runtime
-description: Camera (V4L2) device ownership and uvicorn dev-server lifecycle in this project
+description: Camera (V4L2) device ownership, dev-server lifecycle and the thread model of the server
 updated: 2026-12-24
 
 skills:
@@ -10,3 +10,11 @@ skills:
     updated: 2026-05-24
     written_against: "uvicorn --reload dev workflow started by hand (2026-05-24)"
     state: stale
+  - file: thread-model.md
+    skill: ThreadModel
+    topics: [thread, threads, lock, event-loop, executor, asyncio, anyio, queue, race, join, shared-state, mjpeg, capture-loop, processing-loop]
+    source: implementation
+    updated: 2026-12-24
+    written_against: "master at 46aed1b (2026-12-24); read from the code, one interleaving reproduced at run time"
+    state: current
+    promotion: candidate

@@ -1,0 +1,13 @@
+domain: pipeline
+description: How pipeline stage code is written so it runs on every backend route
+updated: 2026-12-24
+
+skills:
+  - file: stage-authoring.md
+    skill: StageAuthoring
+    topics: [stage, StageOps, ops, backend, umat, resident, plan, estimate, apply, scalar, clip01, ownership, consume_input, opt-in, bit-exact, tolerance, probe, capability, validator]
+    source: implementation
+    updated: 2026-12-24
+    written_against: "master at 46aed1b (2026-12-24); cv2 5.0.0, numpy 2.5.1"
+    state: current
+    promotion: candidate

@@ -1,0 +1,59 @@
+# Intervention ledger — one entry per harvest that created a durable artifact.
+# An entry with empty `verdicts` is dormant: it supports no claim of benefit.
+# Reconciled by `/dev-flow audit rules` / `skills`.
+entries:
+  - id: LED_20261224_01
+    lesson: "A blocking call on the event loop freezes every client; found twice by code audits (CF-01, CF-26)"
+    artifact: .dev_flow/rules/concurrency.md#BlockingCallsOffTheEventLoop
+    owner_kind: rule
+    problem_class: event-loop-blocking
+    trigger: "the next task that adds or changes an async handler in api.py"
+    state: present
+    opened: 2026-12-24
+    ref: .dev_flow/tasks/task_20261224_140702_audit-code.md
+    verdicts: []
+    observations: []
+  - id: LED_20261224_02
+    lesson: "A generator that retries on a missing stream never ends and holds a pool thread (CF-25)"
+    artifact: .dev_flow/rules/concurrency.md#WaitsEndWithTheirResource
+    owner_kind: rule
+    problem_class: unbounded-wait
+    trigger: "the next task that adds or changes a generator, a poll loop or a timer"
+    state: present
+    opened: 2026-12-24
+    ref: .dev_flow/tasks/task_20261224_140702_audit-code.md
+    verdicts: []
+    observations: []
+  - id: LED_20261224_03
+    lesson: "Config fields kept validating after their reader was removed (CF-28, CF-32)"
+    artifact: .dev_flow/rules/config.md#ConfigFieldHasALiveReader
+    owner_kind: rule
+    problem_class: config-without-reader
+    trigger: "the next task that adds a config field or removes a code path that reads one"
+    state: present
+    opened: 2026-12-24
+    ref: .dev_flow/tasks/task_20261224_140702_audit-code.md
+    verdicts: []
+    observations: []
+  - id: LED_20261224_04
+    lesson: "The thread contexts and the guard of each shared item took a whole audit lens to derive"
+    artifact: .dev_flow/skills/runtime/thread-model.md
+    owner_kind: skill
+    problem_class: cross-thread-state
+    trigger: "the next task that changes a thread, a lock, a handler or a shared field"
+    state: present
+    opened: 2026-12-24
+    ref: .dev_flow/tasks/task_20261224_140702_audit-code.md
+    verdicts: []
+    observations: []
+  - id: LED_20261224_05
+    lesson: "The forms existing stages converged on, so a new stage runs on every backend route"
+    artifact: .dev_flow/skills/pipeline/stage-authoring.md
+    owner_kind: skill
+    problem_class: stage-backend-portability
+    trigger: "the next task that adds a stage, a backend route or a faster variant of stage math"
+    state: present
+    opened: 2026-12-24
+    ref: .dev_flow/tasks/task_20261224_140702_audit-code.md
+    verdicts: []
+    observations: []

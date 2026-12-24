@@ -1,6 +1,6 @@
 # Derived router — regenerated from the rule files by `/dev-flow audit` on 2026-12-24. The rule files are the source of truth.
-# Legacy layout: one category file per rule, heading `# Rule: <title>` + `**Severity:**` line; rule id = the file stem.
-# No category has `applies_to` yet, so every rule is always-on.
+# The first seven categories keep the legacy layout: one category file per rule, heading `# Rule: <title>` + `**Severity:**` line; rule id = the file stem; no `applies_to`, so they are always-on.
+# `concurrency` and `config` (2026-12-24) use the unit form and load by their path selector.
 categories:
   - category: server-singleton
     file: server-singleton.md
@@ -51,3 +51,22 @@ categories:
       - name: numpy-broadcast-vs-cv2-primitives
         severity: should
         summary: "On per-frame hot paths use cv2 primitives (multiply/merge/addWeighted+copyTo/compare) instead of numpy channel-broadcast or per-pixel-alpha arithmetic — 5-7x faster bit-identically on CPU (measured 11.8 vs 1.9 ms @640x480); bit-exactness test gates the swap"
+  - category: concurrency
+    file: concurrency.md
+    summary: "Handlers, threads and waits in the API, stream and camera modules"
+    applies_to: { paths: ["src/webcam_upscale/api.py", "src/webcam_upscale/streaming.py", "src/webcam_upscale/camera_service.py", "static/app.js"] }
+    rules:
+      - name: BlockingCallsOffTheEventLoop
+        severity: should
+        summary: "Run every blocking call of an async handler in the executor, and hold no lock across a join or a wait"
+      - name: WaitsEndWithTheirResource
+        severity: should
+        summary: "Give every wait a deadline, and end a generator or a poller when the resource it serves is gone"
+  - category: config
+    file: config.md
+    summary: "What the pipeline config accepts and what the live stream path does with it"
+    applies_to: { paths: ["src/webcam_upscale/models.py", "src/webcam_upscale/streaming.py", "src/webcam_upscale/api.py", "static/app.js", "static/index.html"] }
+    rules:
+      - name: ConfigFieldHasALiveReader
+        severity: should
+        summary: "Accept a config field only while the live stream path reads it; remove or reject a field whose reader is gone"

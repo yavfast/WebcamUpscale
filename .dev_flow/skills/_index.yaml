@@ -2,8 +2,11 @@ updated: 2026-12-24
 
 domains:
   - path: runtime/
-    description: Camera (V4L2) ownership, uvicorn dev-server lifecycle, graceful shutdown, recovery from wedged states
-    topics: [camera, V4L2, uvicorn, reload, shutdown, kill, fuser, uvcvideo, dev-server, lifecycle]
+    description: Camera (V4L2) ownership, dev-server lifecycle and shutdown, and the thread model of the server
+    topics: [camera, V4L2, uvicorn, reload, shutdown, kill, fuser, uvcvideo, dev-server, lifecycle, thread, lock, event-loop, executor, queue, race]
   - path: gpu/
     description: GPU acceleration facts — OpenCV OpenCL T-API (UMat) FFT capabilities/limits, GPU-FFT library landscape, cross-API interop constraints
     topics: [fft, dft, opencl, umat, t-api, cuda, pyvkfft, vkfft, mulSpectrums, getOptimalDFTSize, resident, interop]
+  - path: pipeline/
+    description: How pipeline stage code is written so it runs on every backend route
+    topics: [stage, StageOps, ops, backend, umat, resident, plan, scalar, clip01, ownership, opt-in, tolerance, probe, validator]

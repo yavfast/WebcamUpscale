@@ -29,6 +29,7 @@ The parent file [`../active_context.md`](../active_context.md) is a thin dashboa
 
 ## Recently Completed
 
+- [task_20261224_140702_audit-code](task_20261224_140702_audit-code.md) — done 2026-12-24 — code audit of the whole codebase: refactoring plan of 38 findings, architecture map, harvested rules and skills; the plan waits for the developer's approval
 - [task_20261224_132850_audit-all](task_20261224_132850_audit-all.md) — done 2026-12-24 — audit of `.dev_flow/`, `docs/` and tests applied; eleven proposals wait for the developer
 - [task_PL_REFACTOR](task_PL_REFACTOR.md) — done 2026-06-21 — five passes over the code-audit plan landed (CF-01, CF-02 WEIGHTED, CF-03, CF-04, CF-07, CF-10); the plan keeps nine open top items
 - [task_C_MOT_stream_gate](task_C_MOT_stream_gate.md) — done 2026-05-24 — block frame-diff motion gate shipped; one Subtask block still `in-progress`

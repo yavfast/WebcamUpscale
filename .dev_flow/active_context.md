@@ -14,6 +14,7 @@ A thin index over the task files in [`tasks/`](tasks/) — active and recently c
 
 | Task | Phase | Completed | Contributors | Result |
 |------|-------|-----------|--------------|--------|
+| [task_20261224_140702_audit-code](tasks/task_20261224_140702_audit-code.md) — dev-flow code audit (whole codebase) | audit | 2026-12-24 | claude-audit-1224 | Ten lenses over the whole codebase: 210 findings consolidated into a refactoring plan of 38 (20 top, 17 backlog, one security recommendation with a pending check); architecture map rewritten; three `should` rules and two candidate skills harvested. The plan waits for the developer at the Plan→Code gate |
 | [task_20261224_132850_audit-all](tasks/task_20261224_132850_audit-all.md) — dev-flow audit (scope all) | audit | 2026-12-24 | claude-audit-1224 | Workspace, docs index and tests reconciled: one task header and one plan status corrected, 16 closed task files archived, rules index regenerated, 10 trivial tests pruned. Eleven proposals wait for the developer. |
 | [task_PL_REFACTOR](tasks/task_PL_REFACTOR.md) — Code Audit Refactoring | implement | 2026-06-21 (header reconciled 2026-12-24) | claude-audit | Five passes over the code-audit plan landed: CF-01, CF-02 (WEIGHTED half), CF-03, CF-04, CF-07, CF-10. Nine top items and eight backlog items of the plan stay open. |
 | [task_C_MOT_stream_gate](tasks/task_C_MOT_stream_gate.md) — Streaming block-motion gate | implement | 2026-05-24 | claude-session and four more | Block frame-diff motion gate for the rolling accumulator shipped (v1.5). Header `done`, one Subtask block still `in-progress`; review follow-ups W1, W3, W6 are in the todo register. |
@@ -21,10 +22,11 @@ A thin index over the task files in [`tasks/`](tasks/) — active and recently c
 
 ## Deferred (todos)
 
-_1 candidate · 2 queued · 0 contested — see [todos/](todos/_index.md)_
+_3 candidate · 2 queued · 0 contested — see [todos/](todos/_index.md)_
 
 - ⚠ `TD_20261224_133423_closed-task-leftovers` bound to **closed** tasks (`task_C_MOT_stream_gate`, archived `task_20260607_batch-removal`) — won't appear in Active
-- Audit plan [refactoring_20260621_092343](audit/refactoring_20260621_092343.plan.md) — 6 of 15 top-N items done, created 2026-06-21
+- Audit plan [refactoring_20260621_092343](audit/refactoring_20260621_092343.plan.md) — 6 of 15 top-N items done, created 2026-06-21; its open items are carried by the plan below
+- Audit plan [whole_20261224_143115](audit/whole_20261224_143115.plan.md) — 0 of 20 top-N items done, 17 backlog, 1 security recommendation with a pending check (CF-34), created 2026-12-24
 
 ## Notes
 

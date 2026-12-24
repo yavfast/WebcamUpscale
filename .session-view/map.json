@@ -1,0 +1,587 @@
+{
+  "version": 1,
+  "objects": [
+    {
+      "id": "root",
+      "name": "Repository root",
+      "kind": "other",
+      "about": "Project instructions, README, package manifest and git settings",
+      "bind": [
+        "CLAUDE.md",
+        "README.md",
+        "pyproject.toml",
+        ".gitignore"
+      ]
+    },
+    {
+      "id": "backend",
+      "name": "Backend package",
+      "kind": "component",
+      "about": "Python package webcam_upscale: the live-stream super-resolution pipeline and its HTTP server",
+      "bind": [
+        "src/webcam_upscale/__init__.py"
+      ]
+    },
+    {
+      "id": "backend.api",
+      "name": "HTTP API",
+      "kind": "module",
+      "about": "FastAPI application: stream, camera, noise-calibration and UI-state endpoints, graceful shutdown",
+      "bind": [
+        "src/webcam_upscale/api.py"
+      ]
+    },
+    {
+      "id": "backend.streaming",
+      "name": "Stream manager",
+      "kind": "module",
+      "about": "Capture and processing threads, the per-frame stage chain, rolling accumulation, double-buffered output",
+      "bind": [
+        "src/webcam_upscale/streaming.py"
+      ]
+    },
+    {
+      "id": "backend.camera",
+      "name": "Camera subsystem",
+      "kind": "module",
+      "about": "Single owner of each camera device, frame capture from all source types, adaptive V4L2 configuration",
+      "bind": [
+        "src/webcam_upscale/camera_service.py",
+        "src/webcam_upscale/capture.py"
+      ]
+    },
+    {
+      "id": "backend.models",
+      "name": "Models and config",
+      "kind": "module",
+      "about": "Pydantic models with the spec invariants as validators, config serialization, the single error type",
+      "bind": [
+        "src/webcam_upscale/models.py",
+        "src/webcam_upscale/config.py",
+        "src/webcam_upscale/exceptions.py"
+      ]
+    },
+    {
+      "id": "backend.core",
+      "name": "Shared helpers",
+      "kind": "module",
+      "about": "Image conversion helpers and the scene-state record shared by the stages",
+      "bind": [
+        "src/webcam_upscale/utils.py",
+        "src/webcam_upscale/scene_state.py"
+      ]
+    },
+    {
+      "id": "backend.precorrection",
+      "name": "Pre-correction stage",
+      "kind": "module",
+      "about": "Gamma, white balance, auto-levels, exposure compensation and the tone curve",
+      "bind": [
+        "src/webcam_upscale/pre_correction.py"
+      ]
+    },
+    {
+      "id": "backend.noise",
+      "name": "Sensor noise compensation",
+      "kind": "module",
+      "about": "Hot/dead pixel, dark-frame, flat-field and banding correction; calibration and per-camera profiles",
+      "bind": [
+        "src/webcam_upscale/noise_detection.py",
+        "src/webcam_upscale/noise_profiles.py"
+      ]
+    },
+    {
+      "id": "backend.motion",
+      "name": "Motion analysis stage",
+      "kind": "module",
+      "about": "Classifies a frame as static, shifted or locally moving",
+      "bind": [
+        "src/webcam_upscale/motion.py"
+      ]
+    },
+    {
+      "id": "backend.accumulation",
+      "name": "Frame fusion helpers",
+      "kind": "module",
+      "about": "Subpixel fusion strategies on the high-resolution grid used by rolling accumulation",
+      "bind": [
+        "src/webcam_upscale/accumulation.py"
+      ]
+    },
+    {
+      "id": "backend.deblur",
+      "name": "Deblur stage",
+      "kind": "module",
+      "about": "Wiener, Richardson-Lucy and blind deconvolution with PSF estimation and the focus guard",
+      "bind": [
+        "src/webcam_upscale/restoration.py"
+      ]
+    },
+    {
+      "id": "backend.upscale",
+      "name": "Upscale stage",
+      "kind": "module",
+      "about": "Bicubic, shader (FSR, FSRCNNX, VSR) and neural-stub upscaling with the GPU shader runtimes",
+      "bind": [
+        "src/webcam_upscale/upscale.py",
+        "src/webcam_upscale/shader_runtime.py"
+      ]
+    },
+    {
+      "id": "backend.fft",
+      "name": "FFT filter stage",
+      "kind": "module",
+      "about": "Post-upscale frequency filters: high-boost, homomorphic, bandpass",
+      "bind": [
+        "src/webcam_upscale/fft_filter.py"
+      ]
+    },
+    {
+      "id": "backend.ai",
+      "name": "AI correction stage",
+      "kind": "module",
+      "about": "Neural post-processing stubs: enhance, denoise, face restore, artifact removal",
+      "bind": [
+        "src/webcam_upscale/ai_correction.py"
+      ]
+    },
+    {
+      "id": "backend.accel",
+      "name": "Acceleration layer",
+      "kind": "module",
+      "about": "Backend selection, the GPU-resident executor, OpenCL UMat operations and the thread pool",
+      "bind": [
+        "src/webcam_upscale/acceleration.py",
+        "src/webcam_upscale/resident.py",
+        "src/webcam_upscale/umat_ops.py",
+        "src/webcam_upscale/parallel.py"
+      ]
+    },
+    {
+      "id": "ui",
+      "name": "Browser UI",
+      "kind": "component",
+      "about": "Single-page control panel: a thin client that mirrors the server's UI state and shows the stream",
+      "bind": [
+        "static/**"
+      ]
+    },
+    {
+      "id": "tests",
+      "name": "Test suite",
+      "kind": "other",
+      "about": "pytest tests, benchmarks, synthetic-frame fixtures and sample frames",
+      "bind": [
+        "tests/**",
+        "test/**"
+      ]
+    },
+    {
+      "id": "docs",
+      "name": "Design documents",
+      "kind": "document",
+      "about": "Index, architecture map and service files of the concept, spec and plan set",
+      "bind": [
+        "docs/_*.md",
+        "docs/ext_adoption/**",
+        "docs/systemd/**"
+      ]
+    },
+    {
+      "id": "docs.pipeline",
+      "name": "Pipeline documents",
+      "kind": "document",
+      "about": "Concept, spec and plan of the overall pipeline and of pipeline optimization",
+      "bind": [
+        "docs/webcam_upscale.*",
+        "docs/pipeline_optimization.*"
+      ]
+    },
+    {
+      "id": "docs.camera",
+      "name": "Camera configurator documents",
+      "kind": "document",
+      "about": "Concept, spec and plan of stage 1, adaptive camera configuration",
+      "bind": [
+        "docs/camera_configurator.*"
+      ]
+    },
+    {
+      "id": "docs.precorrection",
+      "name": "Pre-correction documents",
+      "kind": "document",
+      "about": "Concept, spec and plan of stage 2",
+      "bind": [
+        "docs/pre_correction.*"
+      ]
+    },
+    {
+      "id": "docs.noise",
+      "name": "Sensor noise documents",
+      "kind": "document",
+      "about": "Concept, spec and plan of sensor noise detection and calibration",
+      "bind": [
+        "docs/sensor_noise_detection.*"
+      ]
+    },
+    {
+      "id": "docs.motion",
+      "name": "Motion analysis documents",
+      "kind": "document",
+      "about": "Concept, spec and plan of stage 3",
+      "bind": [
+        "docs/motion_analysis.*"
+      ]
+    },
+    {
+      "id": "docs.accumulation",
+      "name": "Temporal accumulation documents",
+      "kind": "document",
+      "about": "Concept, spec and plan of stage 4, rolling accumulation",
+      "bind": [
+        "docs/temporal_accumulation.*"
+      ]
+    },
+    {
+      "id": "docs.deblur",
+      "name": "Deblur documents",
+      "kind": "document",
+      "about": "Concept, spec and plan of stage 5",
+      "bind": [
+        "docs/deblur.*"
+      ]
+    },
+    {
+      "id": "docs.upscale",
+      "name": "Spatial upscale documents",
+      "kind": "document",
+      "about": "Concept, spec and plan of stage 6",
+      "bind": [
+        "docs/spatial_upscale.*"
+      ]
+    },
+    {
+      "id": "docs.fft",
+      "name": "FFT filter documents",
+      "kind": "document",
+      "about": "Concept, spec and plan of stage 7",
+      "bind": [
+        "docs/fft_filter.*"
+      ]
+    },
+    {
+      "id": "docs.ai",
+      "name": "AI correction documents",
+      "kind": "document",
+      "about": "Concept, spec and plan of stage 8",
+      "bind": [
+        "docs/ai_correction.*"
+      ]
+    },
+    {
+      "id": "docs.spikes",
+      "name": "Research spikes",
+      "kind": "document",
+      "about": "Time-boxed investigations: GPU FFT and the 30 ms pre-correction and accumulation budget",
+      "bind": [
+        "docs/*.spike.md"
+      ]
+    },
+    {
+      "id": "devflow",
+      "name": "Dev-flow workspace",
+      "kind": "other",
+      "about": "Task files, project rules and skills, todos, audit plans and session history of the development process",
+      "bind": [
+        ".dev_flow/**"
+      ]
+    },
+    {
+      "id": "references",
+      "name": "Papers and reports",
+      "kind": "document",
+      "about": "Reference papers and earlier implementation, review and verification reports",
+      "bind": [
+        "ext_docs/**",
+        "reports/**"
+      ]
+    },
+    {
+      "id": "sessionmap",
+      "name": "Project map",
+      "kind": "other",
+      "about": "This map of the project for the session page",
+      "bind": [
+        ".session-view/**"
+      ]
+    },
+    {
+      "id": "camera-device",
+      "name": "Camera device",
+      "kind": "system",
+      "about": "A V4L2 webcam or an IP-camera stream the pipeline reads frames from"
+    }
+  ],
+  "links": [
+    {
+      "from": "backend.api",
+      "to": "backend",
+      "kind": "partOf"
+    },
+    {
+      "from": "backend.streaming",
+      "to": "backend",
+      "kind": "partOf"
+    },
+    {
+      "from": "backend.camera",
+      "to": "backend",
+      "kind": "partOf"
+    },
+    {
+      "from": "backend.models",
+      "to": "backend",
+      "kind": "partOf"
+    },
+    {
+      "from": "backend.core",
+      "to": "backend",
+      "kind": "partOf"
+    },
+    {
+      "from": "backend.precorrection",
+      "to": "backend",
+      "kind": "partOf"
+    },
+    {
+      "from": "backend.noise",
+      "to": "backend",
+      "kind": "partOf"
+    },
+    {
+      "from": "backend.motion",
+      "to": "backend",
+      "kind": "partOf"
+    },
+    {
+      "from": "backend.accumulation",
+      "to": "backend",
+      "kind": "partOf"
+    },
+    {
+      "from": "backend.deblur",
+      "to": "backend",
+      "kind": "partOf"
+    },
+    {
+      "from": "backend.upscale",
+      "to": "backend",
+      "kind": "partOf"
+    },
+    {
+      "from": "backend.fft",
+      "to": "backend",
+      "kind": "partOf"
+    },
+    {
+      "from": "backend.ai",
+      "to": "backend",
+      "kind": "partOf"
+    },
+    {
+      "from": "backend.accel",
+      "to": "backend",
+      "kind": "partOf"
+    },
+    {
+      "from": "docs.pipeline",
+      "to": "docs",
+      "kind": "partOf"
+    },
+    {
+      "from": "docs.camera",
+      "to": "docs",
+      "kind": "partOf"
+    },
+    {
+      "from": "docs.precorrection",
+      "to": "docs",
+      "kind": "partOf"
+    },
+    {
+      "from": "docs.noise",
+      "to": "docs",
+      "kind": "partOf"
+    },
+    {
+      "from": "docs.motion",
+      "to": "docs",
+      "kind": "partOf"
+    },
+    {
+      "from": "docs.accumulation",
+      "to": "docs",
+      "kind": "partOf"
+    },
+    {
+      "from": "docs.deblur",
+      "to": "docs",
+      "kind": "partOf"
+    },
+    {
+      "from": "docs.upscale",
+      "to": "docs",
+      "kind": "partOf"
+    },
+    {
+      "from": "docs.fft",
+      "to": "docs",
+      "kind": "partOf"
+    },
+    {
+      "from": "docs.ai",
+      "to": "docs",
+      "kind": "partOf"
+    },
+    {
+      "from": "docs.spikes",
+      "to": "docs",
+      "kind": "partOf"
+    },
+    {
+      "from": "ui",
+      "to": "backend.api",
+      "kind": "uses"
+    },
+    {
+      "from": "backend.api",
+      "to": "backend.streaming",
+      "kind": "uses"
+    },
+    {
+      "from": "backend.api",
+      "to": "backend.camera",
+      "kind": "uses"
+    },
+    {
+      "from": "backend.api",
+      "to": "backend.noise",
+      "kind": "uses"
+    },
+    {
+      "from": "backend.streaming",
+      "to": "backend.camera",
+      "kind": "uses"
+    },
+    {
+      "from": "backend.streaming",
+      "to": "backend.accel",
+      "kind": "uses"
+    },
+    {
+      "from": "backend.streaming",
+      "to": "backend.precorrection",
+      "kind": "uses"
+    },
+    {
+      "from": "backend.streaming",
+      "to": "backend.motion",
+      "kind": "uses"
+    },
+    {
+      "from": "backend.streaming",
+      "to": "backend.accumulation",
+      "kind": "uses"
+    },
+    {
+      "from": "backend.streaming",
+      "to": "backend.deblur",
+      "kind": "uses"
+    },
+    {
+      "from": "backend.streaming",
+      "to": "backend.upscale",
+      "kind": "uses"
+    },
+    {
+      "from": "backend.streaming",
+      "to": "backend.fft",
+      "kind": "uses"
+    },
+    {
+      "from": "backend.streaming",
+      "to": "backend.ai",
+      "kind": "uses"
+    },
+    {
+      "from": "backend.precorrection",
+      "to": "backend.noise",
+      "kind": "uses"
+    },
+    {
+      "from": "backend.camera",
+      "to": "camera-device",
+      "kind": "uses"
+    },
+    {
+      "from": "tests",
+      "to": "backend",
+      "kind": "uses"
+    },
+    {
+      "from": "backend.streaming",
+      "to": "docs.pipeline",
+      "kind": "refines"
+    },
+    {
+      "from": "backend.accel",
+      "to": "docs.pipeline",
+      "kind": "refines"
+    },
+    {
+      "from": "backend.camera",
+      "to": "docs.camera",
+      "kind": "refines"
+    },
+    {
+      "from": "backend.precorrection",
+      "to": "docs.precorrection",
+      "kind": "refines"
+    },
+    {
+      "from": "backend.noise",
+      "to": "docs.noise",
+      "kind": "refines"
+    },
+    {
+      "from": "backend.motion",
+      "to": "docs.motion",
+      "kind": "refines"
+    },
+    {
+      "from": "backend.accumulation",
+      "to": "docs.accumulation",
+      "kind": "refines"
+    },
+    {
+      "from": "backend.deblur",
+      "to": "docs.deblur",
+      "kind": "refines"
+    },
+    {
+      "from": "backend.upscale",
+      "to": "docs.upscale",
+      "kind": "refines"
+    },
+    {
+      "from": "backend.fft",
+      "to": "docs.fft",
+      "kind": "refines"
+    },
+    {
+      "from": "backend.ai",
+      "to": "docs.ai",
+      "kind": "refines"
+    }
+  ]
+}
