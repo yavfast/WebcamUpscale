@@ -1,9 +1,9 @@
 # Implementation Plan: Temporal Accumulation  {#PL_TAC}
 
 > **Code:** PL_TAC
-> **Status:** in-progress
+> **Status:** completed
 > **Created:** 2026-05-22
-> **Updated:** 2026-05-27 (v1.4 — Phase 3 adaptive-threshold EMA gate)
+> **Updated:** 2026-12-24 (v1.6 — status → completed: all three phases done)
 >
 > **Concept:** [C_TAC](./temporal_accumulation.concept.md)
 > **Specification:** [SP_TAC](./temporal_accumulation.sp.md)
@@ -168,3 +168,4 @@ Notes:
 | 2026-05-27 | v1.4 — Added Phase 3 (adaptive-threshold EMA gate): `AdaptiveEmaThresholdConfig` model + `StreamConfig.ema_adaptive_threshold`, vectorized per-pixel gate in `_update_ema` (HARD/SOFT via gain `g`, `thr = k·√(a+b·y)`), hot-update wiring, UI controls, tests. Implements [SP_TAC_01_04] + [SP_TAC_02_02] EMA path. Phase 2 marked done (block-motion gate landed, commit 238b154) |
 | 2026-05-27 | v1.5 — Phase 3 **implemented**: `EmaThresholdMode` + `AdaptiveEmaThresholdConfig` (models.py); `RollingAccumulator._adaptive_ema_gain` + gated `_update_ema` (YCrCb + grayscale paths) + `_ema_adaptive` hot-update (streaming.py); `emaAdaptive*` UI group + `buildAdaptiveEmaConfig()` (static/); `tests/test_adaptive_ema.py` (16 tests, all green; full suite 79 passed). Phase 3 [TODO]→[DONE] |
 | 2026-06-07 | Perf ([PL_TAC perf], task_20260607_accum-perf): streaming RollingAccumulator — `_ycrcb_to_rgb` uses `cv2.merge` (was dstack+astype; all chroma strategies); MEAN/WEIGHTED drop the redundant buffer purge + running_sum rebuild (composite owns the dead-zone) → ROLLING_MEAN+block-motion ~83→~15 ms/frame (≈6×); batch MEAN/WEIGHTED use incremental sum (no np.stack) → 80→23 ms. SP_TAC v1.7. Output: stream MEAN/WEIGHTED differ by a motion-edge transient ≤0.023; else bit-identical |
+| 2026-12-24 | v1.6 — Status `in-progress` → `completed` (audit): all three phases are checked in Progress and their code is in master (238b154, 5fd4867, 2738642). The developer's manual live check of the HARD/SOFT gate remains open in the task file, not in this plan. |

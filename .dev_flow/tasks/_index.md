@@ -1,33 +1,41 @@
 # Tasks Directory Index
 
-This directory holds **per-task context files**.
+Each file here is the shared working space for one research topic, feature, or fix; several agents may contribute in parallel.
+
+The parent file [`../active_context.md`](../active_context.md) is a thin dashboard derived from these files; if it ever drifts, this directory wins.
 
 ## Conventions
 
-- `task_<TRACEABLE_ID>.md` for tasks tied to a concept/spec/plan.
-- `task_YYYYMMDD_HHMMSS_<slug>.md` otherwise.
+**Filename:**
+- `task_<TRACEABLE_ID>.md` when the task is tied to a concept/spec/plan (e.g. `task_C_AUTH.md`, `task_SP_RATE_LIMITER.md`, `task_PL_PAYMENTS.md`).
+- `task_YYYYMMDD_HHMMSS_<slug>.md` otherwise. The slug is 1–3 kebab-case words (e.g. `task_20260520_143022_refactor-auth.md`).
+
+**Collaboration model:** a task is a shared file. Each contributor owns one **Subtask block** and its own tagged entries, appends to shared sections, and **must not rewrite another contributor's content**. Coordination happens via the file's **Coordination Notes**. Full rules: `phases/status.md` → Collaboration Model (dev-flow skill).
+
+**Lifecycle:**
+- A task is created with one Subtask (the creator's work).
+- Other contributors join by adding a new Subtask block. They are also added to the task's `Contributors` field.
+- Each Subtask is marked `done` by its author when finished.
+- When all Subtasks are `done`, any contributor may set the task's overall `Status: done`.
+- Completed tasks stay here for ~30 days, then move to `../session_history/` — except a task file that still holds an open proportionality row.
+
+**No exclusive locks** and no time-based takeover. To continue a stale line of work, add a *new* Subtask block referencing the original; the original stays untouched as a historical record.
 
 ## Active Tasks
 
-- [task_C_SND](task_C_SND.md) — `claude-session, claude-fix-noise` — `implement` — Sensor Noise Detection & Removal (paused: subtasks done + committed bc8f734, PL_SND plan still in-progress)
-- [task_C_PO](task_C_PO.md) — `claude-session, claude-fable` — `implement/verify` — Pipeline Processing Optimization (L0+L0.5 landed; L1 UMat in verify; PL_PO Phase 7 committed 6e0e983; Phase 6 increments e9bf33a/4d576a5; R-L warm-start закрито гейтом 2026-07-10: нема робастного ≥2×, на шумі регресія 0.12–0.32× + дрейф 0.92, харнес tests/benchmark_rl_warmstart.py; env: .venv/py3.14 відновлено, NVIDIA/OpenCL відсутні → todos)
-- [task_C_TAC](task_C_TAC.md) — `claude-session` — `verify` — EMA strategy doc + adaptive-threshold gate (design unit 5fd4867; PL_TAC Phase 3 committed 2738642; automated verify PASS 79/79 — only manual live visual verify by user remains)
+- [task_C_PO](task_C_PO.md) — `claude-session, claude-fable` — `implement` — Pipeline Processing Optimization
+- [task_C_TAC](task_C_TAC.md) — `claude-session` — `verify` — EMA strategy doc + adaptive-threshold gate
+- [task_C_SND](task_C_SND.md) — `claude-session, claude-fix-noise` — `implement` — Sensor Noise Detection & Removal
 
 ## Recently Completed
 
-- [task_20260607_deblur-focus-perf](task_20260607_deblur-focus-perf.md) — `claude-session` — `done` — Deblur FPS: root cause = focus-revert guard (measure_focus ×2/frame), not copies. Shape-keyed radial-mask cache (bit-identical) + opt-in ≤256px downscale for the relative guard + dropped redundant to_float32. Deblur 47.7→27.6ms @640×480, 215→106ms @1080p; output unchanged. SP_DBL v1.3; rule hotpath-shape-derived-cache; parallel pipeline → C_PO increment; commit 4a853ab
-- [task_20260607_batch-removal](task_20260607_batch-removal.md) — `claude-session` — `done` — Batch mode removed (sole mode = stream): deleted pipeline.py/metrics.py/accumulate_frames/ComparisonReport/QualityMetrics + /api/pipeline/run\|compare\|status + batch UI; retained shared machinery + /api/pipeline/cancel; 2× clean review, dead code swept; C_WUS v2.1/SP_WUS v2.3/PL_WUS v2.4; 180 pytest; commit 731882f
-- [task_20260607_accum-perf](task_20260607_accum-perf.md) — `claude-session` — `done` — Accumulator perf: stream ROLLING_MEAN+block drop redundant buffer-purge (composite owns dead-zone) 92→15ms (≤0.023 transient, approved) + _ycrcb_to_rgb cv2.merge + batch incremental MEAN/WEIGHTED; SP_TAC v1.7; commit 800e4fc
-- [task_20260607_pcr-perf](task_20260607_pcr-perf.md) — `claude-session` — `done` — Pre-correction perf regression (~40→~22ms): tone-curve/exposure vmax-domain integer LUT + affine auto-levels + subsample scan; output <1/255; new rule lut-perf-safety; commit 1696cc5
-- [task_C_PCR_softening](task_C_PCR_softening.md) — `claude-session` — `done` — Pre-correction adaptive tone curve: grounded γ=ln(t)/ln(m)+sine inverse-S; fixes inverted gamma, unbounded WB, clipping levels/exposure; 9 new fields; user-verified live; commit 6577cf7
-- [task_C_CAM_auto_exposure](task_C_CAM_auto_exposure.md) — `claude-session` — `done` — Math-grounded auto-exposure (hybrid photometric law + entropy max; exposure-only, gain=min, FPS ceiling; user-verified live; commit 1fdf7f2)
-- [task_C_MOT_stream_gate](task_C_MOT_stream_gate.md) — `claude-session +3` — `commit` — Streaming block-motion gate v1.5 (commit 238b154)
-- [task_20260524_ui_cleanup](task_20260524_ui_cleanup.md) — `claude-session` — `propagate` — UI cleanup: two-frame output, auto-run (commit adea70d)
-- [task_C_CAM_v2](task_C_CAM_v2.md) — `claude-session` — `propagate` — Histogram-based adaptive camera optimization (commit 80442c1)
-- [task_C_CAM_fix_params](task_C_CAM_fix_params.md) — `claude-session` — `fix+plan` — Fix C_CAM adaptive algorithms + parameter reference (commit 54cc343)
-- [task_20260520_1734_external-shader-runtime](task_20260520_1734_external-shader-runtime.md) — `claude-session` — `implement` — External OpenGL GLSL shader runtime prototype (commit 36ebb52)
+- [task_20261224_132850_audit-all](task_20261224_132850_audit-all.md) — done 2026-12-24 — audit of `.dev_flow/`, `docs/` and tests applied; eleven proposals wait for the developer
+- [task_PL_REFACTOR](task_PL_REFACTOR.md) — done 2026-06-21 — five passes over the code-audit plan landed (CF-01, CF-02 WEIGHTED, CF-03, CF-04, CF-07, CF-10); the plan keeps nine open top items
+- [task_C_MOT_stream_gate](task_C_MOT_stream_gate.md) — done 2026-05-24 — block frame-diff motion gate shipped; one Subtask block still `in-progress`
+- [task_C_CAM_fix_params](task_C_CAM_fix_params.md) — done 2026-05-22 — adaptive camera parameter docs shipped; its Subtask block still `in-progress`
 
-> Older completed task files (`task_20260520_1715_shader-implementation`,
-> `task_20260520_1652_shader-path`, `task_C_WUS`) are retained in this directory
-> but dropped from the trimmed Recently-Completed list — see
-> `../session_history/session_2026-05-27.md`.
+Older completed tasks: [`../session_history/session_2026-12-24.md`](../session_history/session_2026-12-24.md) holds the 16 task files archived on 2026-12-24.
+
+---
+
+*Tasks index is regenerable. Any dev-flow command may rebuild it by listing `task_*.md` files in this directory. See `phases/status.md` (dev-flow skill).*

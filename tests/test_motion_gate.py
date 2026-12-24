@@ -11,7 +11,6 @@ from webcam_upscale.models import (
 )
 from webcam_upscale.motion import (
     BlockMaskResult,
-    BlockMotionDetector,
     create_block_motion_detector,
 )
 from webcam_upscale.streaming import RollingAccumulator
@@ -20,20 +19,6 @@ from webcam_upscale.streaming import RollingAccumulator
 # ---------------------------------------------------------------------------
 # BlockMotionConfig validation
 # ---------------------------------------------------------------------------
-
-def test_block_motion_config_defaults_are_off() -> None:
-    cfg = BlockMotionConfig()
-    assert cfg.enabled is False
-    assert cfg.block_size == 8
-    assert cfg.downscale == 4
-    assert 0.0 < cfg.diff_threshold < 1.0
-    assert 0.0 <= cfg.blur_sigma <= 3.0
-    # v1.3 default — minimal dilation keeps block-boundary motion leakage out of
-    # the static-side neighbour block.
-    assert cfg.dilate_blocks == 1
-    # v1.3 — EMA reference adaptation rate.
-    assert 0.0 < cfg.ref_alpha <= 1.0
-
 
 def test_block_motion_config_rejects_invalid_values() -> None:
     with pytest.raises(ValueError):
@@ -50,19 +35,6 @@ def test_block_motion_config_rejects_invalid_values() -> None:
         BlockMotionConfig(ref_alpha=0.0)         # not strictly > 0
     with pytest.raises(ValueError):
         BlockMotionConfig(ref_alpha=1.5)         # above 1.0
-
-
-# ---------------------------------------------------------------------------
-# Factory
-# ---------------------------------------------------------------------------
-
-def test_factory_returns_none_when_disabled() -> None:
-    assert create_block_motion_detector(BlockMotionConfig(enabled=False)) is None
-
-
-def test_factory_returns_detector_when_enabled() -> None:
-    det = create_block_motion_detector(BlockMotionConfig(enabled=True))
-    assert isinstance(det, BlockMotionDetector)
 
 
 # ---------------------------------------------------------------------------

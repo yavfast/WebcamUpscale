@@ -32,4 +32,3 @@ own `seen` baseline), so no signal can be lost. This is exactly the class of bug
 - The consumer compares against a local `seen_*` value, not against a stored "last handled" field the
   producer can also touch.
 - Naming: `_<concern>_version` (e.g. `_calibration_version`, `_param_caches_version`).
-</content>

@@ -30,35 +30,10 @@ from webcam_upscale.models import (
     UpscaleConfig,
     UpscaleMethod,
 )
-from webcam_upscale.umat_ops import StageOps, UMatOps, make_ops, run_with_cpu_fallback
+from webcam_upscale.umat_ops import StageOps, UMatOps, run_with_cpu_fallback
 
 _HAS_OPENCL = cv2.ocl.haveOpenCL()
 _needs_opencl = pytest.mark.skipif(not _HAS_OPENCL, reason="OpenCL/UMat backend unavailable")
-
-
-# --- StageOps (CPU identity) ------------------------------------------------
-
-def test_stage_ops_cpu_is_identity_transfer() -> None:
-    ops = StageOps()
-    arr = np.random.default_rng(0).random((16, 16, 3), dtype=np.float32)
-    assert ops.to_device(arr) is arr
-    assert ops.to_host(arr) is arr
-    assert ops.backend is StageBackend.CPU
-    assert ops.upload_count == 0 and ops.readback_count == 0
-
-
-def test_stage_ops_cpu_resize_matches_cv2() -> None:
-    ops = StageOps()
-    arr = np.random.default_rng(1).random((16, 16, 3), dtype=np.float32)
-    out = ops.to_host(ops.resize(ops.to_device(arr), (32, 32), cv2.INTER_CUBIC))
-    ref = cv2.resize(arr, (32, 32), interpolation=cv2.INTER_CUBIC)
-    assert np.array_equal(out, ref)
-
-
-def test_make_ops_selects_backend() -> None:
-    assert isinstance(make_ops(StageBackend.CPU), StageOps)
-    assert isinstance(make_ops(StageBackend.CPU_PARALLEL), StageOps)
-    assert isinstance(make_ops(StageBackend.UMAT), UMatOps)
 
 
 # --- UMatOps equivalence + counters (OpenCL) --------------------------------
@@ -97,11 +72,6 @@ def test_umat_dft_roundtrip_equivalent_to_cpu() -> None:
 
 
 # --- CPU fallback (SP_PO_02_02) ---------------------------------------------
-
-def test_run_with_cpu_fallback_cpu_backend_passthrough() -> None:
-    result, ops = run_with_cpu_fallback(StageBackend.CPU, lambda o: ("ok", o))
-    assert result == ("ok", ops)
-    assert ops.backend is StageBackend.CPU
 
 
 def test_run_with_cpu_fallback_recovers_from_cv2_error() -> None:

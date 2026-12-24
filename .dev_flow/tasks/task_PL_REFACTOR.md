@@ -2,8 +2,8 @@
 
 - **Task ID:** PL_REFACTOR
 - **Created:** 2026-06-21
-- **Last updated:** 2026-06-21 (CF-02 WEIGHTED done)
-- **Status:** in-progress
+- **Last updated:** 2026-12-24 13:34 (audit: Status reconciled to done)
+- **Status:** done
 - **Contributors:** claude-audit
 
 ## Current Work Item
@@ -97,6 +97,7 @@ error-code + helper), **CF-07b** (monotonic dark-frame dirty flag).
 
 ## Coordination Notes
 
+- 2026-12-24 13:34 _(claude-audit-1224)_: audit — header Status `in-progress` → `done`. Evidence: all 5 subtasks are `done` with no open Progress item, and their commits e649071, 38e4710, 0b15f09, b8fd2cf, 92033a7 are in master. The plan PL_REFACTOR itself stays `in-progress` with 9 open top items (CF-05, CF-06, CF-08, CF-09, CF-11…CF-15) and 8 backlog items; whether to run, defer or close it is the developer's decision (audit report of 2026-12-24).
 - 2026-06-21 _(claude-audit)_: CF-02 SUBPIXEL half handed to C_PO. The audited "cache alignment offsets + warped HR frames" fix is infeasible without re-anchoring the sliding oldest-frame reference, which changes output → belongs with the existing C_PO "SUBPIXEL incremental fusion" backlog increment (needs a reference-anchoring design decision), not this refactoring pass. CF-02 in this task = WEIGHTED only.
 - 2026-06-21 _(claude-audit)_: CF-03's audited contract was doc-stale (batch API removed). Handled via Upstream Escalation — guard (code) + SP_TAC v1.8 (propagate), per user decision. The broader CF-06 (narrow the swallowing except) is the proper home for surfacing this class of crash; CF-03 only prevents the specific shape-mismatch one.
 
@@ -111,4 +112,3 @@ error-code + helper), **CF-07b** (monotonic dark-frame dirty flag).
 
 - 2026-06-21 — CF-02 (WEIGHTED incremental) done: review PASS, verify green (305 pytest + live 126-frame WEIGHTED run, 0 err), SP_TAC v1.9; SUBPIXEL deferred → C_PO (claude-audit).
 - 2026-06-21 — Task created; pass-1 batch CF-01/CF-10/CF-07b started (claude-audit).
-</content>

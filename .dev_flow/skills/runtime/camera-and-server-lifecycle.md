@@ -4,6 +4,8 @@ domain: runtime
 topics: [camera, V4L2, uvicorn, reload, shutdown, kill, fuser, uvcvideo, dev-server, orphan, multiprocessing-fork]
 source: implementation
 updated: 2026-05-24
+written_against: "uvicorn --reload dev workflow started by hand (2026-05-24)"
+state: stale   # audit 2026-12-24: the project now runs uvicorn without --reload under a systemd --user unit; rules server-singleton and server-auto-restart (must) take precedence over the restart sequence below
 ---
 
 # Camera (V4L2) and uvicorn Dev-Server Lifecycle

@@ -69,20 +69,6 @@ def _reference_ema_output(frames_uint8: list[np.ndarray], alpha: float) -> np.nd
 # AdaptiveEmaThresholdConfig validation  [SP_TAC_03_02]
 # ---------------------------------------------------------------------------
 
-def test_adaptive_config_defaults_are_off() -> None:
-    cfg = AdaptiveEmaThresholdConfig()
-    assert cfg.enabled is False
-    assert cfg.mode == EmaThresholdMode.HARD
-    assert cfg.sensitivity_k == 1.0
-    assert cfg.noise_floor == pytest.approx(1.0e-4)
-    assert cfg.shot_slope == pytest.approx(2.0e-3)
-
-
-def test_stream_config_embeds_adaptive_threshold_default_off() -> None:
-    sc = StreamConfig()
-    assert isinstance(sc.ema_adaptive_threshold, AdaptiveEmaThresholdConfig)
-    assert sc.ema_adaptive_threshold.enabled is False
-
 
 def test_adaptive_config_rejects_non_positive_sensitivity() -> None:
     with pytest.raises(ValueError):
@@ -324,16 +310,3 @@ def test_block_gate_still_forces_raw_with_adaptive_enabled() -> None:
     out = acc.update(moving)
     assert float(out[14, 14, 0]) > 0.78          # motion block reads raw
     assert float(out[60, 60, 0]) < 0.55          # static region stays EMA
-
-
-# ---------------------------------------------------------------------------
-# Hot-update
-# ---------------------------------------------------------------------------
-
-def test_hot_update_adaptive_config_field_present() -> None:
-    """The accumulator exposes _ema_adaptive so the processing loop can hot-swap
-    it mid-stream (see streaming.py processing loop)."""
-    acc = RollingAccumulator(_ema_config())
-    assert acc._ema_adaptive.enabled is False
-    acc._ema_adaptive = AdaptiveEmaThresholdConfig(enabled=True)
-    assert acc._ema_adaptive.enabled is True

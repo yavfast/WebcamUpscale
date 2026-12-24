@@ -67,5 +67,3 @@ audit-code dependency walk (the [Shared Bottom-Up Analysis](../.dev_flow/skills/
 - A `require_gpu_available(device)` helper unifying the duplicated GPU-availability guard (CF-10).
 
 > Refactoring backlog and priorities: [`refactoring_20260621_092343.plan.md`](../.dev_flow/audit/refactoring_20260621_092343.plan.md) (PL_REFACTOR — audit artifact under `.dev_flow/audit/`).
-</content>
-</invoke>

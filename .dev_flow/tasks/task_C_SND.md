@@ -4,7 +4,7 @@
 |-------|-------|
 | **Task ID** | C_SND |
 | **Created** | 2026-05-22 |
-| **Last updated** | 2026-05-23 |
+| **Last updated** | 2026-12-24 13:52 |
 | **Status** | in-progress |
 | **Contributors** | claude-session, claude-fix-noise |
 
@@ -76,7 +76,7 @@ row/column banding correction. Per-camera зберігання калібров�
 
 ## Coordination Notes
 
-*(empty)*
+- 2026-12-24 13:52 [claude-audit-1224] — audit: header left `in-progress`. All 5 subtasks are `done` and their work is in master (2e2d384, bc8f734, and the MAD fix in c627542), but `PL_SND` is still `in-progress`: its Progress list keeps "Phase 6 — Temporal profiling (code exists, not wired)" unchecked while the Phase 6 heading says `[DONE]`, and `update_temporal_profile` has no caller in `src/`. Closing the task is the developer's decision (wire Phase 6, or move it to the plan Backlog); proposed in the audit report of 2026-12-24.
 
 ## Blocking Issues
 

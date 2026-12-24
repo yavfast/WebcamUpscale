@@ -1,15 +1,53 @@
-rules:
-  - file: server-singleton.md
-    summary: Only one dev server instance at a time — multiple servers lock the camera device
-  - file: server-auto-restart.md
-    summary: After server-side source edits, automatically restart the dev server via the safe protocol (POST /api/shutdown then uvicorn) so the user immediately sees current behavior
-  - file: client-config-validity.md
-    summary: UI numerics mapping to backend-validated params must be coerced client-side (so configs never 422); config-update errors must be surfaced, never silently swallowed
-  - file: lut-perf-safety.md
-    summary: Integer-indexed LUTs replacing per-pixel math must sanitize NaN/inf before astype(int), build over the reachable input domain (not assume [0,1]), keep resolution ≥ display step, and be tested vs the direct math
-  - file: hotpath-shape-derived-cache.md
-    summary: On per-frame hot paths, cache shape-only derived arrays (coordinate grids, radial/frequency masks, padded kernels) by shape instead of rebuilding each call; compute relative-only metrics on a bounded downscale (opt-in, default full-res); measure before optimizing
-  - file: cross-thread-monotonic-flag.md
-    summary: Cross-thread "dirty"/notify flags must be monotonic version counters (producer increments, consumer compares a seen-baseline), never a read-then-cleared bool — a bool has a lost-update window that silently drops a signal (CF-07b)
-  - file: numpy-broadcast-vs-cv2-primitives.md
-    summary: On per-frame hot paths use cv2 primitives (multiply/merge/addWeighted+copyTo/compare) instead of numpy channel-broadcast or per-pixel-alpha arithmetic — 5-7x faster bit-identically on CPU (measured 11.8 vs 1.9 ms @640x480); bit-exactness test gates the swap
+# Derived router — regenerated from the rule files by `/dev-flow audit` on 2026-12-24. The rule files are the source of truth.
+# Legacy layout: one category file per rule, heading `# Rule: <title>` + `**Severity:**` line; rule id = the file stem.
+# No category has `applies_to` yet, so every rule is always-on.
+categories:
+  - category: server-singleton
+    file: server-singleton.md
+    summary: "Server Lifecycle"
+    rules:
+      - name: server-singleton
+        severity: must
+        summary: "Only one dev server instance at a time — multiple servers lock the camera device"
+  - category: server-auto-restart
+    file: server-auto-restart.md
+    summary: "Auto-Restart Server After Source Changes"
+    rules:
+      - name: server-auto-restart
+        severity: must
+        summary: "After server-side source edits, automatically restart the dev server via the safe protocol (systemd --user unit when installed, else POST /api/shutdown then uvicorn) so the user immediately sees current behavior"
+  - category: client-config-validity
+    file: client-config-validity.md
+    summary: "Client Configs Must Be Backend-Valid; Never Swallow Config-Update Errors"
+    rules:
+      - name: client-config-validity
+        severity: should
+        summary: "UI numerics mapping to backend-validated params must be coerced client-side (so configs never 422); config-update errors must be surfaced, never silently swallowed"
+  - category: lut-perf-safety
+    file: lut-perf-safety.md
+    summary: "Integer-Indexed LUTs Must Be NaN-Safe and Cover the Reachable Input Domain"
+    rules:
+      - name: lut-perf-safety
+        severity: should
+        summary: "Integer-indexed LUTs replacing per-pixel math must sanitize NaN/inf before astype(int), build over the reachable input domain (not assume [0,1]), keep resolution ≥ display step, and be tested vs the direct math"
+  - category: hotpath-shape-derived-cache
+    file: hotpath-shape-derived-cache.md
+    summary: "Cache Shape-Only Derived Arrays on Per-Frame Hot Paths; Downscale Relative-Only Metrics"
+    rules:
+      - name: hotpath-shape-derived-cache
+        severity: should
+        summary: "On per-frame hot paths, cache shape-only derived arrays (coordinate grids, radial/frequency masks, padded kernels) by shape instead of rebuilding each call; compute relative-only metrics on a bounded downscale (opt-in, default full-res); measure before optimizing"
+  - category: cross-thread-monotonic-flag
+    file: cross-thread-monotonic-flag.md
+    summary: "Cross-Thread \"Dirty\"/Notify Flags Must Be Monotonic Version Counters, Not Bools"
+    rules:
+      - name: cross-thread-monotonic-flag
+        severity: should
+        summary: "Cross-thread \"dirty\"/notify flags must be monotonic version counters (producer increments, consumer compares a seen-baseline), never a read-then-cleared bool — a bool has a lost-update window that silently drops a signal (CF-07b)"
+  - category: numpy-broadcast-vs-cv2-primitives
+    file: numpy-broadcast-vs-cv2-primitives.md
+    summary: "На гарячому шляху — cv2-примітиви замість numpy channel-broadcast"
+    rules:
+      - name: numpy-broadcast-vs-cv2-primitives
+        severity: should
+        summary: "On per-frame hot paths use cv2 primitives (multiply/merge/addWeighted+copyTo/compare) instead of numpy channel-broadcast or per-pixel-alpha arithmetic — 5-7x faster bit-identically on CPU (measured 11.8 vs 1.9 ms @640x480); bit-exactness test gates the swap"

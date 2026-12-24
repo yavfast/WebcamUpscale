@@ -3,7 +3,9 @@ skill: GpuFftOpenCvOpenCl
 domain: gpu
 topics: [fft, dft, opencl, umat, t-api, gpu, cuda, pyvkfft, vkfft, mulSpectrums, getOptimalDFTSize, wiener, resident]
 source: research (docs/gpu_fft.spike.md, 2026-06-10)
-updated: 2026-06-10
+updated: 2026-07-10
+written_against: "OpenCV OpenCL T-API; timings on RTX 2080 Ti (2026-06-10), re-measured on Intel HD 520 / Mesa rusticl / cv2 5.0 (2026-07-10)"
+state: current
 ---
 
 # GPU 2D-FFT: OpenCV OpenCL T-API and the alternatives landscape
